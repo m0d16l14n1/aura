@@ -28,6 +28,7 @@
 #include "hv_sep_j804.h"
 #include "adt.h"
 #include "cpu_regs.h"
+#include "dart.h"
 #include "exception.h"
 #include "hv.h"
 #include "hv_ahci_nvme.h"
@@ -54,14 +55,70 @@ extern void aura_sha256(const void *data, size_t size, u8 digest[32]);
 
 #define J804_SEP_MBOX_PHYS 0x28A710080UL
 #define J804_SEP_MBOX_SIZE 0x80UL
+#define SEP_SPI2_SIZE      0x4000UL
 
-#define J804_SPI2_BASE 0x331108000UL
-#define J804_SPI2_SIZE 0x4000UL
+#define J813_BOARD_ID 0x24
 
-#define J804_NUB_GPIO_PIN37_PA 0x3081F0094UL /* 0x3081F0000 + 37 * 4 */
-#define J804_AP_GPIO_PIN164_PA 0x31A000290UL /* 0x31A000000 + 164 * 4 */
-#define J804_PMGR_PS_SPI_P_PA  0x300700D40UL
-#define J804_PMGR_PS_SPI2_PA   0x3007010C0UL
+/* Where each board's SEP and Mesa sensor are. The guest sees the J804 layout on all of them. */
+struct sep_hw {
+    u32 chip;
+    u32 board;
+    const char *name;
+    u64 asc_mbox; /* 0: J804's counted post-office FIFO; else an ASC v4 mailbox */
+    u64 t8110_dart; /* 0: J804's Gen3 DART; else a t8110 DART */
+    u64 spi2;
+    u64 power_gpio;
+    u64 ready_gpio;
+    u64 ps_spi_p;
+    u64 ps_spi2;
+    const char *os_id_domain;
+};
+
+static const struct sep_hw sep_hw_table[] = {
+    {
+        .chip = T8152,
+        .board = J804_BOARD_ID,
+        .name = "T8152",
+        .spi2 = 0x331108000UL,
+        .power_gpio = 0x3081F0094UL, /* NUB 0x3081F0000 + 37 * 4 */
+        .ready_gpio = 0x31A000290UL, /* AP 0x31A000000 + 164 * 4 */
+        .ps_spi_p = 0x300700D40UL,
+        .ps_spi2 = 0x3007010C0UL,
+        .os_id_domain = "aurora-windows-j804-sep-os-id-v1",
+    },
+    {
+        /* J813 ADT: /arm-io/{sep,dart-sep,spi2/mesa,nub-gpio,gpio0,pmgr}; Linux t8142-j813.dts */
+        .chip = T8142,
+        .board = J813_BOARD_ID,
+        .name = "T8142",
+        .asc_mbox = 0x30A608000UL,
+        .t8110_dart = 0x308B80000UL,
+        .spi2 = 0x3A5108000UL,
+        .power_gpio = 0x3881F0090UL, /* NUB 0x3881F0000 + 36 * 4 */
+        .ready_gpio = 0x39A000320UL, /* AP 0x39A000000 + 200 * 4 */
+        .ps_spi_p = 0x380700390UL,
+        .ps_spi2 = 0x380700440UL,
+        .os_id_domain = "aurora-windows-j813-sep-os-id-v1",
+    },
+};
+
+static const struct sep_hw *sep_hw_get(void)
+{
+    for (u32 i = 0; i < ARRAY_SIZE(sep_hw_table); i++)
+        if (sep_hw_table[i].chip == chip_id && sep_hw_table[i].board == board_id)
+            return &sep_hw_table[i];
+    return NULL;
+}
+
+/* ASC v4 mailbox (the guest's J804-style FIFO is emulated on top of it) */
+#define ASC_A2I_CONTROL   0x110UL
+#define ASC_I2A_CONTROL   0x114UL
+#define ASC_CONTROL_FULL  BIT(16)
+#define ASC_CONTROL_EMPTY BIT(17)
+#define ASC_A2I_SEND0     0x800UL
+#define ASC_A2I_SEND1     0x808UL
+#define ASC_I2A_RECV0     0x830UL
+#define ASC_I2A_RECV1     0x838UL
 
 #define APFS_BLOCK               4096U
 #define APFS_ROOT_INFO_SIZE      40U
@@ -91,6 +148,12 @@ static bool xart_write_ok;
 static bool xart_writes_armed;
 static u64 xart_gl_first_lba;
 static u64 xart_gl_byte_off;
+/*
+ * winmu= boot: the whole .gl store, read while Aura still owned NVMe (Windows' AppleNvme owns the
+ * controller afterwards, so the HVC cannot reach the disk). Reads are served from it; it is never
+ * written, and writes stay refused.
+ */
+static u8 *xart_snapshot;
 
 static u16 rd16(const u8 *p, u32 off)
 {
@@ -521,7 +584,7 @@ void hv_sep_j804_discover_xart_nvme(j804_sep_block_read_fn read_fn, void *opaque
     xart_gl_first_lba = 0;
     xart_gl_byte_off = 0;
 
-    if (chip_id != T8152 || board_id != J804_BOARD_ID || !read_fn || !scratch_4k || nsze < 34)
+    if (!sep_hw_get() || !read_fn || !scratch_4k || nsze < 34)
         return;
 
     /* Read primary GPT header at LBA 1. */
@@ -590,6 +653,60 @@ void hv_sep_j804_discover_xart_nvme(j804_sep_block_read_fn read_fn, void *opaque
            xart_gl_byte_off, (int)xart_write_ok);
 }
 
+static bool xart_snapshot_read(void *opaque, u64 lba, u32 count, void *buf)
+{
+    UNUSED(opaque);
+    return nvme_read_blocks(1, lba, buf, count);
+}
+
+int hv_sep_j804_snapshot_xart_nvme(void)
+{
+    if (!sep_hw_get() || xart_snapshot)
+        return -1;
+
+    u8 *id = memalign(SZ_16K, APFS_BLOCK);
+    if (!id)
+        return -1;
+    memset(id, 0, APFS_BLOCK);
+    if (!nvme_identify_ns(1, id)) {
+        free(id);
+        return -1;
+    }
+    u64 nsze = rd64(id, 0);
+    u32 lbads = (rd32(id, 128 + 4 * (id[26] & 0xf)) >> 16) & 0xff;
+    if (lbads != 12) {
+        printf("HV: SEP: namespace 1 LBA is not 4 KiB (LBADS %u); no xART snapshot\n", lbads);
+        free(id);
+        return -1;
+    }
+
+    hv_sep_j804_discover_xart_nvme(xart_snapshot_read, NULL, nsze, id);
+    int ret = -1;
+    u8 *store = xart_discovered ? memalign(SZ_16K, APFS_GL_BLOCKS * APFS_BLOCK) : NULL;
+    for (u32 i = 0; store && i < APFS_GL_BLOCKS; i++) {
+        if (!nvme_xart_read_block(xart_gl_first_lba + i, id)) {
+            printf("HV: SEP: xART snapshot read failed at block %u\n", i);
+            free(store);
+            store = NULL;
+            break;
+        }
+        memcpy(store + (u64)i * APFS_BLOCK, id, APFS_BLOCK);
+    }
+    nvme_clear_fence();
+    /* Nothing can be written back once Windows owns NVMe. */
+    xart_write_ok = false;
+    if (store) {
+        xart_snapshot = store;
+        ret = 0;
+        printf("HV: SEP: xART .gl store copied (%u blocks); Windows gets it read-only\n",
+               (u32)APFS_GL_BLOCKS);
+    } else {
+        xart_discovered = false;
+    }
+    free(id);
+    return ret;
+}
+
 /* ---- Stage-2 hooks ----------------------------------------------------------------------- */
 
 static u64 sep_mbox_recv_hi_latch;
@@ -615,6 +732,48 @@ static inline void sep_mbox_stp(u64 pa, u64 lo, u64 hi)
 #endif
 }
 
+/*
+ * J804's post-office layout over an ASC v4 mailbox: status at +0x20 (bits 3:0 messages waiting,
+ * 11:8 free slots), a message read as two 64-bit halves at +0x00/+0x08, sent at +0x10/+0x18. The
+ * second half's access is what moves the FIFO, as on the post office.
+ */
+static bool sep_asc_mbox(u64 base, u64 off, u64 *val, bool write, int width)
+{
+    if (!write)
+        val[0] = 0;
+    if (!write && width > 3)
+        val[1] = 0;
+
+    if (!write && off == 0x20UL && width >= 2) {
+        u32 rx = read32(base + ASC_I2A_CONTROL);
+        u32 tx = read32(base + ASC_A2I_CONTROL);
+        val[0] = ((rx & ASC_CONTROL_EMPTY) ? 0 : 1) | ((tx & ASC_CONTROL_FULL) ? 0 : BIT(8));
+    } else if (!write && off == 0x00UL && width >= 3) {
+        u64 lo = 0, hi = 0;
+        if (!(read32(base + ASC_I2A_CONTROL) & ASC_CONTROL_EMPTY)) {
+            lo = read64(base + ASC_I2A_RECV0);
+            hi = read64(base + ASC_I2A_RECV1);
+        }
+        val[0] = lo;
+        if (width > 3)
+            val[1] = hi;
+        sep_mbox_recv_hi_latch = hi;
+    } else if (!write && off == 0x08UL && width == 3) {
+        val[0] = sep_mbox_recv_hi_latch;
+    } else if (write && off == 0x10UL && width == 3) {
+        sep_mbox_send_lo_latch = val[0];
+    } else if (write && ((off == 0x18UL && width == 3) || (off == 0x10UL && width == 4))) {
+        u64 lo = width == 4 ? val[0] : sep_mbox_send_lo_latch;
+        u64 hi = width == 4 ? val[1] : val[0];
+        if ((lo & 0xFFULL) == 0xFEULL)
+            sep_warm_shmem_sent = true;
+        sysop("dsb sy");
+        write64(base + ASC_A2I_SEND0, lo);
+        write64(base + ASC_A2I_SEND1, hi);
+    }
+    return true;
+}
+
 static bool sep_mbox_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write, int width)
 {
     UNUSED(ctx);
@@ -624,6 +783,10 @@ static bool sep_mbox_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write, 
             val[0] = 0;
         return true;
     }
+
+    const struct sep_hw *hw = sep_hw_get();
+    if (hw && hw->asc_mbox)
+        return sep_asc_mbox(hw->asc_mbox, off, val, write, width);
 
     /* T8152 SEP uses the counted post-office FIFO, which transfers messages via
      * 128-bit LDP/STP at +0x00 (RX) and +0x10 (TX) and 32-bit status at +0x20.
@@ -687,7 +850,8 @@ static bool sep_mbox_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write, 
 static bool sep_spi2_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write, int width)
 {
     UNUSED(ctx);
-    u64 off = addr - J804_SPI2_BASE;
+    u64 base = ALIGN_DOWN(addr, SEP_SPI2_SIZE);
+    u64 off = addr - base;
     if (width != 2 || (off & 3) || off >= 0x200UL) {
         if (!write) {
             val[0] = 0;
@@ -697,7 +861,7 @@ static bool sep_spi2_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write, 
         return true;
     }
 
-    u64 pa = J804_SPI2_BASE + off;
+    u64 pa = base + off;
     if (write) {
         write32(pa, (u32)val[0]);
     } else {
@@ -711,7 +875,8 @@ static bool sep_gpio_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write, 
 {
     UNUSED(ctx);
     u64 off = addr - HV_MESA_GPIO_ALIAS_BASE;
-    if (width != 2) {
+    const struct sep_hw *hw = sep_hw_get();
+    if (width != 2 || !hw) {
         if (!write)
             val[0] = 0;
         return true;
@@ -721,19 +886,19 @@ static bool sep_gpio_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write, 
     bool allow_write = false;
     switch (off) {
         case 0x00:
-            pa = J804_NUB_GPIO_PIN37_PA;
+            pa = hw->power_gpio;
             allow_write = true;
             break;
         case 0x04:
-            pa = J804_AP_GPIO_PIN164_PA;
+            pa = hw->ready_gpio;
             allow_write = false;
             break;
         case 0x08:
-            pa = J804_PMGR_PS_SPI_P_PA;
+            pa = hw->ps_spi_p;
             allow_write = true;
             break;
         case 0x0C:
-            pa = J804_PMGR_PS_SPI2_PA;
+            pa = hw->ps_spi2;
             allow_write = true;
             break;
         default:
@@ -859,6 +1024,53 @@ static int sep_map_dart_sid0(u64 arena_pa, u64 arena_size, struct j804_mesa_hand
     return 0;
 }
 
+/* A t8110 dart-sep: the same owned SID 0, SID 1/2 untouched, no reset. Its streams ignore the
+ * BIT(40) alias the SEP puts on an address, as J804's ias-36 walk does. */
+static int sep_map_t8110_sid0(u64 base, u64 arena_pa, struct j804_mesa_handoff *h)
+{
+    u32 protect = 0, enable = 0, tcr[3] = {0}, ttbr[3] = {0};
+    if (!safe_read32(base + J804_SEP_DART_PROTECT, &protect) ||
+        !safe_read32(base + J804_SEP_DART_ENABLE, &enable))
+        return -1;
+    for (u32 sid = 0; sid < 3; sid++)
+        if (!safe_read32(base + J804_SEP_DART_TCR(sid), &tcr[sid]) ||
+            !safe_read32(base + J804_SEP_DART_TTBR(sid), &ttbr[sid]))
+            return -1;
+    printf("HV: T8142 SEP: dart-sep protect=0x%x enable=0x%x tcr=%x/%x/%x ttbr=%x/%x/%x\n", protect,
+           enable, tcr[0], tcr[1], tcr[2], ttbr[0], ttbr[1], ttbr[2]);
+    h->sid1_tcr_before = tcr[1];
+    h->sid1_ttbr_before = ttbr[1];
+    h->sid2_tcr_before = tcr[2];
+    h->sid2_ttbr_before = ttbr[2];
+    if ((protect & 1U) || (enable & 1U) || (ttbr[0] & 1U)) {
+        printf("HV: T8142 SEP: dart-sep SID 0 is locked or in use; refusing\n");
+        return -1;
+    }
+
+    dart_dev_t *dart = dart_init(base, 0, false, DART_T8110);
+    if (!dart)
+        return -1;
+    if (dart_map(dart, HV_MESA_DVA_BASE & GENMASK(35, 0), (void *)arena_pa, HV_MESA_ARENA_SIZE) < 0) {
+        printf("HV: T8142 SEP: cannot map the arena in dart-sep\n");
+        return -1;
+    }
+
+    (void)safe_read32(base + J804_SEP_DART_TCR(0), &h->sid0_tcr_after);
+    (void)safe_read32(base + J804_SEP_DART_TTBR(0), &h->sid0_ttbr_after);
+    (void)safe_read32(base + J804_SEP_DART_ENABLE, &h->dart_enable_after);
+    (void)safe_read32(base + J804_SEP_DART_TCR(1), &h->sid1_tcr_after);
+    (void)safe_read32(base + J804_SEP_DART_TTBR(1), &h->sid1_ttbr_after);
+    (void)safe_read32(base + J804_SEP_DART_TCR(2), &h->sid2_tcr_after);
+    (void)safe_read32(base + J804_SEP_DART_TTBR(2), &h->sid2_ttbr_after);
+    if (h->sid1_tcr_after != tcr[1] || h->sid1_ttbr_after != ttbr[1] ||
+        h->sid2_tcr_after != tcr[2] || h->sid2_ttbr_after != ttbr[2] ||
+        !(h->dart_enable_after & 1U)) {
+        printf("HV: T8142 SEP: dart-sep post-check failed\n");
+        return -1;
+    }
+    return 0;
+}
+
 /* ---- HVC interface for APFS-validated xART .gl block I/O --------------------------------- */
 
 bool hv_sep_j804_xart_hvc(u64 regs[4])
@@ -899,7 +1111,9 @@ bool hv_sep_j804_xart_hvc(u64 regs[4])
                 return true;
             if ((arg1 & (APFS_BLOCK - 1)) || arg1 + APFS_BLOCK > HV_MESA_ARENA_SIZE)
                 return true;
-            if (!hv_ahci_nvme_xart_read(xart_gl_first_lba + arg0, sep_xart_bounce))
+            if (xart_snapshot)
+                memcpy(sep_xart_bounce, xart_snapshot + arg0 * APFS_BLOCK, APFS_BLOCK);
+            else if (!hv_ahci_nvme_xart_read(xart_gl_first_lba + arg0, sep_xart_bounce))
                 return true;
             memcpy(sep_arena_buf + arg1, sep_xart_bounce, APFS_BLOCK);
             sysop("dsb sy");
@@ -919,7 +1133,7 @@ bool hv_sep_j804_xart_hvc(u64 regs[4])
             return true;
         }
         case HV_SEP_XART_OP_ARM_WRITES: {
-            if (arg0 != HV_SEP_XART_ARM_MAGIC || !xart_discovered || !xart_write_ok ||
+            if (arg0 != HV_SEP_XART_ARM_MAGIC || !xart_discovered || !xart_write_ok || xart_snapshot ||
                 hv_ahci_nvme_read_only())
                 return true;
             nvme_xart_set_writable(true);
@@ -958,12 +1172,17 @@ static bool derive_windows_os_uuid(u8 out[16])
 
     /* Deterministic domain-separated SHA-256 -> Windows-isolated SEP OS identity.
      * Distinct from both macOS and Linux (/chosen/apfs-preboot-uuid). Never printed. */
-    static const char domain[] = "aurora-windows-j804-sep-os-id-v1";
-    u8 msg[sizeof(domain) - 1 + 16];
+    const struct sep_hw *hw = sep_hw_get();
+    if (!hw)
+        return false;
+    size_t dlen = strlen(hw->os_id_domain);
+    u8 msg[64 + 16];
     u8 digest[32];
-    memcpy(msg, domain, sizeof(domain) - 1);
-    memcpy(msg + sizeof(domain) - 1, raw, 16);
-    aura_sha256(msg, sizeof(msg), digest);
+    if (dlen > 64)
+        return false;
+    memcpy(msg, hw->os_id_domain, dlen);
+    memcpy(msg + dlen, raw, 16);
+    aura_sha256(msg, dlen + 16, digest);
     memcpy(out, digest, 16);
     /* RFC 4122 v5 version/variant bits so it is a well-formed non-zero UUID. */
     out[6] = (u8)((out[6] & 0x0fU) | 0x50U);
@@ -975,7 +1194,8 @@ static bool derive_windows_os_uuid(u8 out[16])
 
 int hv_sep_j804_prepare(void)
 {
-    if (chip_id != T8152 || board_id != J804_BOARD_ID || !hv_t8152_policy_armed())
+    const struct sep_hw *hw = sep_hw_get();
+    if (!hw || (hw->chip == T8152 && !hv_t8152_policy_armed()))
         return 0;
     if (sep_prepared)
         return 0;
@@ -1004,7 +1224,8 @@ int hv_sep_j804_prepare(void)
     }
 
     /* Deny SEPFW carveout from Windows Stage-2. */
-    (void)hv_t8152_gpu_deny(sepfw[0], ALIGN_UP(sepfw[0] + sepfw[1], SZ_16K),
+    if (hw->chip == T8152)
+        (void)hv_t8152_gpu_deny(sepfw[0], ALIGN_UP(sepfw[0] + sepfw[1], SZ_16K),
                             "SEP firmware carveout");
 
     u64 lpol[2] = {0, 0}, ibot[2] = {0, 0};
@@ -1094,7 +1315,8 @@ int hv_sep_j804_prepare(void)
             h->flags |= J804_MESA_FLAG_XART_WRITE_OK;
     }
 
-    if (sep_map_dart_sid0((u64)sep_arena_buf, HV_MESA_ARENA_SIZE, h) < 0) {
+    if ((hw->t8110_dart ? sep_map_t8110_sid0(hw->t8110_dart, (u64)sep_arena_buf, h)
+                        : sep_map_dart_sid0((u64)sep_arena_buf, HV_MESA_ARENA_SIZE, h)) < 0) {
         printf("HV: T8152 SEP: dart-sep SID 0 setup failed; Touch ID disabled this boot\n");
         return 0;
     }
@@ -1102,21 +1324,28 @@ int hv_sep_j804_prepare(void)
 
     dc_civac_range(sep_handoff_buf, HV_MESA_HANDOFF_SIZE);
     sysop("dsb sy");
-    if (hv_t8152_allow(HV_MESA_HANDOFF_BASE, (u64)sep_handoff_buf, HV_MESA_HANDOFF_SIZE, true,
-                       "Borealis SEP handoff (NTAS00B0)") < 0 ||
+    if ((hw->chip == T8152 &&
+         hv_t8152_allow(HV_MESA_HANDOFF_BASE, (u64)sep_handoff_buf, HV_MESA_HANDOFF_SIZE, true,
+                        "Borealis SEP handoff (NTAS00B0)") < 0) ||
         hv_map_hw_ro(HV_MESA_HANDOFF_BASE, (u64)sep_handoff_buf, HV_MESA_HANDOFF_SIZE) < 0) {
         printf("HV: T8152 SEP: failed to map RO handoff into stage 2\n");
         return -1;
     }
 
-    if (hv_t8152_allow(HV_MESA_ARENA_IPA, (u64)sep_arena_buf, HV_MESA_ARENA_SIZE, false,
-                       "Borealis SEP DMA arena (NTAS00B0)") < 0 ||
+    if ((hw->chip == T8152 &&
+         hv_t8152_allow(HV_MESA_ARENA_IPA, (u64)sep_arena_buf, HV_MESA_ARENA_SIZE, false,
+                        "Borealis SEP DMA arena (NTAS00B0)") < 0) ||
         hv_map_hw(HV_MESA_ARENA_IPA, (u64)sep_arena_buf, HV_MESA_ARENA_SIZE) < 0) {
         printf("HV: T8152 SEP: failed to map 4 MiB arena into stage 2\n");
         return -1;
     }
 
-    if (hv_map_hook(J804_SPI2_BASE, sep_spi2_hook, J804_SPI2_SIZE) < 0 ||
+    /*
+     * J804 traps SPI2 (its stage 2 is an allow-list). Elsewhere it stays plain identity-mapped
+     * MMIO: a capture frame is ~29 KB through a 16-byte FIFO the sensor fills at 8 MHz, and a
+     * trap per register access drains it too slowly, losing bytes.
+     */
+    if ((hw->chip == T8152 && hv_map_hook(hw->spi2, sep_spi2_hook, SEP_SPI2_SIZE) < 0) ||
         hv_map_hook(HV_MESA_MBOX_ALIAS_BASE, sep_mbox_hook, HV_MESA_MBOX_ALIAS_SIZE) < 0 ||
         hv_map_hook(HV_MESA_GPIO_ALIAS_BASE, sep_gpio_hook, HV_MESA_GPIO_ALIAS_SIZE) < 0) {
         printf("HV: T8152 SEP: failed to register Stage-2 hooks\n");

@@ -14,6 +14,9 @@
 #if defined(AURA_WINDOWS) && defined(ESP_STAGE2)
 #include "hv/windows/hv.h"
 #include "hv/windows/hv_s2r.h"
+#ifdef WINDOWS_TOUCHID
+#include "hv/windows/hv_sep_j804.h"
+#endif
 #endif
 #include "nvme.h"
 #include "secboot.h"
@@ -816,6 +819,11 @@ int payload_run(void)
             return -1;
         }
         secboot_measure("esp-winmu", mu_img, mu_size, SECBOOT_UNSIGNED);
+#ifdef WINDOWS_TOUCHID
+        /* Touch ID's xART store, while this stage still owns NVMe; Windows owns it afterwards. */
+        if (chip_id == T8142 && hv_sep_j804_snapshot_xart_nvme() < 0)
+            printf("Payload: winmu: no xART copy; Touch ID will run without xART\n");
+#endif
         if (!nvme_shutdown()) {
             rust_free_image(mu_img, mu_size);
             return -1;

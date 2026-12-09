@@ -88,6 +88,12 @@ typedef bool (*j804_sep_block_read_fn)(void *opaque, u64 lba, u32 count, void *b
 void hv_sep_j804_discover_xart_nvme(j804_sep_block_read_fn read_fn, void *opaque, u64 nsze,
                                     u8 *scratch_4k);
 
+/*
+ * A boot after which Windows owns NVMe natively (winmu=): locate the xART .gl store and copy it
+ * while Aura still owns the controller. Call before the NVMe handoff and before
+ * hv_sep_j804_prepare(); xART is then served read-only from the copy. 0 when copied.
+ */
+int hv_sep_j804_snapshot_xart_nvme(void);
 int hv_sep_j804_prepare(void);
 bool hv_sep_j804_ready(void);
 bool hv_sep_j804_xart_hvc(u64 regs[4]);

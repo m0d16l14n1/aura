@@ -30,6 +30,7 @@
 #include "hv_sw_vel2.h"
 #include "hv_power.h"
 #include "hv_scanout.h"
+#include "hv_sep_j804.h"
 #include "windows_gpu_fw.h"
 #include "malloc.h"
 #include "mcc.h"
@@ -1882,6 +1883,15 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
     /* J813 AOP audio (hv_audio_j813.c): DMA arena, dart-aop streams and handoff for AppleAopAudio. */
     if (hv_audio_j813_prepare() < 0)
         printf("HV: standalone audio setup failed (non-fatal)\n");
+#endif
+#ifdef WINDOWS_TOUCHID
+    /*
+     * Touch ID (hv_sep_j804.c): SEP mailbox and GPIO aliases, the read-only handoff and the
+     * dart-sep DMA arena for AppleMesaBio. After the MMIO map (its hooks sit on top of it) and
+     * before guest RAM is placed (its buffers come from Aura's heap). Not fatal.
+     */
+    if (chip_id == T8142 && hv_sep_j804_prepare() < 0)
+        printf("HV: standalone Touch ID setup failed (non-fatal)\n");
 #endif
 
     /*
