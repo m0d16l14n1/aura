@@ -40,6 +40,15 @@
 #define HV_SEP_XART_OP_WRITE_BLOCK 2ULL
 #define HV_SEP_XART_OP_ARM_WRITES  3ULL
 #define HV_SEP_XART_ARM_MAGIC      0x57494E5841525431ULL /* "WINXART1" */
+/*
+ * Native write window (host or standalone boot where Windows' AppleNvme owns the SSD): the
+ * guest writes xART blocks itself through its disk stack, only inside the window published in
+ * the handoff (struct j804_mesa_xart_window); EL2 never writes the SSD. A driver that knows this
+ * arms with ARM_NATIVE_MAGIC, and WRITE_BLOCK then only updates EL2's copy, so the SEP's reads
+ * stay coherent. Older drivers never see WRITE_OK on such a boot and stay read-only.
+ */
+#define HV_SEP_XART_ARM_NATIVE_MAGIC   0x57494E5841525432ULL /* "WINXART2" */
+#define HV_SEP_XART_INFO_NATIVE_WINDOW (1ULL << 4)
 
 #define J804_MESA_HANDOFF_MAGIC   0x4D4553414A383034ULL /* "MESAJ804" */
 #define J804_MESA_HANDOFF_VERSION 1U
@@ -50,6 +59,26 @@
 #define J804_MESA_FLAG_DART_MAPPED   (1U << 3)
 #define J804_MESA_FLAG_XART_FOUND    (1U << 4)
 #define J804_MESA_FLAG_XART_WRITE_OK (1U << 5)
+#define J804_MESA_FLAG_XART_NATIVE_WINDOW (1U << 6)
+
+/* At this offset in the 64 KiB handoff region (past the largest lpol + ibot) when flag bit 6. */
+#define J804_MESA_XART_WINDOW_OFFSET  0xFC00U
+#define J804_MESA_XART_WINDOW_MAGIC   0x314E495754524158ULL /* "XARTWIN1" */
+#define J804_MESA_XART_WINDOW_VERSION 1U
+
+struct j804_mesa_xart_window {
+    u64 magic;
+    u32 version;
+    u32 block_size;     /* 4096: one xART block is one disk LBA */
+    u64 first_lba;      /* disk LBA of .gl block 0 */
+    u32 blocks;         /* 1536 */
+    u32 reserved0;
+    u8 disk_guid[16];   /* GPT header DiskGUID of the SSD */
+    u64 disk_blocks;    /* namespace size in LBAs */
+    u8 part_guid[16];   /* unique GUID of the iBoot System Container partition */
+    u64 part_first_lba; /* its GPT range; the window lies inside it */
+    u64 part_last_lba;
+};
 
 struct j804_mesa_handoff {
     u64 magic;

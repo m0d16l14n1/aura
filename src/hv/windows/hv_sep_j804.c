@@ -148,6 +148,14 @@ static bool xart_write_ok;
 static bool xart_writes_armed;
 static u64 xart_gl_first_lba;
 static u64 xart_gl_byte_off;
+/* What the GPT walk saw, for the native write window (struct j804_mesa_xart_window). */
+static u8 xart_disk_guid[16];
+static u8 xart_part_guid[16];
+static u64 xart_part_first, xart_part_last, xart_disk_blocks;
+/* Snapshot boot: the APFS single-owner check passed, so Windows may write inside the window. */
+static bool xart_snapshot_writable;
+/* A driver armed the native window: WRITE_BLOCK updates only the snapshot. */
+static bool xart_native_armed;
 /*
  * winmu= boot: the whole .gl store, read while Aura still owned NVMe (Windows' AppleNvme owns the
  * controller afterwards, so the HVC cannot reach the disk). Reads are served from it; it is never
@@ -592,6 +600,8 @@ void hv_sep_j804_discover_xart_nvme(j804_sep_block_read_fn read_fn, void *opaque
         return;
     if (memcmp(scratch_4k, "EFI PART", 8) != 0)
         return;
+    memcpy(xart_disk_guid, scratch_4k + 0x38, sizeof(xart_disk_guid));
+    xart_disk_blocks = nsze;
 
     u64 ent_lba = rd64(scratch_4k, 0x48);
     u32 ent_count = rd32(scratch_4k, 0x50);
@@ -615,6 +625,7 @@ void hv_sep_j804_discover_xart_nvme(j804_sep_block_read_fn read_fn, void *opaque
             if (memcmp(e, isc_type_guid, 16) == 0) {
                 isc_first = rd64(e, 0x20);
                 isc_last = rd64(e, 0x28);
+                memcpy(xart_part_guid, e + 0x10, sizeof(xart_part_guid));
                 if (isc_first > 0 && isc_last >= isc_first && isc_last < nsze)
                     found_isc = true;
                 break;
@@ -642,6 +653,8 @@ void hv_sep_j804_discover_xart_nvme(j804_sep_block_read_fn read_fn, void *opaque
     }
 
     xart_gl_first_lba = isc_first + gl_paddr;
+    xart_part_first = isc_first;
+    xart_part_last = isc_last;
     xart_gl_byte_off = gl_paddr * APFS_BLOCK;
     xart_write_ok = w_ok;
     xart_discovered = true;
@@ -693,7 +706,11 @@ int hv_sep_j804_snapshot_xart_nvme(void)
         memcpy(store + (u64)i * APFS_BLOCK, id, APFS_BLOCK);
     }
     nvme_clear_fence();
-    /* Nothing can be written back once Windows owns NVMe. */
+    /*
+     * EL2 never writes the SSD once Windows owns NVMe. If the APFS single-owner check passed,
+     * Windows may write inside the published window itself (J804_MESA_FLAG_XART_NATIVE_WINDOW).
+     */
+    xart_snapshot_writable = xart_write_ok;
     xart_write_ok = false;
     if (store) {
         xart_snapshot = store;
@@ -1101,6 +1118,8 @@ bool hv_sep_j804_xart_hvc(u64 regs[4])
                 flags |= 4ULL;
             if (sep_warm_shmem_sent)
                 flags |= 8ULL;
+            if (xart_snapshot && xart_snapshot_writable)
+                flags |= HV_SEP_XART_INFO_NATIVE_WINDOW;
             regs[1] = 0;
             regs[2] = xart_discovered ? APFS_GL_BLOCKS : 0;
             regs[3] = flags;
@@ -1121,6 +1140,18 @@ bool hv_sep_j804_xart_hvc(u64 regs[4])
             return true;
         }
         case HV_SEP_XART_OP_WRITE_BLOCK: {
+            if (xart_snapshot) {
+                /*
+                 * Native window: the guest already wrote, flushed and read back this block on
+                 * the SSD. Keep EL2's copy coherent for the SEP's next read. Never the SSD.
+                 */
+                if (!xart_discovered || !xart_native_armed || arg0 >= APFS_GL_BLOCKS ||
+                    (arg1 & (APFS_BLOCK - 1)) || arg1 + APFS_BLOCK > HV_MESA_ARENA_SIZE)
+                    return true;
+                memcpy(xart_snapshot + arg0 * APFS_BLOCK, sep_arena_buf + arg1, APFS_BLOCK);
+                regs[1] = 0;
+                return true;
+            }
             if (!xart_discovered || !xart_write_ok || !xart_writes_armed ||
                 arg0 >= APFS_GL_BLOCKS)
                 return true;
@@ -1133,6 +1164,16 @@ bool hv_sep_j804_xart_hvc(u64 regs[4])
             return true;
         }
         case HV_SEP_XART_OP_ARM_WRITES: {
+            if (arg0 == HV_SEP_XART_ARM_NATIVE_MAGIC) {
+                if (!xart_discovered || !xart_snapshot || !xart_snapshot_writable)
+                    return true;
+                xart_native_armed = true;
+                xart_writes_armed = true;
+                printf("HV: SEP: xART native write window armed: Windows writes the SSD, EL2 "
+                       "keeps its copy coherent\n");
+                regs[1] = 0;
+                return true;
+            }
             if (arg0 != HV_SEP_XART_ARM_MAGIC || !xart_discovered || !xart_write_ok || xart_snapshot ||
                 hv_ahci_nvme_read_only())
                 return true;
@@ -1313,6 +1354,31 @@ int hv_sep_j804_prepare(void)
         h->xart_gl_byte_off = xart_gl_byte_off;
         if (xart_write_ok)
             h->flags |= J804_MESA_FLAG_XART_WRITE_OK;
+    }
+
+    /* Windows owns the SSD and may write the .gl store itself: publish exactly where. */
+    if (xart_discovered && xart_snapshot && xart_snapshot_writable &&
+        off + ibot[1] <= J804_MESA_XART_WINDOW_OFFSET &&
+        xart_part_first && xart_part_last >= xart_part_first &&
+        xart_gl_first_lba >= xart_part_first &&
+        xart_gl_first_lba + APFS_GL_BLOCKS - 1 <= xart_part_last &&
+        xart_part_last < xart_disk_blocks) {
+        struct j804_mesa_xart_window *w =
+            (struct j804_mesa_xart_window *)(sep_handoff_buf + J804_MESA_XART_WINDOW_OFFSET);
+        w->magic = J804_MESA_XART_WINDOW_MAGIC;
+        w->version = J804_MESA_XART_WINDOW_VERSION;
+        w->block_size = APFS_BLOCK;
+        w->first_lba = xart_gl_first_lba;
+        w->blocks = (u32)APFS_GL_BLOCKS;
+        memcpy(w->disk_guid, xart_disk_guid, sizeof(w->disk_guid));
+        w->disk_blocks = xart_disk_blocks;
+        memcpy(w->part_guid, xart_part_guid, sizeof(w->part_guid));
+        w->part_first_lba = xart_part_first;
+        w->part_last_lba = xart_part_last;
+        h->flags |= J804_MESA_FLAG_XART_NATIVE_WINDOW;
+        printf("HV: SEP: xART native write window published (%u blocks at iSC+0x%lx); "
+               "Windows writes it, EL2 never does\n",
+               (u32)APFS_GL_BLOCKS, xart_gl_byte_off);
     }
 
     if ((hw->t8110_dart ? sep_map_t8110_sid0(hw->t8110_dart, (u64)sep_arena_buf, h)
