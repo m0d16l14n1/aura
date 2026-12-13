@@ -461,8 +461,6 @@ void t8152_unowned_irq(u32 irq);
 int hv_t8152_first_set(const u32 *map);
 bool hv_gic_cpuif_active(void);
 void hv_gic_cpuif_set_pending(u32 intid);
-/* A physical SPI, pended on the CPU interface its GICD_IROUTER names. */
-void hv_gic_cpuif_set_pending_spi(u32 intid);
 void hv_gic_cpuif_timer_pend(bool physical);
 void hv_gic_cpuif_clear_pending(u32 intid);
 void hv_gic_cpuif_send_sgi(u64 val);
