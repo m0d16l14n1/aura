@@ -2029,12 +2029,17 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
 #ifdef WINDOWS_UNIFIED_DISPLAY
     /*
      * Mu (AuraJ813UnifiedDisplay.c): exactly u32 1 selects the unified GPU+panel device AURA8171
-     * and withholds AURA8170 + AURA8180. Written only for J813, as the launcher's "j813-v1".
+     * and withholds AURA8170 + AURA8180. Written for T8142 MacBook Air (J813/J815).
      */
     u32 model_len = 0;
     const char *model = adt_getprop(adt, 0, "model", &model_len);
-    if (chip_id == T8142 && board_id == 0x24 && model && model_len == sizeof("Mac17,3") &&
-        !memcmp(model, "Mac17,3", model_len)) {
+    bool t8142_unified =
+        chip_id == T8142 && model &&
+        ((board_id == 0x24 && model_len == sizeof("Mac17,3") &&
+          !memcmp(model, "Mac17,3", model_len)) ||
+         (board_id == 0x26 && model_len == sizeof("Mac17,4") &&
+          !memcmp(model, "Mac17,4", model_len)));
+    if (t8142_unified) {
         u32 unified = 1;
         if (!hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
                                           "aura,windows-unified-display-v1", &unified,
