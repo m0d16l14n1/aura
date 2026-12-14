@@ -32,6 +32,7 @@
 #include "utils.h"
 
 #define J813_BOARD_ID 0x24
+#define J815_BOARD_ID 0x26
 
 #define J813_DART_AOP_BASE 0x390FC0000UL
 #define T8110_TLB_CMD          0x80UL
@@ -274,9 +275,10 @@ static void audio_j813_adt_metadata(struct j813_audio_handoff *h)
             memcpy(b->bop_config, v, len);
             b->flags |= J804_AUDIO_FLAG_BOP_VALID;
         }
-        /* One 8-byte row per amp in speaker-config order: four on J813. */
+        /* One 8-byte row per amp in speaker-config order: four on J813, six on J815. */
         v = adt_getprop(adt, spk, "amp-tx-zd-config", &len);
-        if (v && len == 4 * sizeof(b->amp_tx_zd[0]))
+        if (v && len > 0 && len <= sizeof(b->amp_tx_zd) &&
+            (len % sizeof(b->amp_tx_zd[0])) == 0)
             memcpy(b->amp_tx_zd, v, len);
         v = adt_getprop(adt, spk, "speaker-config", &len);
         if (v && len > 0 && len <= sizeof(b->speaker_config)) {
@@ -309,7 +311,7 @@ static void audio_j813_adt_metadata(struct j813_audio_handoff *h)
 
 int hv_audio_j813_prepare(void)
 {
-    if (chip_id != T8142 || board_id != J813_BOARD_ID)
+    if (chip_id != T8142 || (board_id != J813_BOARD_ID && board_id != J815_BOARD_ID))
         return 0;
     if (audio_j813_prepared)
         return 0;
@@ -360,23 +362,26 @@ int hv_audio_j813_prepare(void)
     audio_j813_adt_metadata(h);
 
     h->ext_magic = J813_AUDIO_EXT_MAGIC;
-    h->ext_board_id = J813_BOARD_ID;
+    h->ext_board_id = board_id;
     h->ext_dva_leap_base = J813_DVA_SID0;
-    h->ext_amp_count = 4;
+    if (b->speaker_config_len == 4U * 4U || b->speaker_config_len == 6U * 4U)
+        h->ext_amp_count = b->speaker_config_len / 4U;
+    else
+        h->ext_amp_count = (board_id == J815_BOARD_ID) ? 6U : 4U;
 
     dc_civac_range(h, HV_AUDIO_HANDOFF_SIZE);
     sysop("dsb sy");
     if (hv_map_hw(HV_AUDIO_ARENA_IPA, (u64)arena, HV_AUDIO_ARENA_SIZE) < 0 ||
         hv_map_hw_ro(HV_AUDIO_HANDOFF_BASE, (u64)h, HV_AUDIO_HANDOFF_SIZE) < 0) {
-        printf("HV: J813 Audio: stage-2 mapping failed; audio disabled\n");
+        printf("HV: T8142 Audio: stage-2 mapping failed; audio disabled\n");
         return -1;
     }
 
     audio_j813_prepared = true;
-    printf("HV: J813 Audio: ready (handoff 0x%lx, arena IPA 0x%lx -> PA 0x%lx, flags 0x%x, "
-           "bop %s, dcblk %s)\n",
-           HV_AUDIO_HANDOFF_BASE, HV_AUDIO_ARENA_IPA, (u64)arena, b->flags,
-           (b->flags & J804_AUDIO_FLAG_BOP_VALID) ? "valid" : "absent",
+    printf("HV: T8142 Audio: ready (board 0x%x, amps %u, handoff 0x%lx, arena IPA 0x%lx -> PA 0x%lx, "
+           "flags 0x%x, bop %s, dcblk %s)\n",
+           board_id, h->ext_amp_count, HV_AUDIO_HANDOFF_BASE, HV_AUDIO_ARENA_IPA, (u64)arena,
+           b->flags, (b->flags & J804_AUDIO_FLAG_BOP_VALID) ? "valid" : "absent",
            (b->flags & J813_AUDIO_FLAG_DCBLK_VALID) ? "valid" : "absent");
     return 0;
 }
