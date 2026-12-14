@@ -13,6 +13,7 @@
 #include "display.h"
 #include "firmware.h"
 #include "heapblock.h"
+#include "malloc.h"
 #if defined(AURA_WINDOWS) && defined(ESP_STAGE2)
 #include "hv/windows/hv.h"
 #ifdef WINDOWS_TOUCHID
@@ -614,6 +615,42 @@ int payload_run(void)
             return -1;
         }
         secboot_measure("esp-winmu", mu_img, mu_size, SECBOOT_UNSIGNED);
+        void *mu_dec = NULL;
+        size_t mu_dec_size = 0;
+        if (mu_size >= 18 && ((const u8 *)mu_img)[0] == 0x1f && ((const u8 *)mu_img)[1] == 0x8b) {
+            const u8 *tail = (const u8 *)mu_img + mu_size - 4;
+            unsigned int dest_len = (unsigned int)tail[0] | ((unsigned int)tail[1] << 8) |
+                                    ((unsigned int)tail[2] << 16) | ((unsigned int)tail[3] << 24);
+            unsigned int src_len = (unsigned int)mu_size;
+            if (dest_len < 0x10000u || dest_len > (64u << 20)) {
+                printf("Payload: winmu gzip size out of range (%u)\n", dest_len);
+                rust_free_image(mu_img, mu_size);
+                winmu_fail("Mu gzip size out of range");
+                nvme_shutdown();
+                return -1;
+            }
+            mu_dec = malloc(dest_len);
+            if (!mu_dec) {
+                printf("Payload: winmu gzip OOM (%u bytes)\n", dest_len);
+                rust_free_image(mu_img, mu_size);
+                winmu_fail("Mu gzip buffer allocation failed");
+                nvme_shutdown();
+                return -1;
+            }
+            int gz_ret = tinf_gzip_uncompress(mu_dec, &dest_len, mu_img, &src_len);
+            rust_free_image(mu_img, mu_size);
+            mu_img = NULL;
+            mu_size = 0;
+            if (gz_ret != TINF_OK) {
+                printf("Payload: winmu gzip decompress failed (%d)\n", gz_ret);
+                free(mu_dec);
+                winmu_fail("Mu gzip decompress failed");
+                nvme_shutdown();
+                return -1;
+            }
+            printf("Payload: winmu gzip decompressed %u -> %u bytes\n", src_len, dest_len);
+            mu_dec_size = dest_len;
+        }
         /*
          * Mu's ANS DXE, then Windows' AppleNvme, start ANS themselves and power nothing on.
          * On T8142 nvme_shutdown() gates ANS's storage power off, so hand ANS on as iBoot
@@ -640,12 +677,20 @@ int payload_run(void)
         }
         if (!ans_handed_on) {
             printf("Payload: winmu: ANS could not be handed on to Mu\n");
-            rust_free_image(mu_img, mu_size);
+            if (mu_dec)
+                free(mu_dec);
+            else
+                rust_free_image(mu_img, mu_size);
             winmu_fail("ANS could not be handed on to Mu");
             return -1;
         }
-        hv_boot_windows_mu_standalone(mu_img, mu_size);
-        rust_free_image(mu_img, mu_size);
+        if (mu_dec) {
+            hv_boot_windows_mu_standalone(mu_dec, mu_dec_size);
+            free(mu_dec);
+        } else {
+            hv_boot_windows_mu_standalone(mu_img, mu_size);
+            rust_free_image(mu_img, mu_size);
+        }
         winmu_fail("the hypervisor refused to start the guest (see the HV: lines above)");
         return -1;
     }
