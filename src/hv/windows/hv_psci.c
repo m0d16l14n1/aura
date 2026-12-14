@@ -1379,6 +1379,8 @@ int hv_psci_features(unsigned int function_id)
     /* Exact IDs avoid accepting unrelated SMCs that share their low 5 bits. */
     switch (function_id) {
         case PSCI_GET_VERSION_FUNCTION_ID:
+        case PSCI_SUSPEND_CPU_ARM32_FUNCTION_ID:
+        case PSCI_SUSPEND_CPU_ARM64_FUNCTION_ID:
         case PSCI_CPU_ON_ARM32_FUNCTION_ID:
         case PSCI_CPU_ON_ARM64_FUNCTION_ID:
         case PSCI_CPU_OFF_FUNCTION_ID:
@@ -1421,6 +1423,7 @@ uint64_t hv_psci_mem_protect(unsigned int enable_mem_protect)
     return PSCI_STATUS_NOT_SUPPORTED;
 }
 
+extern u64 hv_rendezvous_pending;
 u32 hv_psci_calls[HV_PSCI_CALL_SLOTS];
 
 bool hv_handle_psci_smc(struct exc_info *ctx)
@@ -1446,6 +1449,20 @@ bool hv_handle_psci_smc(struct exc_info *ctx)
             break;
         case PSCI_FEATURES_FUNCTION_ID:
             result = hv_psci_features(a1);
+            break;
+        case PSCI_SUSPEND_CPU_ARM32_FUNCTION_ID:
+        case PSCI_SUSPEND_CPU_ARM64_FUNCTION_ID:
+            /*
+             * PSCI 1.0 §5.4.2 allows demoting power-down to standby retention:
+             * execute WFI cleanly under the hypervisor's standby timer pacing
+             * if no virtual interrupt or rendezvous is pending.
+             */
+            if (mrs(ISR_EL1) == 0 && !(mrs(HCR_EL2) & (HCR_VI | HCR_VF)) &&
+                __atomic_load_n(&hv_rendezvous_pending, __ATOMIC_ACQUIRE) == 0) {
+                sysop("dsb sy");
+                sysop("wfi");
+            }
+            result = PSCI_STATUS_SUCCESS;
             break;
         case PSCI_CPU_ON_ARM32_FUNCTION_ID:
         case PSCI_CPU_ON_ARM64_FUNCTION_ID:

@@ -112,6 +112,17 @@ static const struct hv_aic_alias hv_aic_aliases_t8142[] = {
     {955, 1746},
     {956, 1747},
     {957, 1748},
+    /* External DCP (dcpext0/1) & DisplayPort/HDMI audio (admac-dispext0/1) identity entries */
+    {856, 856},  /* dcpext0-mbox: left-front USB-C external DCP recv-not-empty */
+    {872, 872},  /* dart-dcpext0 / dart-dispext0 fault */
+    {894, 894},  /* admac-dispext0: left-front USB-C DP/HDMI audio TX */
+    {895, 895},  /* dart-dispext0-isoc fault */
+    {896, 896},  /* admac-dispext0-ced-ssw */
+    {928, 928},  /* dcpext1-mbox: left-rear USB-C external DCP recv-not-empty */
+    {947, 947},  /* dart-dcpext1 / dart-dispext1 fault */
+    {969, 969},  /* admac-dispext1: left-rear USB-C DP/HDMI audio TX */
+    {970, 970},  /* dart-dispext1-isoc fault */
+    {971, 971},  /* admac-dispext1-ced-ssw */
 };
 
 /*
