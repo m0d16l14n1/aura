@@ -3,8 +3,8 @@
  * The SMC's part of a sleep of the SoC under Windows: the warning and the commit's notices on the
  * way down, the notices back after the wake.  Follows the Linux SMC driver's last stop and wake for
  * the M5 (drivers/mfd/macsmc.c, apple_smc_last_stop() and apple_smc_sleep_wake() with
- * apple_smc_t8142_hw; GPL-2.0-only OR MIT).  Nothing in aura calls this yet.  The gaps and the pmVC
- * values are the M5's: only the T8142 path may call it until another SoC's are checked.
+ * apple_smc_t8142_hw; GPL-2.0-only OR MIT).  winsleep=5 calls it (hv_s2r_soc.h, 18).  The gaps and
+ * the pmVC values are the M5's: only the T8142 path may call it until another SoC's are checked.
  *
  * The SMC keeps running through the sleep, on the session Windows's SMC driver opened.  Windows is
  * frozen for all of this and never learns that the SoC slept, so both halves are sent from here,
@@ -32,8 +32,9 @@
  *     follows, and wake() follows either way.
  *  2. The SMC reads a key's value from the buffer its session's INITIALIZE gave.  Sending another
  *     INITIALIZE here could move it under the guest's driver, so none is sent: the caller passes
- *     the guest's buffer, and prepare() refuses one that is 0, or whose 8 bytes are not inside the
- *     SMC's SRAM window the caller took from the ADT.
+ *     the guest's buffer, and prepare() refuses one that is 0, not on a 4-byte boundary (the
+ *     window is device memory, read and written a word at a time), or whose 8 bytes are not
+ *     inside the SMC's SRAM window the caller took from the ADT (hv_s2r_smc_buffer_ok()).
  *  3. A command of the guest's is under way at the freeze: its answer would be taken here.
  *     prepare() refuses while a message waits in the outbox or the inbox cannot take one, and
  *     takes nothing from either.  The guest's driver votes only with nothing in flight.
@@ -50,8 +51,9 @@
  *  7. An answer given up on arrives after the wake and matches one of the guest's 4-bit ids.
  *     wake() first waits (bounded) for any answer still owed; if one stays missing, @late is set,
  *     @wake_failed names the step it belongs to, nothing more goes to the SMC, and the caller has
- *     the guest's driver start its session over.  The SMC may then still be warned (@warned) and
- *     hold pmVC (@pmvc_sent): the caller passes both on, and the guest's driver sends waka and
+ *     the guest's driver start its session over.  The SMC may then still be warned (slpw out,
+ *     waka not: @warned without @waka_sent) and hold pmVC (@pmvc_sent without @pmvc_back_sent):
+ *     the caller passes both on (hv_s2r_smc_word()), and the guest's driver sends waka and
  *     pmVC = 0x100 on its new session.
  *  8. The idle notice was sent and the wake half is not: every later SMC command fails.  wake()
  *     sends the AP on notice whenever stop() sent (or tried) the idle notice, and waka (and pmVC
@@ -60,7 +62,12 @@
  *     (rtkit_idle(), rtkit_sleep() and smc_shutdown() would; they are not used).
  * 10. Message ids: the guest's driver keeps its own count, which is not known here.  The ids used
  *     here run on from @next_id.  The firmware echoes them; whether it checks their order is not
- *     known (none of aura's, Linux's or Glass's sessions start from the others' count).
+ *     known (none of aura's, Linux's or Glass's sessions start from the others' count).  The
+ *     word gives the guest the next one.
+ * 11. The guest's buffer is registered, but a command of the guest's is still in flight (3).  Its
+ *     answer can carry the same 4-bit id as slpw's and be taken for it.  Registering the buffer
+ *     is not consent to a sleep: the consent is the guest's SOC_ALLOW (hv.h), which its power
+ *     driver gives only once the SMC driver voted with nothing in flight.
  */
 
 #ifndef HV_S2R_SMC_H
@@ -120,7 +127,9 @@ enum hv_s2r_smc_step {
     HV_S2R_SMC_STEP_MBSW,
     HV_S2R_SMC_STEP_WAKA,
     HV_S2R_SMC_STEP_PMVC_BACK,
+    HV_S2R_SMC_STEPS,
 };
+_Static_assert(HV_S2R_SMC_STEPS <= 16, "a step is four bits of hv_s2r_smc_word()");
 
 struct hv_s2r_smc {
     /* in */
@@ -134,6 +143,10 @@ struct hv_s2r_smc {
     bool warned;    /* slpw went out */
     bool pmvc_sent; /* pmVC = 0x101 went out */
     bool idle_sent; /* the idle notice went out, answered or not */
+
+    /* what wake() sent: the SMC is no longer warned, no longer holds pmVC */
+    bool waka_sent;
+    bool pmvc_back_sent;
 
     /* the command waiting for its answer, if any */
     bool pending;
@@ -158,6 +171,48 @@ struct hv_s2r_smc {
     uint32_t events, last_event, foreign, echoed;
     uint32_t stop_us, wake_us; /* the sum of the waits each half made */
 };
+
+/* 2: @shmem's 8 bytes inside the window @base, @size, on a 4-byte boundary. */
+static inline bool hv_s2r_smc_buffer_ok(uint64_t base, uint64_t size, uint64_t shmem)
+{
+    return shmem && !(shmem & 3) && size >= 8 && base + size >= base && shmem >= base &&
+           shmem - base <= size - 8;
+}
+
+/*
+ * 7, 10: AURASTBY op 7's answer (HV_STANDBY_CTL_SOC_SMC_BUFFER, hv.h), for the guest's SMC driver
+ * after a change of op 6's word: what the last sleep's two halves left it.  @wakes is op 6's count
+ * of that sleep (0: none yet this boot).  HV_S2R_SMC_WORD_ACCEPTED is always set, so an aura
+ * without the op (x0 = 0) reads as a refusal.
+ */
+#define HV_S2R_SMC_WORD_WAKES       0xffffffffULL
+#define HV_S2R_SMC_WORD_LATE        (1ULL << 32) /* an answer may land on the guest's next id */
+#define HV_S2R_SMC_WORD_WARNED      (1ULL << 33) /* slpw out, waka not: the guest sends waka */
+#define HV_S2R_SMC_WORD_PMVC        (1ULL << 34) /* 0x101 out, 0x100 not: the guest sends it */
+#define HV_S2R_SMC_WORD_STOP_FAILED 35           /* 4 bits, enum hv_s2r_smc_step */
+#define HV_S2R_SMC_WORD_WAKE_FAILED 39           /* 4 bits */
+#define HV_S2R_SMC_WORD_NEXT_ID     43           /* 4 bits: the next id after aura's */
+#define HV_S2R_SMC_WORD_EVENTS      47           /* 8 bits, at most 255: events taken here (4) */
+#define HV_S2R_SMC_WORD_FOREIGN     55           /* 8 bits, at most 255 (5) */
+#define HV_S2R_SMC_WORD_ACCEPTED    (1ULL << 63)
+
+static inline uint64_t hv_s2r_smc_word(const struct hv_s2r_smc *s, uint32_t wakes)
+{
+    uint64_t w = HV_S2R_SMC_WORD_ACCEPTED | wakes;
+
+    if (s->late)
+        w |= HV_S2R_SMC_WORD_LATE;
+    if (s->warned && !s->waka_sent)
+        w |= HV_S2R_SMC_WORD_WARNED;
+    if (s->pmvc_sent && !s->pmvc_back_sent)
+        w |= HV_S2R_SMC_WORD_PMVC;
+    w |= (uint64_t)(s->stop_failed & 15) << HV_S2R_SMC_WORD_STOP_FAILED;
+    w |= (uint64_t)(s->wake_failed & 15) << HV_S2R_SMC_WORD_WAKE_FAILED;
+    w |= (uint64_t)(s->next_id & 15) << HV_S2R_SMC_WORD_NEXT_ID;
+    w |= (uint64_t)(s->events > 255 ? 255 : s->events) << HV_S2R_SMC_WORD_EVENTS;
+    w |= (uint64_t)(s->foreign > 255 ? 255 : s->foreign) << HV_S2R_SMC_WORD_FOREIGN;
+    return w;
+}
 
 enum hv_s2r_smc_refusal hv_s2r_smc_prepare(struct hv_s2r_smc *s, const struct hv_s2r_smc_io *io,
                                            uint64_t sram_base, uint64_t sram_size, uint64_t shmem);

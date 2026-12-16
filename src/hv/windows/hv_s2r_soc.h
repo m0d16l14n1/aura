@@ -79,6 +79,17 @@
  *     random seed and the counter, on the M5 whether winsleep is on or not.  Two boots share a
  *     tag only by chance (2^-31), and then only if they also share the count.  Drivers compare
  *     the word for equality only.
+ * 18. The SMC.  Its sleep warning and the commit's notices go out on the guest's own session
+ *     (hv_s2r_smc.h), which needs the session's buffer: the guest's SMC driver gives it with
+ *     AURASTBY op 7 (HV_STANDBY_CTL_SOC_SMC_BUFFER), checked against the SMC's SRAM window from
+ *     the ADT.  No window or no mailbox in the ADT leaves winsleep=5 off; no buffer is a standing
+ *     reason (HV_S2R_SOC_SMC_NO_BUFFER), a message in the mailbox one that backs off
+ *     (HV_S2R_SOC_SMC_BUSY), both before anything is armed.  The warning goes out after every
+ *     refusal and after the PMP, before the last watchdog, as the Linux driver's T8142 last stop
+ *     does; the PMU's alarm counts from prepare()'s clock read, so its 0.6 s at most do not make
+ *     the wake late.  The wake half runs right after woke(), under the watchdog, and op 7's
+ *     answer then tells the guest what it left (a late answer, waka or pmVC not sent): that is
+ *     the guest's to finish on its session, and not a failure of the sleep.
  *
  * Kept free of other aura headers so the host tests can compile it alone.
  */
@@ -93,19 +104,21 @@
 /* Why there is no sleep now.  At most 31: it is five bits of the report word. */
 enum hv_s2r_soc_verdict {
     HV_S2R_SOC_OK = 0,
-    HV_S2R_SOC_OFF,         /* not winsleep=5, or its set-up failed (1) */
-    HV_S2R_SOC_STOPPED,     /* an earlier sleep did not come back whole (2) */
-    HV_S2R_SOC_UNPROVEN,    /* no whole freeze came back yet (2) */
-    HV_S2R_SOC_NOT_ALLOWED, /* the guest did not give its devices up (3) */
-    HV_S2R_SOC_BLOCKED,     /* the query has a reason (3) */
-    HV_S2R_SOC_TOO_SOON,    /* a guest timer is too near (5) */
-    HV_S2R_SOC_PENDING,     /* the boot core has an interrupt (6) */
-    HV_S2R_SOC_BACKOFF,     /* a step refused a moment ago (7) */
-    HV_S2R_SOC_PCIE,        /* the PCIe block is half on (7) */
-    HV_S2R_SOC_PMU_BUSY,    /* prepare(): another user on the PMU's bus (7) */
-    HV_S2R_SOC_NO_PMU,      /* prepare(): the PMU did not answer (7) */
-    HV_S2R_SOC_AIC,         /* the AIC could not be saved (7) */
-    HV_S2R_SOC_REFUSED,     /* the boot core's own registers cannot be saved */
+    HV_S2R_SOC_OFF,           /* not winsleep=5, or its set-up failed (1) */
+    HV_S2R_SOC_STOPPED,       /* an earlier sleep did not come back whole (2) */
+    HV_S2R_SOC_UNPROVEN,      /* no whole freeze came back yet (2) */
+    HV_S2R_SOC_NOT_ALLOWED,   /* the guest did not give its devices up (3) */
+    HV_S2R_SOC_BLOCKED,       /* the query has a reason (3) */
+    HV_S2R_SOC_TOO_SOON,      /* a guest timer is too near (5) */
+    HV_S2R_SOC_PENDING,       /* the boot core has an interrupt (6) */
+    HV_S2R_SOC_BACKOFF,       /* a step refused a moment ago (7) */
+    HV_S2R_SOC_PCIE,          /* the PCIe block is half on (7) */
+    HV_S2R_SOC_PMU_BUSY,      /* prepare(): another user on the PMU's bus (7) */
+    HV_S2R_SOC_NO_PMU,        /* prepare(): the PMU did not answer (7) */
+    HV_S2R_SOC_AIC,           /* the AIC could not be saved (7) */
+    HV_S2R_SOC_REFUSED,       /* the boot core's own registers cannot be saved */
+    HV_S2R_SOC_SMC_NO_BUFFER, /* the guest's SMC driver gave no buffer (18) */
+    HV_S2R_SOC_SMC_BUSY,      /* a message waits in the SMC's mailbox (18) */
     HV_S2R_SOC_VERDICTS,
 };
 
@@ -136,6 +149,7 @@ struct hv_s2r_soc_state {
     unsigned long long now;        /* the host counter */
     unsigned long long not_before; /* the back-off's end, same counter (7) */
     int pcie_ready;                /* hv_s2r_t8142_pcie_ready() (7) */
+    int smc_buffer;                /* the guest gave the SMC's session buffer (18) */
 };
 
 /* The query's x0 with nothing in the way: HV_SOC_SLEEP_VALID alone (hv_soc_sleep.h). */
@@ -151,6 +165,8 @@ static inline enum hv_s2r_soc_verdict hv_s2r_soc_decide(const struct hv_s2r_soc_
         return HV_S2R_SOC_UNPROVEN;
     if (!s->allowed)
         return HV_S2R_SOC_NOT_ALLOWED;
+    if (!s->smc_buffer)
+        return HV_S2R_SOC_SMC_NO_BUFFER;
     if (s->reasons != HV_S2R_SOC_QUERY_CLEAR)
         return HV_S2R_SOC_BLOCKED;
     if (!s->alarm)
@@ -234,6 +250,8 @@ int hv_s2r_soc_can_commit(void);
 /* HV_STANDBY_CTL_SOC_ALLOW and _REVOKE; the epoch's end revokes too. */
 unsigned long long hv_s2r_soc_allow(int allow);
 int hv_s2r_soc_allowed(void);
+/* 18: AURASTBY op 7, x2 = the buffer (0 takes it back); 0 refused, else hv_s2r_smc_word(). */
+unsigned long long hv_s2r_soc_smc_buffer(unsigned long long pa);
 
 /*
  * 16, 17: AURASTBY op 6's answer, HV_S2R_SOC_GEN_VALID always set; 0 from a firmware without it.

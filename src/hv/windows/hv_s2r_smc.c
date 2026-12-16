@@ -206,8 +206,7 @@ enum hv_s2r_smc_refusal hv_s2r_smc_prepare(struct hv_s2r_smc *s, const struct hv
     s->sram_size = sram_size;
     s->shmem = shmem;
 
-    if (!shmem || shmem < sram_base || sram_base + sram_size < sram_base || shmem + 8 < shmem ||
-        shmem + 8 > sram_base + sram_size)
+    if (!hv_s2r_smc_buffer_ok(sram_base, sram_size, shmem))
         return HV_S2R_SMC_NO_BUFFER;
     if (io->can_recv(io->ctx))
         return HV_S2R_SMC_BUSY;
@@ -287,13 +286,14 @@ void hv_s2r_smc_wake(struct hv_s2r_smc *s, const struct hv_s2r_smc_io *io)
     for (int i = 7; i >= 0; i--)
         s->mbsw = s->mbsw << 8 | buf[i];
     s->mbsw_valid = true;
-    if (!command(s, io, &c, SMC_WRITE_KEY, KEY_MBSE, 4, MBSE_WAKA, NULL)) {
+    if (!command(s, io, &c, SMC_WRITE_KEY, KEY_MBSE, 4, MBSE_WAKA, &s->waka_sent)) {
         s->wake_failed = HV_S2R_SMC_STEP_WAKA;
         goto out;
     }
     if (s->pmvc_sent) {
         gap(s, io, &c, HV_S2R_SMC_WAKE_PMVC_US);
-        if (!command(s, io, &c, SMC_WRITE_KEY, KEY_PMVC, 4, HV_S2R_SMC_PMVC_WAKE, NULL))
+        if (!command(s, io, &c, SMC_WRITE_KEY, KEY_PMVC, 4, HV_S2R_SMC_PMVC_WAKE,
+                     &s->pmvc_back_sent))
             s->wake_failed = HV_S2R_SMC_STEP_PMVC_BACK;
     }
 out:

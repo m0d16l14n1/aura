@@ -7,12 +7,14 @@
 #include "hv_s2r_soc.h"
 #include "adt.h"
 #include "aic.h"
+#include "asc.h"
 #include "cpu_regs.h"
 #include "hv.h"
 #include "hv_s2r.h"
 #include "hv_s2r_aic.h"
 #include "hv_s2r_clock.h"
 #include "hv_s2r_cpu.h"
+#include "hv_s2r_smc.h"
 #include "hv_s2r_t8142.h"
 #include "hv_s2r_t8142_commit.h"
 #include "hv_s2r_t8142_pcie.h"
@@ -54,6 +56,7 @@ struct s2r_soc {
     struct hv_s2r_t8142_commit c;
     struct hv_s2r_t8142_pcie p;
     struct hv_s2r_aic aic;
+    struct hv_s2r_smc smc; /* 18 */
 } ALIGNED(128);
 
 static struct s2r_soc *soc;
@@ -68,6 +71,13 @@ static u32 soc_sleeps, soc_verdict, soc_failure;
 static u64 soc_generation; /* 16 */
 static u64 soc_boot_tag;   /* 17 */
 static u32 soc_tries[HV_S2R_SOC_VERDICTS];
+
+/* 18: the SMC's mailbox and SRAM window from the ADT, the guest's session buffer from op 7 */
+static asc_dev_t *soc_smc_asc;
+static u64 soc_smc_base, soc_smc_size;
+static bool soc_smc_ready;
+static u64 soc_smc_shmem;
+static u64 soc_smc_last = HV_S2R_SMC_WORD_ACCEPTED;
 
 static u32 soc_r32(void *ctx, u64 pa)
 {
@@ -105,6 +115,79 @@ static const struct hv_s2r_t8142_io soc_io = {
     .r64 = soc_r64,
     .w64 = soc_w64,
     .delay_us = soc_delay,
+};
+
+/* 18: the SMC's mailbox through asc.c; its SRAM is device memory, so a word at a time. */
+static bool soc_smc_can_send(void *ctx)
+{
+    return asc_can_send(ctx);
+}
+
+static bool soc_smc_can_recv(void *ctx)
+{
+    return asc_can_recv(ctx);
+}
+
+static bool soc_smc_send(void *ctx, uint64_t msg0, uint32_t ep)
+{
+    struct asc_message m = {.msg0 = msg0, .msg1 = ep};
+
+    return asc_send(ctx, &m);
+}
+
+static bool soc_smc_recv(void *ctx, uint64_t *msg0, uint32_t *ep)
+{
+    struct asc_message m;
+
+    if (!asc_recv(ctx, &m))
+        return false;
+    *msg0 = m.msg0;
+    *ep = m.msg1;
+    return true;
+}
+
+/* @pa is 4-aligned (hv_s2r_smc_buffer_ok()); a short tail keeps the word's other bytes. */
+static void soc_smc_sram_write(void *ctx, uint64_t pa, const void *buf, size_t size)
+{
+    const u8 *b = buf;
+
+    (void)ctx;
+    for (size_t i = 0; i < size; i += 4) {
+        u32 w = size - i < 4 ? read32(pa + i) : 0;
+
+        for (size_t j = 0; j < 4 && i + j < size; j++)
+            w = (w & ~(0xffU << (8 * j))) | (u32)b[i + j] << (8 * j);
+        write32(pa + i, w);
+    }
+}
+
+static void soc_smc_sram_read(void *ctx, uint64_t pa, void *buf, size_t size)
+{
+    u8 *b = buf;
+
+    (void)ctx;
+    for (size_t i = 0; i < size; i += 4) {
+        u32 w = read32(pa + i);
+
+        for (size_t j = 0; j < 4 && i + j < size; j++)
+            b[i + j] = w >> (8 * j);
+    }
+}
+
+static void soc_smc_udelay(void *ctx, uint32_t us)
+{
+    (void)ctx;
+    udelay(us);
+}
+
+static struct hv_s2r_smc_io soc_smc_io = {
+    .can_send = soc_smc_can_send,
+    .can_recv = soc_smc_can_recv,
+    .send = soc_smc_send,
+    .recv = soc_smc_recv,
+    .sram_write = soc_smc_sram_write,
+    .sram_read = soc_smc_sram_read,
+    .udelay = soc_smc_udelay,
 };
 
 /* 1 */
@@ -153,6 +236,48 @@ static bool soc_aic_layout(void)
     return soc_cfg != NULL;
 }
 
+/* 18: inside one of /arm-io's ranges, which aura maps as device memory. */
+static bool soc_in_arm_io(u64 base, u64 size)
+{
+    u32 r[6 * 16];
+    int node = adt_path_offset(adt, "/arm-io");
+    int len = node < 0 ? -1 : adt_getprop_copy(adt, node, "ranges", r, sizeof(r));
+
+    for (int i = 0; len > 0 && i + 6 <= len / 4; i += 6) {
+        u64 p = r[i + 2] | (u64)r[i + 3] << 32;
+        u64 n = r[i + 4] | (u64)r[i + 5] << 32;
+
+        if (base >= p && base - p <= n && size <= n - (base - p))
+            return true;
+    }
+    return false;
+}
+
+/* 18 */
+static bool soc_smc_init(void)
+{
+    int node = adt_path_offset(adt, "/arm-io/smc/iop-smc-nub");
+    u64 base = 0, size = 0;
+
+    if (node < 0 || ADT_GETPROP(adt, node, "region-base", &base) < 0 ||
+        ADT_GETPROP(adt, node, "region-size", &size) < 0 || !base || !size || base + size < base ||
+        !soc_in_arm_io(base, size)) {
+        printf("HV: s2r: soc: no SMC SRAM window in the ADT (0x%lx+0x%lx)\n", base, size);
+        return false;
+    }
+    soc_smc_asc = asc_init("/arm-io/smc");
+    if (!soc_smc_asc) {
+        printf("HV: s2r: soc: no SMC mailbox in the ADT\n");
+        return false;
+    }
+    soc_smc_io.ctx = soc_smc_asc;
+    soc_smc_base = base;
+    soc_smc_size = size;
+    __atomic_store_n(&soc_smc_ready, true, __ATOMIC_RELEASE);
+    printf("HV: s2r: soc: SMC SRAM window 0x%lx+0x%lx\n", base, size);
+    return true;
+}
+
 void hv_s2r_soc_init(void)
 {
     if (chip_id != T8142) {
@@ -167,6 +292,10 @@ void hv_s2r_soc_init(void)
     }
     if (!soc_aic_layout()) {
         printf("HV: s2r: soc: the AIC is not laid out as the save expects; winsleep=5 stays off\n");
+        return;
+    }
+    if (!soc_smc_init()) {
+        printf("HV: s2r: soc: the SMC cannot be told of the sleep; winsleep=5 stays off\n");
         return;
     }
     soc = memalign(__alignof__(*soc), sizeof(*soc));
@@ -199,6 +328,19 @@ unsigned long long hv_s2r_soc_allow(int allow)
 int hv_s2r_soc_allowed(void)
 {
     return __atomic_load_n(&soc_allowed, __ATOMIC_ACQUIRE);
+}
+
+/* 18: AURASTBY op 7 */
+unsigned long long hv_s2r_soc_smc_buffer(unsigned long long pa)
+{
+    if (!__atomic_load_n(&soc_smc_ready, __ATOMIC_ACQUIRE))
+        return 0;
+    if (pa && !hv_s2r_smc_buffer_ok(soc_smc_base, soc_smc_size, pa)) {
+        __atomic_store_n(&soc_smc_shmem, 0, __ATOMIC_RELEASE);
+        return 0;
+    }
+    __atomic_store_n(&soc_smc_shmem, pa, __ATOMIC_RELEASE);
+    return __atomic_load_n(&soc_smc_last, __ATOMIC_ACQUIRE);
 }
 
 void hv_s2r_soc_tag_init(void)
@@ -244,6 +386,7 @@ static void s2r_soc_clean(struct s2r_soc *s)
     dc_cvac_range((void *)_data_start, _bss_end - _data_start);
     dc_cvac_range(soc_cfg, soc_cfg_words * sizeof(*soc_cfg));
     dc_cvac_range(s, sizeof(*s));
+    asc_clean(soc_smc_asc); /* 18: the way back's mailbox */
     sysop("dsb sy");
 }
 
@@ -265,7 +408,15 @@ static u64 s2r_soc_down(void *arg)
 {
     struct s2r_soc *s = arg;
     const struct hv_s2r_t8142_io *io = &soc_io;
+    /* 18: before anything is armed; the buffer is read once, here */
+    enum hv_s2r_smc_refusal m =
+        hv_s2r_smc_prepare(&s->smc, &soc_smc_io, soc_smc_base, soc_smc_size,
+                           __atomic_load_n(&soc_smc_shmem, __ATOMIC_ACQUIRE));
 
+    if (m != HV_S2R_SMC_OK) {
+        s->refused = m == HV_S2R_SMC_NO_BUFFER ? HV_S2R_SOC_SMC_NO_BUFFER : HV_S2R_SOC_SMC_BUSY;
+        return 0;
+    }
     s2r_soc_clean(s);
     /* 9: the reset takes the wake stack from here on; a refusal disarms it again */
     if (!hv_s2r_cpu_boot_arm()) {
@@ -292,6 +443,8 @@ static u64 s2r_soc_down(void *arg)
     hv_s2r_t8142_usb_down(&s->s, io);
     hv_s2r_t8142_pcie_down(&s->p, io);
     hv_s2r_t8142_pmp_down(&s->c, io);
+    /* 18: the Linux driver's last stop, after every refusal; never calls the sleep off */
+    hv_s2r_smc_stop(&s->smc, &soc_smc_io);
     hv_s2r_t8142_last_watchdog(&s->c, io);
     hv_s2r_t8142_memory_down(&s->s, io);
     hv_s2r_t8142_power_down(&s->s, io);
@@ -344,6 +497,10 @@ static void s2r_soc_up(void *arg)
     hv_s2r_aic_restore(&s->aic, io); /* the Linux driver's order: before the hardware wakes */
     hv_s2r_t8142_up(&s->s, io);
     hv_s2r_t8142_woke(&s->c, io);
+    /* 18: under the watchdog; what it leaves is the guest's to finish, not a failure */
+    hv_s2r_smc_wake(&s->smc, &soc_smc_io);
+    __atomic_store_n(&soc_smc_last, hv_s2r_smc_word(&s->smc, (u32)soc_generation),
+                     __ATOMIC_RELEASE);
     hv_s2r_t8142_pcie_up(&s->p, io);
     if (s->p.fabric)
         a.fabric_ret = hv_windows_n1_after_sleep();
@@ -368,7 +525,7 @@ static void s2r_soc_up(void *arg)
 static bool soc_backs_off(enum hv_s2r_soc_verdict v)
 {
     return v == HV_S2R_SOC_PCIE || v == HV_S2R_SOC_PMU_BUSY || v == HV_S2R_SOC_NO_PMU ||
-           v == HV_S2R_SOC_AIC;
+           v == HV_S2R_SOC_AIC || v == HV_S2R_SOC_SMC_BUSY;
 }
 
 static int soc_not(enum hv_s2r_soc_verdict v, u64 now)
@@ -389,6 +546,7 @@ int hv_s2r_soc_try(unsigned long long others, int proven)
         .allowed = hv_s2r_soc_allowed(),
         .now = hv_host_counter(),
         .not_before = soc_not_before,
+        .smc_buffer = __atomic_load_n(&soc_smc_shmem, __ATOMIC_ACQUIRE) != 0,
     };
 
     /* 4: read here, with every other core off and this one's interrupts masked */
@@ -430,6 +588,9 @@ int hv_s2r_soc_try(unsigned long long others, int proven)
         return 1;
     }
     soc_sleeps++;
+    if (soc->smc.late || soc->smc.stop_failed || soc->smc.wake_failed)
+        printf("HV: s2r: soc: SMC: stop step %u, wake step %u not answered%s; left to the guest\n",
+               soc->smc.stop_failed, soc->smc.wake_failed, soc->smc.late ? ", late" : "");
     if (soc_sleeps == 1)
         printf("HV: s2r: the SoC slept %lu ticks and came back whole (alarm %u s, flags 0x%x, "
                "AIC events %u)\n",
