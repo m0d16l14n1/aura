@@ -570,6 +570,22 @@ bool hv_windows_guest_entered(void)
     return hv_windows_entered;
 }
 
+static bool hv_windows_hib_requested;
+
+bool hv_guest_nvme_reset_close(void)
+{
+    /*
+     * Before guest entry the guest has written nothing: an early carrier failure resets.  A
+     * T8142 guest drives ANS itself, but only a winhib=1 boot asks for the shutdown:
+     * hibernation ends in SYSTEM_OFF right after the image is written, and that image must reach
+     * the media.
+     */
+    bool owns = chip_id == T8142 && hv_windows_hib_requested;
+    if (!owns || !hv_windows_entered)
+        return true;
+    return nvme_guest_controller_shutdown();
+}
+
 bool hv_windows_can_prepare_device(void)
 {
     return hv_windows_ready && !hv_windows_entered && !hv_shutdown_failed;
@@ -1665,7 +1681,7 @@ static void hv_windows_standalone_power_off(void)
 {
     /* PSCI SYSTEM_OFF: power off like Linux macsmc-reboot (MBSE = offw, PMU shutdown flag,
      * then MBSE = off1). Fall back to clearing the PMU flag and rebooting if SMC declines. */
-    bool nvme_down = hv_ahci_nvme_reset_close();
+    bool nvme_down = hv_ahci_nvme_reset_close() && hv_guest_nvme_reset_close();
     if (!nvme_down) {
         printf("HV: standalone power-off skipped: NVMe close not confirmed\n");
         return;
@@ -1782,6 +1798,30 @@ static bool hv_windows_s0ix_requested;
 void hv_windows_set_s0ix(bool on)
 {
     hv_windows_s0ix_requested = on;
+}
+
+/*
+ * Windows hibernation (S4), T8142, opt-in with winhib=1.  Three things change on such a boot:
+ *
+ *  - the guest RAM window starts at a fixed offset from the start of RAM
+ *    (HV_WINDOWS_HIB_GUEST_OFFSET) instead of just above aura's heap, so the memory map Windows
+ *    saved in the image is the one it finds at resume.  If aura's heap ever reaches that far the
+ *    window moves up as before and the boot says so: winresume then sees a different map and
+ *    discards the image rather than restoring it;
+ *  - HV_WINDOWS_HIBER_WRITE_PROPERTY tells Mu's NAND driver to let the Windows NTFS volume be
+ *    written through the firmware Block I/O, which winresume needs to mark the image used.
+ *    Without it every later boot resumes the same image again;
+ *  - SYSTEM_OFF and every reset shut the guest's NVMe controller down first
+ *    (hv_guest_nvme_reset_close()), so the image Windows just wrote is on the media.
+ *
+ * Without winhib=1 none of this happens and the guest layout is unchanged.
+ */
+#define HV_WINDOWS_HIBER_WRITE_PROPERTY "aura,windows-hiber-write-v1"
+#define HV_WINDOWS_HIB_GUEST_OFFSET     (512UL << 20)
+
+void hv_windows_set_hib(bool on)
+{
+    hv_windows_hib_requested = on;
 }
 
 int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
@@ -2084,6 +2124,17 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
             guest_phys_base = mtp_stage + mtp_stage_size;
     }
     guest_phys_base = ALIGN_UP(guest_phys_base, 16UL << 20);
+    if (chip_id == T8142 && hv_windows_hib_requested) {
+        u64 hib_base = cur_boot_args.phys_base + HV_WINDOWS_HIB_GUEST_OFFSET;
+        if (guest_phys_base <= hib_base)
+            guest_phys_base = hib_base;
+        else
+            printf("HV: winhib: aura's heap reaches past RAM base + 0x%lx; guest RAM moves to "
+                   "0x%lx and a saved hibernation image will not resume\n",
+                   HV_WINDOWS_HIB_GUEST_OFFSET, guest_phys_base);
+        printf("HV: winhib: guest RAM [0x%lx, 0x%lx), RAM [0x%lx, +0x%lx)\n", guest_phys_base,
+               mem_top, cur_boot_args.phys_base, cur_boot_args.mem_size);
+    }
     size_t adt_cap = ALIGN_UP(cur_boot_args.devtree_size + SZ_16K, SZ_16K);
     size_t guest_adt_size = cur_boot_args.devtree_size;
     u64 cursor = guest_phys_base + (16UL << 20);
@@ -2124,6 +2175,14 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
                 printf("HV: Modern Standby offered to the guest (winsleep=1)\n");
             else
                 printf("HV: standalone failed to insert /chosen/%s\n", HV_WINDOWS_S0IX_PROPERTY);
+        }
+        if (hv_windows_hib_requested) {
+            if (hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
+                                             HV_WINDOWS_HIBER_WRITE_PROPERTY, &one, sizeof(one)))
+                printf("HV: Windows hibernation writes allowed (winhib=1)\n");
+            else
+                printf("HV: standalone failed to insert /chosen/%s\n",
+                       HV_WINDOWS_HIBER_WRITE_PROPERTY);
         }
     }
     if (n1_ok && !hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
