@@ -240,6 +240,8 @@ static int rtc_read(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t8142_io 
         pmu_read(io, PMU_RTC_COUNTER, clock, 6))
         return -1;
 
+    for (unsigned int i = 0; i < 6; i++)
+        c->clock[0] |= (uint64_t)clock[i] << (8 * i);
     /* Seconds, behind two bytes of fraction. */
     at = clock[2] | (uint32_t)clock[3] << 8 | (uint32_t)clock[4] << 16 | (uint32_t)clock[5] << 24;
     at += c->seconds;
@@ -462,6 +464,23 @@ void hv_s2r_t8142_finish(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t814
     for (unsigned int i = COUNT_OF(off_words); i-- > 0;)
         if (c->off_lowered & (1ULL << i))
             back(c, io, PS_BASE + off_words[i], c->off[i]);
+
+    /* How long the sleep was, by the one clock that ran through it */
+    c->clock_ret = -1;
+    for (unsigned int tries = 0; tries < 2 && c->clock_ret; tries++) {
+        uint8_t clock[6];
+
+        spmi_drain(io);
+        c->clock_ret = pmu_read(io, PMU_RTC_COUNTER, clock, 6);
+        if (c->clock_ret) {
+            io->delay_us(io->ctx, SPMI_LATE_US);
+            continue;
+        }
+        c->clock[1] = 0;
+        for (unsigned int i = 0; i < 6; i++)
+            c->clock[1] |= (uint64_t)clock[i] << (8 * i);
+    }
+    spmi_drain(io);
 
     if (c->alarm_touched) {
         c->rtc_ret = -1;

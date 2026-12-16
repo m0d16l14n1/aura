@@ -392,6 +392,9 @@ static void sleep_and_back(int by_alarm)
     assert(c.woke[4] == (by_alarm ? 1u << 24 : 0) && c.woke[5] == (by_alarm ? 0 : 1u << 30));
     hv_s2r_t8142_finish(&c, &io);
     assert(c.alarm_ret == 0 && c.rtc_ret == 0 && c.still_on == 0 && c.late == 0);
+    /* 11: the sleep's length by the PMU's clock */
+    assert(c.clock_ret == 0 && c.clock[0] == 0x12fff8000ULL);
+    assert(c.clock[1] - c.clock[0] == (by_alarm ? 40ULL << 16 : 0));
     check_back();
     check_rtc_back();
 
@@ -518,7 +521,20 @@ static void alarm_trouble(void)
     bus_dead = 1;
     hv_s2r_t8142_woke(&c, &io);
     hv_s2r_t8142_finish(&c, &io);
-    assert(c.rtc_ret != 0);
+    assert(c.rtc_ret != 0 && c.clock_ret != 0); /* 11: the length is not known */
+    check_back();
+
+    /* a reply lost when the clock is read again: the second try has it */
+    fill();
+    down_to_commit(40);
+    hv_s2r_t8142_go(&io);
+    assert(hv_s2r_t8142_alarm(&c, &io) == 0);
+    committed = 0;
+    clock16 += 7 << 16;
+    hv_s2r_t8142_woke(&c, &io);
+    lost_reply = 1;
+    hv_s2r_t8142_finish(&c, &io);
+    assert(c.clock_ret == 0 && c.clock[1] - c.clock[0] == 7ULL << 16 && c.rtc_ret == 0);
     check_back();
 }
 
