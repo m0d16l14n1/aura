@@ -254,8 +254,9 @@ def test_dispatch_fills_x1_x2_only_for_the_query():
         assert f"{reg} = " in query
     assert "hv_soc_sleep_query(" in query
     rest = stby.replace(query, "")
-    assert "regs[2]" not in rest
-    assert not re.search(r"ctx->regs\[1\] = ", rest)
+    # op 7 reads x2 (hv_s2r_soc.h, 18); only the query writes x1 or x2
+    assert not re.search(r"ctx->regs\[[12]\] = ", rest)
+    assert re.findall(r"regs\[2\]", rest) == ["regs[2]"]
     # hv_standby_ctl() itself must not act on op 3 (it answers 0 for unknown ops)
     hv = no_comments((WIN / "hv.c").read_text())
     assert "SOC_SLEEP" not in body(hv, "u64 hv_standby_ctl(u64 op)")

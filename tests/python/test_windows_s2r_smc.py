@@ -229,6 +229,7 @@ static void sleep_and_back(void)
 {
     struct hv_s2r_smc s;
     unsigned long t0;
+    uint64_t word;
     int w, p, a, k, b;
 
     reset();
@@ -269,6 +270,10 @@ static void sleep_and_back(void)
     assert(cmds[w].val == WAKA && cmds[p].val == HV_S2R_SMC_PMVC_WAKE);
     assert(cmds[p].at - cmds[w].at >= reply_us + HV_S2R_SMC_WAKE_PMVC_US);
     assert(s.wake_us == now_us - t0 && iop_touched == 0 && out_n == 0);
+    assert(s.waka_sent && s.pmvc_back_sent);
+    /* op 7's word: accepted, the sleep it tells of, nothing left for the guest, the ids on */
+    word = hv_s2r_smc_word(&s, 3);
+    assert(word == (HV_S2R_SMC_WORD_ACCEPTED | 3 | (uint64_t)5 << HV_S2R_SMC_WORD_NEXT_ID));
 
     /* once: a second wake() sends nothing */
     b = sends;
@@ -292,6 +297,8 @@ static void refusals(void)
     assert(hv_s2r_smc_prepare(&s, &io, SRAM_BASE, 0, SRAM_BASE) == HV_S2R_SMC_NO_BUFFER);
     assert(hv_s2r_smc_prepare(&s, &io, UINT64_MAX - 3, 4, UINT64_MAX - 3) ==
            HV_S2R_SMC_NO_BUFFER);
+    /* the window is device memory, read and written a word at a time */
+    assert(hv_s2r_smc_prepare(&s, &io, SRAM_BASE, SRAM_SIZE, SHMEM + 2) == HV_S2R_SMC_NO_BUFFER);
     assert(hv_s2r_smc_prepare(&s, &io, SRAM_BASE, SRAM_SIZE, SRAM_BASE + SRAM_SIZE - 8) ==
            HV_S2R_SMC_OK);
     hv_s2r_smc_prepare(&s, &io, SRAM_BASE, SRAM_SIZE, 0);
@@ -360,6 +367,7 @@ static void traffic(void)
 static void dead(int step, int recovers)
 {
     struct hv_s2r_smc s;
+    uint64_t word;
     int before;
 
     reset();
@@ -403,6 +411,12 @@ static void dead(int step, int recovers)
         /* 7: the answer is still owed; nothing more is sent on top of it */
         assert(s.late && cmd_n == before && s.wake_failed != HV_S2R_SMC_STEP_NONE);
         assert(ap_n == 0 || ap_msgs[ap_n - 1] == 0x20);
+        /* the guest's driver starts over, sends waka, and pmVC back if it went out */
+        assert(!s.waka_sent && !s.pmvc_back_sent);
+        word = hv_s2r_smc_word(&s, 1);
+        assert(word & HV_S2R_SMC_WORD_LATE && word & HV_S2R_SMC_WORD_WARNED);
+        assert(!!(word & HV_S2R_SMC_WORD_PMVC) == s.pmvc_sent);
+        assert((word >> HV_S2R_SMC_WORD_STOP_FAILED & 15) == (uint64_t)step + 1);
         return;
     }
     assert(!s.late && !s.pending && s.wake_failed == HV_S2R_SMC_STEP_NONE);
@@ -411,6 +425,64 @@ static void dead(int step, int recovers)
     assert((find(PMVC, 0, before) >= 0) == s.pmvc_sent);
     /* 8: the AP on notice only if the idle notice went out */
     assert((ap_n && ap_msgs[ap_n - 1] == 0x20) == s.idle_sent);
+    assert(s.waka_sent && s.pmvc_back_sent == s.pmvc_sent);
+    word = hv_s2r_smc_word(&s, 1);
+    assert(!(word & (HV_S2R_SMC_WORD_LATE | HV_S2R_SMC_WORD_WARNED | HV_S2R_SMC_WORD_PMVC)));
+    assert((word >> HV_S2R_SMC_WORD_STOP_FAILED & 15) == (uint64_t)step + 1);
+    assert((word >> HV_S2R_SMC_WORD_WAKE_FAILED & 15) == 0);
+}
+
+/* 2: the buffer check op 7 and prepare() share; 7, 10: op 7's word */
+static void pure(void)
+{
+    struct hv_s2r_smc s;
+    uint64_t w;
+
+    assert(hv_s2r_smc_buffer_ok(SRAM_BASE, SRAM_SIZE, SHMEM));
+    assert(hv_s2r_smc_buffer_ok(SRAM_BASE, SRAM_SIZE, SRAM_BASE));
+    assert(hv_s2r_smc_buffer_ok(SRAM_BASE, SRAM_SIZE, SRAM_BASE + SRAM_SIZE - 8));
+    assert(hv_s2r_smc_buffer_ok(SRAM_BASE, 8, SRAM_BASE));
+    assert(!hv_s2r_smc_buffer_ok(SRAM_BASE, SRAM_SIZE, 0));
+    assert(!hv_s2r_smc_buffer_ok(0, SRAM_SIZE, 0));
+    assert(!hv_s2r_smc_buffer_ok(SRAM_BASE, SRAM_SIZE, SRAM_BASE + SRAM_SIZE - 4));
+    assert(!hv_s2r_smc_buffer_ok(SRAM_BASE, SRAM_SIZE, SRAM_BASE - 4));
+    assert(!hv_s2r_smc_buffer_ok(SRAM_BASE, SRAM_SIZE, SHMEM + 1));
+    assert(!hv_s2r_smc_buffer_ok(SRAM_BASE, SRAM_SIZE, SHMEM + 4 + 2));
+    assert(hv_s2r_smc_buffer_ok(SRAM_BASE, SRAM_SIZE, SHMEM + 4));
+    assert(!hv_s2r_smc_buffer_ok(SRAM_BASE, 4, SRAM_BASE));
+    assert(!hv_s2r_smc_buffer_ok(SRAM_BASE, 0, SRAM_BASE));
+    assert(!hv_s2r_smc_buffer_ok(UINT64_MAX - 7, 16, UINT64_MAX - 7));
+    assert(!hv_s2r_smc_buffer_ok(UINT64_MAX - 7, 8, UINT64_MAX - 7));
+
+    /* no sleep yet: accepted and nothing else */
+    memset(&s, 0, sizeof(s));
+    assert(hv_s2r_smc_word(&s, 0) == HV_S2R_SMC_WORD_ACCEPTED);
+    /* each field in its place, and none spills into the next */
+    s.late = true;
+    s.warned = true;
+    s.pmvc_sent = true;
+    s.stop_failed = HV_S2R_SMC_STEP_IDLE;
+    s.wake_failed = HV_S2R_SMC_STEP_PMVC_BACK;
+    s.next_id = 0x1f;
+    s.events = 300;
+    s.foreign = 7;
+    w = hv_s2r_smc_word(&s, 0xffffffffu);
+    assert((w & HV_S2R_SMC_WORD_WAKES) == 0xffffffffu);
+    assert(w & HV_S2R_SMC_WORD_ACCEPTED && w & HV_S2R_SMC_WORD_LATE);
+    assert(w & HV_S2R_SMC_WORD_WARNED && w & HV_S2R_SMC_WORD_PMVC);
+    assert((w >> HV_S2R_SMC_WORD_STOP_FAILED & 15) == HV_S2R_SMC_STEP_IDLE);
+    assert((w >> HV_S2R_SMC_WORD_WAKE_FAILED & 15) == HV_S2R_SMC_STEP_PMVC_BACK);
+    assert((w >> HV_S2R_SMC_WORD_NEXT_ID & 15) == 0xf);
+    assert((w >> HV_S2R_SMC_WORD_EVENTS & 255) == 255);
+    assert((w >> HV_S2R_SMC_WORD_FOREIGN & 255) == 7);
+    /* taken back: no longer warned, no longer holding pmVC */
+    s.waka_sent = true;
+    s.pmvc_back_sent = true;
+    w = hv_s2r_smc_word(&s, 1);
+    assert(!(w & HV_S2R_SMC_WORD_WARNED) && !(w & HV_S2R_SMC_WORD_PMVC));
+    s.foreign = 1000;
+    assert((hv_s2r_smc_word(&s, 1) >> HV_S2R_SMC_WORD_FOREIGN & 255) == 255);
+    assert(HV_S2R_SMC_STEP_PMVC_BACK < 16);
 }
 
 /* A result byte that is not 0: logged, and the sequence goes on (Linux does the same). */
@@ -457,6 +529,7 @@ static void slow_inbox(void)
 
 int main(void)
 {
+    pure();
     sleep_and_back();
     refusals();
     traffic();

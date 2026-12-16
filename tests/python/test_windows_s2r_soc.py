@@ -29,7 +29,7 @@ static struct hv_s2r_soc_state clear(void)
 {
     struct hv_s2r_soc_state s = {
         .ready = 1, .proven = 1, .allowed = 1, .reasons = VALID, .alarm = 60,
-        .now = 1000, .not_before = 1000, .pcie_ready = 1,
+        .now = 1000, .not_before = 1000, .pcie_ready = 1, .smc_buffer = 1,
     };
     return s;
 }
@@ -49,6 +49,11 @@ static void gates(void)
     s = clear(); s.pending = 1;      assert(hv_s2r_soc_decide(&s) == HV_S2R_SOC_PENDING);
     s = clear(); s.not_before = 1001; assert(hv_s2r_soc_decide(&s) == HV_S2R_SOC_BACKOFF);
     s = clear(); s.pcie_ready = 0;   assert(hv_s2r_soc_decide(&s) == HV_S2R_SOC_PCIE);
+    s = clear(); s.smc_buffer = 0;   assert(hv_s2r_soc_decide(&s) == HV_S2R_SOC_SMC_NO_BUFFER);
+
+    /* 18: no buffer is a standing reason, below the guest's own allowance */
+    s = clear(); s.smc_buffer = 0; s.allowed = 0;
+    assert(hv_s2r_soc_decide(&s) == HV_S2R_SOC_NOT_ALLOWED);
 
     /* 3: any reason at all, or an answer without VALID (a firmware without the query) */
     for (int bit = 0; bit < 63; bit++) {
@@ -213,9 +218,10 @@ def test_down_in_the_commit_modules_order():
     soc = no_comments((WIN / "hv_s2r_soc.c").read_text())
     down = body(soc, "static u64 s2r_soc_down(void *arg)")
     in_order(down, [
-        "s2r_soc_clean(", "hv_s2r_cpu_boot_arm(", "hv_s2r_t8142_prepare(", "hv_s2r_aic_save(",
-        "hv_s2r_t8142_extra_down(", "hv_s2r_t8142_usb_down(", "hv_s2r_t8142_pcie_down(",
-        "hv_s2r_t8142_pmp_down(", "hv_s2r_t8142_last_watchdog(", "hv_s2r_t8142_memory_down(",
+        "hv_s2r_smc_prepare(", "s2r_soc_clean(", "hv_s2r_cpu_boot_arm(", "hv_s2r_t8142_prepare(",
+        "hv_s2r_aic_save(", "hv_s2r_t8142_extra_down(", "hv_s2r_t8142_usb_down(",
+        "hv_s2r_t8142_pcie_down(", "hv_s2r_t8142_pmp_down(", "hv_s2r_smc_stop(",
+        "hv_s2r_t8142_last_watchdog(", "hv_s2r_t8142_memory_down(",
         "hv_s2r_t8142_power_down(", "s2r_soc_clean_last(", "hv_s2r_t8142_go(",
         "hv_s2r_t8142_alarm(", "SYS_IMP_APL_PMCR0", "SYS_IMP_APL_UPMCR0", "DEEP_SLEEP_ENABLE",
         "cpu_wfi_stateless()", "hv_s2r_aic_take(",
@@ -231,6 +237,12 @@ def test_down_in_the_commit_modules_order():
     # after the commit there is no way out of the last wait
     after_go = down[down.index("hv_s2r_t8142_go("):]
     assert "return" not in after_go
+    # 18: the SMC's refusal comes before anything is armed, so it has nothing to undo; once it
+    # is warned there is no refusal left (hv_s2r_smc.h, 1)
+    smc = down[:down.index("s2r_soc_clean(")]
+    assert "return 0" in smc and "hv_s2r_cpu_boot_arm(" not in smc
+    assert "return" not in down[down.index("hv_s2r_smc_stop("):]
+    assert down.count("hv_s2r_smc_stop(") == 1
 
 
 def test_wake_sets_the_watchdog_first():
@@ -247,7 +259,8 @@ def test_up_in_order_and_time_fixed_before_any_core_runs():
     soc = no_comments((WIN / "hv_s2r_soc.c").read_text())
     up = body(soc, "static void s2r_soc_up(void *arg)")
     in_order(up, [
-        "hv_s2r_aic_restore(", "hv_s2r_t8142_up(", "hv_s2r_t8142_woke(", "hv_s2r_t8142_pcie_up(",
+        "hv_s2r_aic_restore(", "hv_s2r_t8142_up(", "hv_s2r_t8142_woke(", "hv_s2r_smc_wake(",
+        "hv_s2r_smc_word(", "hv_s2r_t8142_pcie_up(",
         "hv_windows_n1_after_sleep(", "hv_s2r_t8142_finish(", "hv_s2r_clock_judge(",
         "hv_s2r_cpu_shift_saved(", "hv_add_time(", "timer_windows_offset",
     ])
@@ -329,3 +342,51 @@ def test_generation_tags_the_boot_before_the_guest_runs():
     assert hv.index("hv_s2r_init();", i) > i
     assert "hv_s2r_standby_wanted()" not in hv[hv.rindex("\n", 0, i):i]
     assert hv.count("hv_s2r_soc_tag_init();") == 1 and branch < i
+
+
+def test_smc_role_from_the_adt_and_the_guest():
+    """18: the SMC's SRAM window from the ADT, inside aura's device mapping of /arm-io, no
+    literal; without it or without the mailbox winsleep=5 stays off.  Op 7 takes the guest's
+    buffer through hv_s2r_smc_buffer_ok() and answers 0 when it does not; the reset reads the
+    mailbox handle, so it is cleaned with the rest."""
+    soc = no_comments((WIN / "hv_s2r_soc.c").read_text())
+    init = body(soc, "void hv_s2r_soc_init(void)")
+    smc_init = body(soc, "static bool soc_smc_init(void)")
+    assert "soc_smc_init()" in init
+    assert init.index("soc_smc_init()") < init.index("soc_ready, true")
+    for want in ('"/arm-io/smc/iop-smc-nub"', '"region-base"', '"region-size"',
+                 'asc_init("/arm-io/smc")', "soc_in_arm_io("):
+        assert want in smc_init, want
+    assert not re.search(r"0x3[0-9a-f]{8}", soc)
+    buf = body(soc, "unsigned long long hv_s2r_soc_smc_buffer(unsigned long long pa)")
+    assert "hv_s2r_smc_buffer_ok(" in buf and "soc_smc_ready" in buf
+    clean = body(soc, "static void s2r_soc_clean(struct s2r_soc *s)")
+    assert "asc_clean(" in clean
+    try_ = body(soc, "int hv_s2r_soc_try(unsigned long long others, int proven)")
+    assert ".smc_buffer" in try_
+    sys = no_comments((WIN / "hv_exc_sysreg.c").read_text())
+    i = sys.index("HV_STANDBY_CTL_MAGIC) {")
+    stby = sys[i:sys.index("return true;", i)]
+    assert "HV_STANDBY_CTL_SOC_SMC_BUFFER" in stby
+    assert "hv_s2r_soc_smc_buffer(ctx->regs[2])" in stby
+    h = (WIN / "hv.h").read_text()
+    assert re.search(r"#define HV_STANDBY_CTL_SOC_SMC_BUFFER\s+7ULL", h)
+    hv = no_comments((WIN / "hv.c").read_text())
+    assert "HV_STANDBY_CTL_SOC_SMC_BUFFER" not in body(hv, "u64 hv_standby_ctl(u64 op)")
+
+
+def test_smc_refusals_back_off_and_numbers_stay():
+    """The report word's verdict numbers are read by the guest: new ones only at the end."""
+    h = no_comments((WIN / "hv_s2r_soc.h").read_text())
+    enum = body(h, "enum hv_s2r_soc_verdict")
+    names = re.findall(r"(HV_S2R_SOC_[A-Z_]+)", enum)
+    assert names[:14] == [
+        "HV_S2R_SOC_OK", "HV_S2R_SOC_OFF", "HV_S2R_SOC_STOPPED", "HV_S2R_SOC_UNPROVEN",
+        "HV_S2R_SOC_NOT_ALLOWED", "HV_S2R_SOC_BLOCKED", "HV_S2R_SOC_TOO_SOON",
+        "HV_S2R_SOC_PENDING", "HV_S2R_SOC_BACKOFF", "HV_S2R_SOC_PCIE", "HV_S2R_SOC_PMU_BUSY",
+        "HV_S2R_SOC_NO_PMU", "HV_S2R_SOC_AIC", "HV_S2R_SOC_REFUSED"]
+    assert names[14:] == ["HV_S2R_SOC_SMC_NO_BUFFER", "HV_S2R_SOC_SMC_BUSY",
+                          "HV_S2R_SOC_VERDICTS"]
+    soc = no_comments((WIN / "hv_s2r_soc.c").read_text())
+    backs = body(soc, "static bool soc_backs_off(enum hv_s2r_soc_verdict v)")
+    assert "HV_S2R_SOC_SMC_BUSY" in backs and "SMC_NO_BUFFER" not in backs
