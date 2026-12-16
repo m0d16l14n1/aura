@@ -13,6 +13,7 @@
 #include "heapblock.h"
 #if defined(AURA_WINDOWS) && defined(ESP_STAGE2)
 #include "hv/windows/hv.h"
+#include "hv/windows/hv_s2r.h"
 #endif
 #include "nvme.h"
 #include "secboot.h"
@@ -442,8 +443,8 @@ static bool check_var(u8 **p, size_t size)
         if (!winmu_spec)
             winmu_spec = val;
     } else if (IS_VAR("winsleep=")) {
-        /* winsleep=1 offers Windows Modern Standby (hv_windows_set_s0ix()); anything else, off. */
-        hv_windows_set_s0ix(val[0] == '1' && (val[1] == '\0' || val[1] == '\n'));
+        /* Windows Modern Standby and the steps past it (hv_s2r.h); anything else, off. */
+        hv_s2r_set_mode(hv_s2r_parse_mode(val));
 #endif
 #endif
 #ifdef SPTM_VIRT_ESP

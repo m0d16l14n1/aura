@@ -48,6 +48,7 @@
 #include "usb.h"
 #include "utils.h"
 #include "wdt.h"
+#include "hv_s2r.h"
 #include "hv_soc_sleep.h"
 #include "xnuboot.h"
 
@@ -1641,19 +1642,13 @@ static void hv_windows_standalone_prepare_restart(void)
 /*
  * Sleep contract with Mu (T8142).  HV_WINDOWS_PSCI_SUSPEND_PROPERTY is always published: this aura
  * answers PSCI CPU_SUSPEND (hv_psci_suspend_cpu()), so firmware may describe _LPI states that use
- * it.  HV_WINDOWS_S0IX_PROPERTY is published only for winsleep=1: Mu then sets the FADT
+ * it.  HV_WINDOWS_S0IX_PROPERTY is published only for winsleep= (hv_s2r.h): Mu then sets the FADT
  * LOW_POWER_S0_IDLE_CAPABLE flag and Windows offers Modern Standby.  Without it Windows has no
  * sleep state, as before.
  */
 #define HV_WINDOWS_PSCI_SUSPEND_PROPERTY "aura,windows-psci-suspend-v1"
 #define HV_WINDOWS_S0IX_PROPERTY         "aura,windows-s0ix-v1"
 
-static bool hv_windows_s0ix_requested;
-
-void hv_windows_set_s0ix(bool on)
-{
-    hv_windows_s0ix_requested = on;
-}
 #define HV_J313_GPU_REGION_COUNT            7
 #define HV_J313_GPU_TEXT_SIZE               0x50000ULL
 #define HV_J313_GPU_DATA_SIZE               0x9C000ULL
@@ -1961,14 +1956,15 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
                                           HV_WINDOWS_PSCI_SUSPEND_PROPERTY, &one, sizeof(one)))
             printf("HV: standalone failed to insert /chosen/%s\n",
                    HV_WINDOWS_PSCI_SUSPEND_PROPERTY);
-        if (hv_windows_s0ix_requested) {
+        if (hv_s2r_standby_wanted()) {
             if (hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
                                              HV_WINDOWS_S0IX_PROPERTY, &one, sizeof(one)))
-                printf("HV: Modern Standby offered to the guest (winsleep=1)\n");
+                printf("HV: Modern Standby offered to the guest (winsleep)\n");
             else
                 printf("HV: standalone failed to insert /chosen/%s\n", HV_WINDOWS_S0IX_PROPERTY);
         }
         hv_soc_sleep_init();
+        hv_s2r_init();
     } else if (chip_id == T8152) {
         u32 one = 1;
         struct windows_gpu_fw gpu_fw;
@@ -3099,6 +3095,7 @@ u64 hv_standby_ctl(u64 op)
             __atomic_store_n(&hv_wfi_wake_interval, cntfrq / HV_WFI_WAKE_RATE, __ATOMIC_RELAXED);
             printf("HV: standby epoch left (guest WFI wake %u Hz)\n", HV_WFI_WAKE_RATE);
             hv_soc_sleep_epoch_end();
+            hv_s2r_epoch_end();
         }
         return 1;
     }

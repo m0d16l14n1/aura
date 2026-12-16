@@ -1,0 +1,111 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * Suspend to RAM under a Windows guest: see hv_s2r.h for the modes and the ways it could go
+ * wrong.
+ */
+
+#include "hv_s2r.h"
+#include "hv.h"
+#include "hv_platform.h"
+#include "hv_vcpu_snapshot.h"
+#include "malloc.h"
+#include "smp.h"
+#include "string.h"
+#include "utils.h"
+
+/* One core's rehearsal: what it saved, and what it found after the restore. */
+struct hv_s2r_rehearsal {
+    struct hv_vcpu_snapshot before, after;
+    u64 next; /* CNTPCT of this core's next one */
+};
+
+static enum hv_s2r_mode hv_s2r_mode;
+static struct hv_s2r_rehearsal *hv_s2r_rehearsals; /* MAX_CPUS of them */
+static bool hv_s2r_rehearsing;
+static u64 hv_s2r_cpus_ok; /* this epoch, by CPU index */
+static u32 hv_s2r_count_ok;
+static u32 hv_s2r_count_refused;
+static u32 hv_s2r_last_refusal;
+
+void hv_s2r_set_mode(enum hv_s2r_mode mode)
+{
+    hv_s2r_mode = mode;
+}
+
+/* Failure mode 2. */
+int hv_s2r_standby_wanted(void)
+{
+    return hv_s2r_mode >= HV_S2R_STANDBY;
+}
+
+void hv_s2r_init(void)
+{
+    if (hv_s2r_mode < HV_S2R_REHEARSE || !hv_soc_caps_get()->supports_soc_sleep_query)
+        return;
+
+    size_t size = MAX_CPUS * sizeof(*hv_s2r_rehearsals);
+
+    hv_s2r_rehearsals = memalign(__alignof__(*hv_s2r_rehearsals), size);
+    if (!hv_s2r_rehearsals) {
+        printf("HV: s2r: no memory for the rehearsal, it stays off\n");
+        return;
+    }
+    memset(hv_s2r_rehearsals, 0, size);
+    __atomic_store_n(&hv_s2r_rehearsing, true, __ATOMIC_RELEASE);
+    printf("HV: s2r: register rehearsal on during standby (winsleep=2); the SoC does not sleep\n");
+}
+
+/* Failure mode 5. */
+static void hv_s2r_rehearsal_failed(const struct hv_s2r_rehearsal *r, int diff)
+{
+    if (!__atomic_exchange_n(&hv_s2r_rehearsing, false, __ATOMIC_ACQ_REL))
+        return;
+    if (diff < HV_VCPU_REG_COUNT)
+        printf("HV: s2r: rehearsal FAILED on CPU %u: %s was 0x%lx, came back 0x%lx; stopped\n",
+               smp_id(), hv_vcpu_reg_name(diff), (u64)r->before.reg[diff], (u64)r->after.reg[diff]);
+    else
+        printf("HV: s2r: rehearsal FAILED on CPU %u: %s did not come back; stopped\n", smp_id(),
+               hv_vcpu_reg_name(diff));
+}
+
+/* From hv_guest_idle_wait(): this core's guest registers are in its frame or still live. */
+void hv_s2r_idle(void)
+{
+    if (!__atomic_load_n(&hv_s2r_rehearsing, __ATOMIC_ACQUIRE))
+        return;
+
+    struct hv_s2r_rehearsal *r = &hv_s2r_rehearsals[smp_id()];
+    u64 now = mrs(CNTPCT_EL0);
+
+    if (!hv_s2r_rehearsal_due(1, hv_standby_ctl(HV_STANDBY_CTL_QUERY) & 1, now, r->next))
+        return;
+    r->next = now + mrs(CNTFRQ_EL0);
+
+    int diff;
+    enum hv_vcpu_refusal no = hv_vcpu_snapshot_rehearse(&r->before, &r->after, &diff);
+
+    if (no != HV_VCPU_OK) {
+        __atomic_store_n(&hv_s2r_last_refusal, no, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&hv_s2r_count_refused, 1, __ATOMIC_RELAXED);
+    } else if (diff >= 0) {
+        hv_s2r_rehearsal_failed(r, diff);
+    } else {
+        __atomic_or_fetch(&hv_s2r_cpus_ok, BIT(smp_id()), __ATOMIC_RELAXED);
+        __atomic_add_fetch(&hv_s2r_count_ok, 1, __ATOMIC_RELAXED);
+    }
+}
+
+/* From hv_standby_ctl() as the epoch ends: one line, then a clean start (failure mode 6). */
+void hv_s2r_epoch_end(void)
+{
+    if (!hv_s2r_rehearsals)
+        return;
+
+    u32 ok = __atomic_exchange_n(&hv_s2r_count_ok, 0, __ATOMIC_RELAXED);
+    u32 refused = __atomic_exchange_n(&hv_s2r_count_refused, 0, __ATOMIC_RELAXED);
+    u64 cpus = __atomic_exchange_n(&hv_s2r_cpus_ok, 0, __ATOMIC_RELAXED);
+
+    printf("HV: s2r: epoch rehearsals ok %u on cpus 0x%lx, refused %u (last reason %u)%s\n", ok,
+           cpus, refused, __atomic_load_n(&hv_s2r_last_refusal, __ATOMIC_RELAXED),
+           __atomic_load_n(&hv_s2r_rehearsing, __ATOMIC_RELAXED) ? "" : ", stopped by a failure");
+}

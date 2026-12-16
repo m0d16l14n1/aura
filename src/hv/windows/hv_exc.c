@@ -2,6 +2,7 @@
 
 #include "fb.h"
 #include "hv_platform.h"
+#include "hv_s2r.h"
 #include "hv_soc_sleep.h"
 #include "hv_exc_internal.h"
 #include "hv_sw_vel2.h"
@@ -2670,6 +2671,7 @@ void hv_guest_idle_wait(void)
             hv_nv2_child_sync_tick();
         /* Before the idle mark, so sampling never widens the idle window. */
         hv_soc_sleep_sample();
+        hv_s2r_idle();
         /* Quiet for hv_soc_sleep_query() only for the wait itself. */
         __atomic_or_fetch(&hv_cpus_idle_el2, BIT(smp_id()), __ATOMIC_RELEASE);
         cpu_wfi_stateless();
