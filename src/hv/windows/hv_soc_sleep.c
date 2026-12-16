@@ -10,6 +10,7 @@
 #include "ctxr_exec.h"
 #include "hv.h"
 #include "hv_platform.h"
+#include "hv_s2r_soc.h"
 #include "mtp_handoff.h"
 #include "pcie.h"
 #include "pmgr.h"
@@ -122,6 +123,8 @@ struct hv_soc_sleep_answer hv_soc_sleep_query(void)
     struct hv_soc_sleep_state s = {
         .qualified = hv_soc_sleep_supported(),
         .self = smp_id(),
+        .can_commit = hv_s2r_soc_can_commit(),
+        .guest_allowed = hv_s2r_soc_allowed(),
     };
 
     if (s.qualified) {

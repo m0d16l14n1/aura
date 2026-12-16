@@ -1,10 +1,11 @@
 /* SPDX-License-Identifier: MIT */
 /*
  * Whether the SoC could be put to sleep (suspend to RAM) under a Windows guest right now, and
- * every reason it could not.  This is the read-only first step of S2R for the Windows path: it
- * answers a question and changes nothing.  No power word is written, no coprocessor is asked
- * to stop, no core is parked, and the answer never says "ready" while this build has no
- * commit path (HV_SOC_SLEEP_NO_COMMIT is always set).
+ * every reason it could not.  The query answers a question and changes nothing.  No power word
+ * is written, no coprocessor is asked to stop, no core is parked.  HV_SOC_SLEEP_NO_COMMIT stays
+ * set unless winsleep=5 is set up and not stopped, and HV_SOC_SLEEP_PROTOCOL_UNOWNED unless the
+ * guest gave its devices up for the epoch (HV_STANDBY_CTL_SOC_ALLOW): only then can the answer
+ * be HV_SOC_SLEEP_VALID alone, which is what hv_s2r_soc.h's sleep needs.
  *
  * The rules come from the Linux sleep driver that put a J815 through a deep sleep and back:
  * the display, PMP and GPU coprocessors must be stopped, the SMC/SEP/AOP/NVMe/MTP need a
@@ -133,6 +134,8 @@ struct hv_soc_sleep_state {
     unsigned long long idle_at_el2;  /* cores waiting at EL2 for the guest */
     unsigned int self;               /* the asking core */
     int el2_user;                    /* aura's MTP service or shadow framebuffer is running */
+    int can_commit;                  /* winsleep=5 is set up and not stopped (hv_s2r_soc.h) */
+    int guest_allowed;               /* the guest gave its devices up: HV_STANDBY_CTL_SOC_ALLOW */
 };
 
 struct hv_soc_sleep_answer {
@@ -144,7 +147,8 @@ struct hv_soc_sleep_answer {
 static inline struct hv_soc_sleep_answer hv_soc_sleep_decide(const struct hv_soc_sleep_state *s)
 {
     struct hv_soc_sleep_answer a = {
-        .reasons = HV_SOC_SLEEP_VALID | HV_SOC_SLEEP_NO_COMMIT | HV_SOC_SLEEP_PROTOCOL_UNOWNED,
+        .reasons = HV_SOC_SLEEP_VALID | (s->can_commit ? 0 : HV_SOC_SLEEP_NO_COMMIT) |
+                   (s->guest_allowed ? 0 : HV_SOC_SLEEP_PROTOCOL_UNOWNED),
     };
     unsigned long long self = s->self < 64 ? 1ULL << s->self : 0;
 

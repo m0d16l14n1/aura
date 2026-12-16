@@ -205,4 +205,23 @@ struct hv_s2r_report;
 /* Prints the epoch and adds its power cycles and freezes to `r`. */
 void hv_s2r_cpu_epoch_end(struct hv_s2r_report *r);
 
+/* winsleep=5 (hv_s2r_soc.h): the boot core's own context and wake stack, set up at boot. */
+int hv_s2r_cpu_boot_init(void);
+/* Points the boot core's reset at its wake stack and the context; right before the commit. */
+int hv_s2r_cpu_boot_arm(void);
+/* Cleans the boot core's stack from the caller up, and the context, to memory. */
+void hv_s2r_cpu_boot_clean(void);
+/* Moves every saved timer of @cores and the boot core by @add, saturating. */
+void hv_s2r_cpu_shift_saved(unsigned long long cores, unsigned long long add);
+
+enum hv_s2r_cpu_boot {
+    HV_S2R_CPU_BOOT_NOT_DOWN, /* down() returned: nothing was committed */
+    HV_S2R_CPU_BOOT_WHOLE,    /* slept, and every register came back */
+    HV_S2R_CPU_BOOT_DIFF,     /* slept, and one did not */
+    HV_S2R_CPU_BOOT_REFUSED,  /* the guest's registers cannot be saved now */
+};
+enum hv_s2r_cpu_boot hv_s2r_cpu_boot_cycle(unsigned long (*down)(void *arg),
+                                           void (*early)(void *arg), void (*up)(void *arg),
+                                           void *arg);
+
 #endif

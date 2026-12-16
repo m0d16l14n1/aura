@@ -1,0 +1,233 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * winsleep=5: the SoC sleeps under Windows' Modern Standby, and Windows only sees a long wait.
+ *
+ * Windows on Arm knows no S3.  So the sleep goes underneath Modern Standby: once every other core
+ * is off in a whole freeze (hv_s2r_cpu.h), the boot core, which waits at EL2 for the guest too,
+ * saves itself, steps the SoC down as the Linux sleep driver does on a J815
+ * (hv_s2r_t8142_commit.h for the order), commits, and comes back through its reset vector.  The
+ * freeze then starts the other cores as it always does.  Windows' devices are Windows' own: aura
+ * only sleeps while the guest has said that it stopped them and will start them cold again
+ * (HV_STANDBY_CTL_SOC_ALLOW, hv.h).
+ *
+ * Ways this can go wrong, and what each part does about it:
+ *
+ *  Before the commit
+ *
+ *  1. The machine is not the one the steps were written for.  Every window of the T8142, commit
+ *     and PCIe steps is compared with this machine's ADT at boot (hv_s2r_soc_window_ok()); one
+ *     that differs leaves winsleep=5 off, and the query says NO_COMMIT.
+ *  2. The way back is not proven.  No sleep before a whole freeze came back this boot, and none
+ *     after a register, a core, a domain or the clock did not come back from one: such a failure
+ *     stops the sleeps until the next boot (hv_s2r_soc_stops()).
+ *  3. A device Windows still drives loses its power and its state.  The guest's allowance is
+ *     needed, it ends with the standby epoch, and the query's own blockers (coprocessors with
+ *     power, a core in the guest, aura's own users, the reset vector) must all be clear: the
+ *     answer must be HV_SOC_SLEEP_VALID and nothing else.
+ *  4. It is checked too early: the guest takes the allowance back, or a core wakes, between the
+ *     check and the commit.  Every gate is checked again on the boot core with every other core
+ *     off and its own interrupts masked, where no guest code can run until it is done.
+ *  5. A guest timer falls due in the sleep and Windows misses it.  The alarm is set for the
+ *     nearest one, on the early side (hv_s2r_t8142_alarm_seconds()); with less than its minimum
+ *     to go, there is no sleep.  With no timer at all it wakes hourly to look.
+ *  6. An interrupt is pending for the boot core.  The last WFI would end at once with nothing to
+ *     wake it later.  No sleep with ISR_EL1 non-zero.
+ *  7. The PCIe block is half on, the PMU's bus has another user, or the AIC is not laid out as
+ *     expected.  Each refuses before anything is lowered (or, for the AIC, with finish() undoing
+ *     what prepare() did), and the sleep is not tried again for HV_S2R_SOC_BACKOFF_S.
+ *  8. The caches are lost in the sleep.  aura's image and every object the way back reads are
+ *     cleaned to memory before the first step, and the stack and the context again right before
+ *     the commit; the rest is the hardware's to write back, as in Linux.
+ *
+ *  The commit and the reset
+ *
+ *  9. The reset takes the boot core to the reset vector with the MMU off, and its normal stack
+ *     holds the frames it returns to.  It gets a wake stack of its own, uncached, and the reset
+ *     path takes it only while this sleep armed it (smp_cycle_arm_boot()).
+ * 10. A reset that this sleep did not arm, or a context that is not the one saved: the context
+ *     has a magic and a state, both checked with the MMU off; anything else reboots.  The SoC's
+ *     watchdog is set again first thing, before anything that could hang.
+ * 11. Something hangs after the commit.  The watchdog behind it resets the machine, which is a
+ *     cold boot: Windows is lost.  That is the price of the opt-in, as with Linux.
+ *
+ *  After the wake
+ *
+ * 12. A domain, a cluster or a memory plane did not come back, or the PCIe block came back late.
+ *     The sleep is finished all the same (finish() is always the way back), the guest runs, and
+ *     no further sleep is tried this boot (2).
+ * 13. The guest's time.  The counter's jump is judged against the PMU's clock
+ *     (hv_s2r_clock_judge()).  If the counter has to be corrected, every core's saved timer
+ *     compare values and CNTVOFF move with it before any core runs again (hv_s2r_soc_shift(),
+ *     saturating: a deadline never wraps into the far future or the past).  A correction of the
+ *     architectural counter leaves the guest's physical timers skewed (HV_S2R_CLOCK_PHYS_SKEW),
+ *     and a length that could not be read leaves time standing still: both stop the sleeps.
+ * 14. Windows' interrupts.  The AIC is saved and every line masked before the first step, events
+ *     are taken in the last WFI, and all of it goes back before any core runs the guest.
+ * 15. The guest is not told.  The sleeps, the last reason there was none and the first failure
+ *     go into the epoch's report word (hv_s2r.h), which Glass keeps as StandbyLastRet.
+ *
+ * Kept free of other aura headers so the host tests can compile it alone.
+ */
+
+#ifndef HV_S2R_SOC_H
+#define HV_S2R_SOC_H
+
+#define HV_S2R_SOC_BACKOFF_S 30
+
+#define HV_S2R_SOC_NO_DEADLINE (~0ULL)
+
+/* Why there is no sleep now.  At most 31: it is five bits of the report word. */
+enum hv_s2r_soc_verdict {
+    HV_S2R_SOC_OK = 0,
+    HV_S2R_SOC_OFF,         /* not winsleep=5, or its set-up failed (1) */
+    HV_S2R_SOC_STOPPED,     /* an earlier sleep did not come back whole (2) */
+    HV_S2R_SOC_UNPROVEN,    /* no whole freeze came back yet (2) */
+    HV_S2R_SOC_NOT_ALLOWED, /* the guest did not give its devices up (3) */
+    HV_S2R_SOC_BLOCKED,     /* the query has a reason (3) */
+    HV_S2R_SOC_TOO_SOON,    /* a guest timer is too near (5) */
+    HV_S2R_SOC_PENDING,     /* the boot core has an interrupt (6) */
+    HV_S2R_SOC_BACKOFF,     /* a step refused a moment ago (7) */
+    HV_S2R_SOC_PCIE,        /* the PCIe block is half on (7) */
+    HV_S2R_SOC_PMU_BUSY,    /* prepare(): another user on the PMU's bus (7) */
+    HV_S2R_SOC_NO_PMU,      /* prepare(): the PMU did not answer (7) */
+    HV_S2R_SOC_AIC,         /* the AIC could not be saved (7) */
+    HV_S2R_SOC_REFUSED,     /* the boot core's own registers cannot be saved */
+    HV_S2R_SOC_VERDICTS,
+};
+
+/* What did not come back.  At most 15: it is four bits of the report word. */
+enum hv_s2r_soc_failure {
+    HV_S2R_SOC_WHOLE = 0,
+    HV_S2R_SOC_FAIL_CLUSTER, /* a cluster stayed busy */
+    HV_S2R_SOC_FAIL_DOMAIN,  /* a power domain did not reach its state */
+    HV_S2R_SOC_FAIL_MEMORY,  /* a memory plane's setting came back different */
+    HV_S2R_SOC_FAIL_PCIE,    /* a PCIe domain did not come back */
+    HV_S2R_SOC_FAIL_FABRIC,  /* the PCIe block's set-up after the sleep failed */
+    HV_S2R_SOC_FAIL_ALARM,   /* the PMU's alarm was not given back: it may wake the Mac later */
+    HV_S2R_SOC_FAIL_CLOCK,   /* the guest's time could not be made right (13) */
+    HV_S2R_SOC_FAIL_REGS,    /* the boot core's registers did not come back */
+    HV_S2R_SOC_FAIL_CPUS,    /* another core did not come back whole */
+    HV_S2R_SOC_FAILURES,
+};
+
+/* Everything a decision is made from, read by the boot core with the others off. */
+struct hv_s2r_soc_state {
+    int ready;                     /* winsleep=5 and its set-up passed (1) */
+    int stopped;                   /* (2) */
+    int proven;                    /* a whole freeze came back this boot (2) */
+    int allowed;                   /* the guest's allowance, this epoch (3) */
+    unsigned long long reasons;    /* hv_soc_sleep_query()'s x0 (3) */
+    unsigned int alarm;            /* hv_s2r_t8142_alarm_seconds() for the nearest timer (5) */
+    int pending;                   /* ISR_EL1 (6) */
+    unsigned long long now;        /* the host counter */
+    unsigned long long not_before; /* the back-off's end, same counter (7) */
+    int pcie_ready;                /* hv_s2r_t8142_pcie_ready() (7) */
+};
+
+/* The query's x0 with nothing in the way: HV_SOC_SLEEP_VALID alone (hv_soc_sleep.h). */
+#define HV_S2R_SOC_QUERY_CLEAR (1ULL << 63)
+
+static inline enum hv_s2r_soc_verdict hv_s2r_soc_decide(const struct hv_s2r_soc_state *s)
+{
+    if (!s->ready)
+        return HV_S2R_SOC_OFF;
+    if (s->stopped)
+        return HV_S2R_SOC_STOPPED;
+    if (!s->proven)
+        return HV_S2R_SOC_UNPROVEN;
+    if (!s->allowed)
+        return HV_S2R_SOC_NOT_ALLOWED;
+    if (s->reasons != HV_S2R_SOC_QUERY_CLEAR)
+        return HV_S2R_SOC_BLOCKED;
+    if (!s->alarm)
+        return HV_S2R_SOC_TOO_SOON;
+    if (s->pending)
+        return HV_S2R_SOC_PENDING;
+    if (s->now < s->not_before)
+        return HV_S2R_SOC_BACKOFF;
+    if (!s->pcie_ready)
+        return HV_S2R_SOC_PCIE;
+    return HV_S2R_SOC_OK;
+}
+
+/* Milliseconds from @now to @deadline in a counter of @freq; 0 if it is due, and
+ * HV_S2R_SOC_NO_DEADLINE (which hv_s2r_t8142_alarm_seconds() takes as "none") if there is none. */
+static inline unsigned long long hv_s2r_soc_ms_left(unsigned long long deadline,
+                                                    unsigned long long now, unsigned long long freq)
+{
+    if (deadline == HV_S2R_SOC_NO_DEADLINE)
+        return HV_S2R_SOC_NO_DEADLINE;
+    if (deadline <= now || freq < 1000)
+        return 0;
+    return (deadline - now) / (freq / 1000);
+}
+
+/*
+ * A compare value moved by @add, a two's complement amount (13).  A value that would go below 0
+ * becomes 0, due now; one that would go past the top stays at the top, never.
+ */
+static inline unsigned long long hv_s2r_soc_shift(unsigned long long cval, unsigned long long add)
+{
+    unsigned long long to = cval + add;
+
+    if (add >> 63)
+        return to > cval ? 0 : to;
+    return to < cval ? ~0ULL : to;
+}
+
+/* Whether a step's window lies where the ADT has its range: @adt_base, @adt_size (1). */
+static inline int hv_s2r_soc_window_ok(unsigned long long reg_base, unsigned int offset,
+                                       unsigned int size, unsigned long long adt_base,
+                                       unsigned long long adt_size)
+{
+    return reg_base == adt_base && size && (unsigned long long)offset + size <= adt_size;
+}
+
+/* What the way back found (12, 13), the first one that matters. */
+struct hv_s2r_soc_after {
+    unsigned int cluster_late, ps_late, cfg_lost; /* struct hv_s2r_t8142 */
+    unsigned int pcie_late;                       /* struct hv_s2r_t8142_pcie */
+    int fabric_ret;                               /* hv_windows_n1_after_sleep(), 0 if not run */
+    int rtc_ret;                                  /* struct hv_s2r_t8142_commit */
+    unsigned int clock_flags;                     /* struct hv_s2r_clock */
+};
+
+#define HV_S2R_SOC_CLOCK_STOPS ((1u << 2) | (1u << 3)) /* NO_LENGTH, PHYS_SKEW (hv_s2r_clock.h) */
+
+static inline enum hv_s2r_soc_failure hv_s2r_soc_judge(const struct hv_s2r_soc_after *a)
+{
+    if (a->cluster_late)
+        return HV_S2R_SOC_FAIL_CLUSTER;
+    if (a->ps_late)
+        return HV_S2R_SOC_FAIL_DOMAIN;
+    if (a->cfg_lost)
+        return HV_S2R_SOC_FAIL_MEMORY;
+    if (a->pcie_late)
+        return HV_S2R_SOC_FAIL_PCIE;
+    if (a->fabric_ret)
+        return HV_S2R_SOC_FAIL_FABRIC;
+    if (a->rtc_ret)
+        return HV_S2R_SOC_FAIL_ALARM;
+    if (a->clock_flags & HV_S2R_SOC_CLOCK_STOPS)
+        return HV_S2R_SOC_FAIL_CLOCK;
+    return HV_S2R_SOC_WHOLE;
+}
+
+/* hv_s2r_soc.c, at EL2 */
+void hv_s2r_soc_init(void);
+/* winsleep=5 is set up and not stopped: the query may leave NO_COMMIT out. */
+int hv_s2r_soc_can_commit(void);
+/* HV_STANDBY_CTL_SOC_ALLOW and _REVOKE; the epoch's end revokes too. */
+unsigned long long hv_s2r_soc_allow(int allow);
+int hv_s2r_soc_allowed(void);
+/*
+ * From the whole freeze's hold window on the boot core, every core in @others off: sleeps if
+ * every gate is clear.  Whether the SoC slept; a failure is in the report and stops the rest.
+ */
+int hv_s2r_soc_try(unsigned long long others, int proven);
+/* After a sleep, once the freeze started @others again: whether all came back whole (12). */
+void hv_s2r_soc_cpus_back(int whole);
+struct hv_s2r_report;
+void hv_s2r_soc_epoch_end(struct hv_s2r_report *r);
+
+#endif

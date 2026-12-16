@@ -1,0 +1,262 @@
+# SPDX-License-Identifier: MIT
+"""winsleep=5, the SoC's sleep under Modern Standby (src/hv/windows/hv_s2r_soc.h).
+
+The decisions are compiled and run: each gate must stop a sleep on its own, a timer's compare
+value must never wrap when the clock is corrected, and the way back must name the first thing
+that did not come back.  The order of the steps around the commit, and that the wake sets the
+watchdog before anything else, are source rules: the steps themselves are tested against a
+simulated SoC in test_windows_s2r_t8142*.py.  Numbers in the comments are the header's failure
+modes.
+"""
+
+from pathlib import Path
+import re
+import subprocess
+
+from host_compiler import host_cc
+
+REPO = Path(__file__).resolve().parents[2]
+WIN = REPO / "src/hv/windows"
+
+HARNESS = r"""
+#include <assert.h>
+#include <string.h>
+#include "hv_s2r_soc.h"
+
+#define VALID (1ULL << 63)
+
+static struct hv_s2r_soc_state clear(void)
+{
+    struct hv_s2r_soc_state s = {
+        .ready = 1, .proven = 1, .allowed = 1, .reasons = VALID, .alarm = 60,
+        .now = 1000, .not_before = 1000, .pcie_ready = 1,
+    };
+    return s;
+}
+
+static void gates(void)
+{
+    struct hv_s2r_soc_state s = clear();
+
+    assert(hv_s2r_soc_decide(&s) == HV_S2R_SOC_OK);
+
+    /* each gate stops it alone */
+    s = clear(); s.ready = 0;        assert(hv_s2r_soc_decide(&s) == HV_S2R_SOC_OFF);
+    s = clear(); s.stopped = 1;      assert(hv_s2r_soc_decide(&s) == HV_S2R_SOC_STOPPED);
+    s = clear(); s.proven = 0;       assert(hv_s2r_soc_decide(&s) == HV_S2R_SOC_UNPROVEN);
+    s = clear(); s.allowed = 0;      assert(hv_s2r_soc_decide(&s) == HV_S2R_SOC_NOT_ALLOWED);
+    s = clear(); s.alarm = 0;        assert(hv_s2r_soc_decide(&s) == HV_S2R_SOC_TOO_SOON);
+    s = clear(); s.pending = 1;      assert(hv_s2r_soc_decide(&s) == HV_S2R_SOC_PENDING);
+    s = clear(); s.not_before = 1001; assert(hv_s2r_soc_decide(&s) == HV_S2R_SOC_BACKOFF);
+    s = clear(); s.pcie_ready = 0;   assert(hv_s2r_soc_decide(&s) == HV_S2R_SOC_PCIE);
+
+    /* 3: any reason at all, or an answer without VALID (a firmware without the query) */
+    for (int bit = 0; bit < 63; bit++) {
+        s = clear();
+        s.reasons = VALID | (1ULL << bit);
+        assert(hv_s2r_soc_decide(&s) == HV_S2R_SOC_BLOCKED);
+    }
+    s = clear(); s.reasons = 0;      assert(hv_s2r_soc_decide(&s) == HV_S2R_SOC_BLOCKED);
+
+    /* 2: a stop holds whatever else is clear */
+    s = clear(); s.stopped = 1; s.not_before = 0;
+    assert(hv_s2r_soc_decide(&s) == HV_S2R_SOC_STOPPED);
+
+    /* the verdicts and failures fit their report fields */
+    assert(HV_S2R_SOC_VERDICTS <= 32 && HV_S2R_SOC_FAILURES <= 16);
+}
+
+static void deadlines(void)
+{
+    const unsigned long long ghz = 1000000000ULL;
+
+    assert(hv_s2r_soc_ms_left(HV_S2R_SOC_NO_DEADLINE, 5, ghz) == HV_S2R_SOC_NO_DEADLINE);
+    assert(hv_s2r_soc_ms_left(100, 100, ghz) == 0);
+    assert(hv_s2r_soc_ms_left(100, 200, ghz) == 0); /* passed: due, never far */
+    assert(hv_s2r_soc_ms_left(30 * ghz + 5, 5, ghz) == 30000);
+    assert(hv_s2r_soc_ms_left(ghz - 1, 0, ghz) == 999); /* rounds to the early side */
+    assert(hv_s2r_soc_ms_left(24000000, 0, 24000000) == 1000);
+    assert(hv_s2r_soc_ms_left(100, 0, 0) == 0); /* no frequency: never a long sleep */
+}
+
+/* 13 */
+static void shifts(void)
+{
+    const unsigned long long top = ~0ULL;
+
+    assert(hv_s2r_soc_shift(1000, 0) == 1000);
+    assert(hv_s2r_soc_shift(1000, -300ULL) == 700);
+    assert(hv_s2r_soc_shift(1000, 300) == 1300);
+    assert(hv_s2r_soc_shift(1000, -1000ULL) == 0);
+    assert(hv_s2r_soc_shift(1000, -1001ULL) == 0);   /* due now, not 2^64 - 1 */
+    assert(hv_s2r_soc_shift(0, -5ULL) == 0);
+    assert(hv_s2r_soc_shift(top, 5) == top);         /* never stays never */
+    assert(hv_s2r_soc_shift(top - 2, 5) == top);
+    assert(hv_s2r_soc_shift(top, -5ULL) == top - 5); /* still far */
+    /* CNTVOFF is an offset, not a deadline: it is moved by hv_add_time(), not by this */
+}
+
+/* 1 */
+static void windows(void)
+{
+    assert(hv_s2r_soc_window_ok(0x380700000ULL, 0, 0x18000, 0x380700000ULL, 0x18000));
+    assert(hv_s2r_soc_window_ok(0x382000000ULL, 0x70c000, 8, 0x382000000ULL, 0x1000000));
+    assert(!hv_s2r_soc_window_ok(0x380700000ULL, 0, 0x18000, 0x380700000ULL, 0x17ffc));
+    assert(!hv_s2r_soc_window_ok(0x380700000ULL, 0, 0x4, 0x380704000ULL, 0x18000));
+    assert(!hv_s2r_soc_window_ok(0x380700000ULL, 0, 0, 0x380700000ULL, 0x18000));
+    assert(!hv_s2r_soc_window_ok(0x1000, 0xfffffffcU, 8, 0x1000, 0xffffffffULL));
+}
+
+/* 12, 13: the first thing that did not come back */
+static void judge(void)
+{
+    struct hv_s2r_soc_after a;
+
+    memset(&a, 0, sizeof(a));
+    assert(hv_s2r_soc_judge(&a) == HV_S2R_SOC_WHOLE);
+    a.clock_flags = 1 | 2; /* the counters were corrected, and nothing more */
+    assert(hv_s2r_soc_judge(&a) == HV_S2R_SOC_WHOLE);
+    a.clock_flags = 4;     /* NO_LENGTH */
+    assert(hv_s2r_soc_judge(&a) == HV_S2R_SOC_FAIL_CLOCK);
+    a.clock_flags = 8;     /* PHYS_SKEW */
+    assert(hv_s2r_soc_judge(&a) == HV_S2R_SOC_FAIL_CLOCK);
+    a.rtc_ret = -1;        assert(hv_s2r_soc_judge(&a) == HV_S2R_SOC_FAIL_ALARM);
+    a.fabric_ret = -5;     assert(hv_s2r_soc_judge(&a) == HV_S2R_SOC_FAIL_FABRIC);
+    a.pcie_late = 4;       assert(hv_s2r_soc_judge(&a) == HV_S2R_SOC_FAIL_PCIE);
+    a.cfg_lost = 1;        assert(hv_s2r_soc_judge(&a) == HV_S2R_SOC_FAIL_MEMORY);
+    a.ps_late = 2;         assert(hv_s2r_soc_judge(&a) == HV_S2R_SOC_FAIL_DOMAIN);
+    a.cluster_late = 1;    assert(hv_s2r_soc_judge(&a) == HV_S2R_SOC_FAIL_CLUSTER);
+}
+
+int main(void)
+{
+    gates();
+    deadlines();
+    shifts();
+    windows();
+    judge();
+    return 0;
+}
+"""
+
+
+def no_comments(text):
+    text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+    return re.sub(r"//[^\n]*", "", text)
+
+
+def body(text, signature):
+    start = text.index("{", text.index(signature))
+    depth = 0
+    for i in range(start, len(text)):
+        depth += {"{": 1, "}": -1}.get(text[i], 0)
+        if depth == 0:
+            return text[start:i + 1]
+    raise AssertionError(signature)
+
+
+def in_order(text, calls):
+    at = -1
+    for call in calls:
+        i = text.find(call, at + 1)
+        assert i > at, f"{call} out of order"
+        at = i
+
+
+def test_decisions(tmp_path):
+    src = tmp_path / "soc.c"
+    src.write_text(HARNESS)
+    exe = tmp_path / "soc"
+    subprocess.run([*host_cc(), "-std=gnu11", "-Wall", "-Wextra", "-Werror", f"-I{WIN}",
+                    str(src), "-o", str(exe)], check=True)
+    subprocess.run([str(exe)], check=True)
+
+
+def test_down_in_the_commit_modules_order():
+    """hv_s2r_t8142_commit.h's order, with the boot core's reset armed before the first step
+    (9), every AIC line masked by the save before anything is lowered (14), and the caches
+    cleaned last (8).  As the Linux driver, the boot core quiets its timers and PMU interrupts and
+    arms the deep WFI, but sets no C1_6 power-down of its own: the SoC takes it."""
+    soc = no_comments((WIN / "hv_s2r_soc.c").read_text())
+    down = body(soc, "static u64 s2r_soc_down(void *arg)")
+    in_order(down, [
+        "s2r_soc_clean(", "hv_s2r_cpu_boot_arm(", "hv_s2r_t8142_prepare(", "hv_s2r_aic_save(",
+        "hv_s2r_t8142_extra_down(", "hv_s2r_t8142_usb_down(", "hv_s2r_t8142_pcie_down(",
+        "hv_s2r_t8142_pmp_down(", "hv_s2r_t8142_last_watchdog(", "hv_s2r_t8142_memory_down(",
+        "hv_s2r_t8142_power_down(", "s2r_soc_clean_last(", "hv_s2r_t8142_go(",
+        "hv_s2r_t8142_alarm(", "SYS_IMP_APL_PMCR0", "SYS_IMP_APL_UPMCR0", "DEEP_SLEEP_ENABLE",
+        "cpu_wfi_stateless()", "hv_s2r_aic_take(",
+    ])
+    assert "C1_6_POWER_DOWN" not in down
+    # 7: a refusal by prepare() has nothing to undo; one by the AIC has prepare's to undo
+    refuse = down[down.index("hv_s2r_t8142_prepare("):down.index("hv_s2r_t8142_extra_down(")]
+    assert "hv_s2r_t8142_finish(" in refuse
+    assert refuse.index("hv_s2r_aic_save(") < refuse.index("hv_s2r_t8142_finish(")
+    # the reset reads the context with the MMU off: cleaned once its magic is set
+    last = body(soc, "static void s2r_soc_clean_last(struct s2r_soc *s)")
+    in_order(last, ["S2R_SOC_MAGIC", "dc_civac_range(", "hv_s2r_cpu_boot_clean("])
+    # after the commit there is no way out of the last wait
+    after_go = down[down.index("hv_s2r_t8142_go("):]
+    assert "return" not in after_go
+
+
+def test_wake_sets_the_watchdog_first():
+    """10: before anything that could hang, and before the context is trusted."""
+    soc = no_comments((WIN / "hv_s2r_soc.c").read_text())
+    early = body(soc, "static void s2r_soc_early(void *arg)")
+    in_order(early, ["hv_s2r_t8142_watchdog(", "S2R_SOC_MAGIC", "reboot()"])
+
+
+def test_up_in_order_and_time_fixed_before_any_core_runs():
+    """12 to 14: the AIC back first, as the Linux driver's apple_sleep_return() does, then the
+    hardware, the PMU's clock read in finish(), and every saved timer moved before the boot
+    core or any other is restored."""
+    soc = no_comments((WIN / "hv_s2r_soc.c").read_text())
+    up = body(soc, "static void s2r_soc_up(void *arg)")
+    in_order(up, [
+        "hv_s2r_aic_restore(", "hv_s2r_t8142_up(", "hv_s2r_t8142_woke(", "hv_s2r_t8142_pcie_up(",
+        "hv_windows_n1_after_sleep(", "hv_s2r_t8142_finish(", "hv_s2r_clock_judge(",
+        "hv_s2r_cpu_shift_saved(", "hv_add_time(", "timer_windows_offset",
+    ])
+    cpu = no_comments((WIN / "hv_s2r_cpu.c").read_text())
+    boot = body(cpu, "enum hv_s2r_cpu_boot hv_s2r_cpu_boot_cycle(")
+    in_order(boot, ["hv_s2r_ctx_call(", "up(arg)", "hv_vcpu_snapshot_restore_host(",
+                    "s2r_el2_restore(", "hv_vcpu_snapshot_restore_guest("])
+    # the other cores are started only after the boot core is back (hold window)
+    freeze = body(cpu, "static void s2r_freeze(u64 cores, bool whole)")
+    in_order(freeze, ["hv_s2r_soc_try(", "s2r_cpu_back("])
+
+
+def test_every_window_checked_against_the_adt():
+    """1"""
+    soc = no_comments((WIN / "hv_s2r_soc.c").read_text())
+    for table in ("hv_s2r_t8142_windows", "hv_s2r_t8142_commit_windows",
+                  "hv_s2r_t8142_pcie_windows"):
+        assert f"{table}," in soc or f"{table}[" in soc, table
+
+
+def test_query_says_commit_only_when_it_can():
+    """The query's NO_COMMIT and PROTOCOL_UNOWNED follow winsleep=5 and the guest."""
+    q = no_comments((WIN / "hv_soc_sleep.c").read_text())
+    query = body(q, "struct hv_soc_sleep_answer hv_soc_sleep_query(void)")
+    assert "hv_s2r_soc_can_commit()" in query
+    assert "hv_s2r_soc_allowed()" in query
+
+
+def test_allowance_ends_with_the_epoch():
+    """3"""
+    hv = no_comments((WIN / "hv.c").read_text())
+    fn = body(hv, "u64 hv_standby_ctl(u64 op)")
+    exit_ = body(fn, "if (op == HV_STANDBY_CTL_EXIT)")
+    assert "hv_s2r_soc_allow(0)" in exit_
+    # and it is the first thing EXIT does, before the epoch's report is made
+    assert exit_.index("hv_s2r_soc_allow(0)") < exit_.index("hv_s2r_epoch_end()")
+
+
+def test_reset_path_takes_the_boot_wake_only_when_armed():
+    """9"""
+    st = no_comments((REPO / "src/startup.c").read_text())
+    fn = body(st, "void _cpu_reset_c(void *stack)")
+    assert "smp_cycle_boot_armed()" in fn
+    i = fn.index("smp_cycle_boot_armed()")
+    assert i < fn.index("smp_s2r_published())\n") or i < fn.index("aura_main()")

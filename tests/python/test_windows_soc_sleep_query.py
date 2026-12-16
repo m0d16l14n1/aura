@@ -106,6 +106,25 @@ int main(void)
     a = hv_soc_sleep_decide(&s);
     assert(a.reasons == (ALWAYS | HV_SOC_SLEEP_NO_STANDBY_EPOCH | HV_SOC_SLEEP_EL2_USER));
 
+    /* winsleep=5: the commit and the guest's allowance each drop their own bit, and only with
+     * both and nothing else in the way is the answer VALID alone (hv_s2r_soc.h, 3) */
+    s = quiet();
+    s.can_commit = 1;
+    assert(hv_soc_sleep_decide(&s).reasons ==
+           (HV_SOC_SLEEP_VALID | HV_SOC_SLEEP_PROTOCOL_UNOWNED));
+    s.can_commit = 0;
+    s.guest_allowed = 1;
+    assert(hv_soc_sleep_decide(&s).reasons == (HV_SOC_SLEEP_VALID | HV_SOC_SLEEP_NO_COMMIT));
+    s.can_commit = 1;
+    assert(hv_soc_sleep_decide(&s).reasons == HV_SOC_SLEEP_VALID);
+    s.coproc_on = 1ULL << HV_SOC_SLEEP_COPROC_DCP;
+    assert(hv_soc_sleep_decide(&s).reasons == (HV_SOC_SLEEP_VALID | HV_SOC_SLEEP_COPROC_ON));
+    s = quiet();
+    s.qualified = 0;
+    s.can_commit = s.guest_allowed = 1;
+    assert(hv_soc_sleep_decide(&s).reasons ==
+           (HV_SOC_SLEEP_VALID | HV_SOC_SLEEP_NOT_QUALIFIED));
+
     /* every reason fits the mask, and the coprocessor table fits x1 */
     assert(!(HV_SOC_SLEEP_REASONS & HV_SOC_SLEEP_VALID));
     assert((ALWAYS | HV_SOC_SLEEP_NOT_QUALIFIED | HV_SOC_SLEEP_RVBAR | HV_SOC_SLEEP_CTXR |
