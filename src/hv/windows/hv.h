@@ -255,6 +255,7 @@ void hv_set_elr(u64 val);
 int hv_init(void);
 int hv_start(void *entry, u64 regs[4]);
 int hv_start_secondary(int cpu, void *entry, u64 regs[4]);
+u64 hv_secondary_stack_top(int cpu);
 void hv_exit_cpu(int cpu);
 void hv_rendezvous(void);
 bool hv_switch_cpu(int cpu);

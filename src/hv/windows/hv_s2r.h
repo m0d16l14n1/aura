@@ -10,6 +10,8 @@
  *   winsleep=1  Modern Standby only
  *   winsleep=2  and, during standby, each idle core saves, clobbers and restores its registers
  *               and checks that all came back.  The SoC never sleeps.
+ *   winsleep=3  and each core that passed that also loses power for real and comes back, one at
+ *               a time (hv_s2r_cpu.h).  The SoC never sleeps.
  *
  * Nothing here commits a sleep yet; hv_soc_sleep_query() says so (HV_SOC_SLEEP_NO_COMMIT).
  *
@@ -17,9 +19,9 @@
  *
  *  1. A typo or an option from a newer build could turn on more than was asked.  Only the exact
  *     values above count; anything else is off.
- *  2. winsleep=2 must still offer Modern Standby, or there is no standby to rehearse in.
- *  3. The idle path is hot and runs on every core.  Outside winsleep=2 the hook is one load;
- *     inside, each core rehearses at most once a second and only during a standby epoch.
+ *  2. winsleep=2 and up must still offer Modern Standby, or there is no standby to rehearse in.
+ *  3. The idle path is hot and runs on every core.  Below winsleep=2 the hook is one load;
+ *     from there, each core rehearses at most once a second and only during a standby epoch.
  *  4. Two cores rehearse at the same time.  Each has its own two snapshots and next time.
  *  5. A register that does not come back leaves the guest with the wrong value.  The first
  *     failure is printed with both values and stops all rehearsals until the next boot, so one
@@ -38,12 +40,13 @@ enum hv_s2r_mode {
     HV_S2R_OFF = 0,
     HV_S2R_STANDBY = 1,
     HV_S2R_REHEARSE = 2,
+    HV_S2R_CYCLE = 3,
 };
 
 /* The value of winsleep=, ended by the string's or the line's end (failure mode 1). */
 static inline enum hv_s2r_mode hv_s2r_parse_mode(const char *val)
 {
-    if (val[0] < '1' || val[0] > '2' || (val[1] != '\0' && val[1] != '\n'))
+    if (val[0] < '1' || val[0] > '3' || (val[1] != '\0' && val[1] != '\n'))
         return HV_S2R_OFF;
     return (enum hv_s2r_mode)(val[0] - '0');
 }
