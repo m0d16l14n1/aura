@@ -1,0 +1,495 @@
+# SPDX-License-Identifier: MIT
+"""The SMC's part of a sleep of the SoC under Windows (src/hv/windows/hv_s2r_smc.h), simulated.
+
+Behind the module's mailbox is a model SMC: it reads a key's value from its session buffer,
+answers after a delay (or late, or never), keeps the AP's power state, sends events and syslog
+lines of its own, and logs every command with the time it came in.  The cases follow the list of
+failures in the header.  Nothing here touches hardware.
+"""
+
+from pathlib import Path
+import subprocess
+
+import pytest
+
+from host_compiler import host_cc
+
+REPO = Path(__file__).resolve().parents[2]
+WIN = REPO / "src/hv/windows"
+
+HARNESS = r"""
+#include <assert.h>
+#include <limits.h>
+#include <stdio.h>
+#include <string.h>
+#include "hv_s2r_smc.h"
+
+#define SRAM_BASE 0x23e400000ULL
+#define SRAM_SIZE 0x4000ULL
+#define SHMEM     (SRAM_BASE + 0x1000)
+#define NEVER     ULONG_MAX
+
+#define K(a, b, c, d) ((uint32_t)(a) << 24 | (uint32_t)(b) << 16 | (uint32_t)(c) << 8 | (d))
+#define MBSE K('M', 'B', 'S', 'E')
+#define MBSW K('M', 'B', 'S', 'W')
+#define PMVC K('p', 'm', 'V', 'C')
+#define SLPW K('s', 'l', 'p', 'w')
+#define SLPA K('s', 'l', 'p', 'a')
+#define WAKA K('w', 'a', 'k', 'a')
+
+static uint8_t sram[SRAM_SIZE];
+static unsigned long now_us;
+
+struct msg {
+    uint64_t msg0;
+    uint32_t ep;
+    unsigned long at;
+};
+static struct msg outbox[128];
+static int out_n;
+
+struct cmd {
+    unsigned long at;
+    uint32_t key;
+    uint64_t val;
+    int size, read, id;
+};
+static struct cmd cmds[64];
+static int cmd_n;
+
+/* the model */
+static unsigned long reply_us, dead_from, dead_until; /* [from, until): no answers */
+static unsigned long inbox_busy_us, inbox_until; /* the inbox takes nothing for a while */
+static int mgmt_dead, inbox_full, need_echo, echoes, iop_touched, sends, stale_next;
+static uint8_t slpa_result;
+static uint32_t ap_state, ap_msgs[16], ap_n;
+static unsigned long ap_at[16];
+static const uint32_t mbse_val = 0x12345678u;
+static const uint64_t mbsw_val = 0x0000010000000400ULL;
+
+static void push(uint64_t m, uint32_t ep, unsigned long at)
+{
+    int i = out_n++;
+
+    assert(out_n <= 128);
+    /* in order of arrival */
+    while (i > 0 && outbox[i - 1].at > at) {
+        outbox[i] = outbox[i - 1];
+        i--;
+    }
+    outbox[i] = (struct msg){m, ep, at};
+}
+
+static unsigned long answer_at(void)
+{
+    if (now_us >= dead_from && now_us < dead_until)
+        return dead_until == NEVER ? NEVER : dead_until + reply_us;
+    return now_us + reply_us;
+}
+
+static uint64_t le(const uint8_t *p, int n)
+{
+    uint64_t v = 0;
+
+    for (int i = n - 1; i >= 0; i--)
+        v = v << 8 | p[i];
+    return v;
+}
+
+static bool m_can_send(void *c)
+{
+    (void)c;
+    return !inbox_full && now_us >= inbox_until;
+}
+
+static bool m_send(void *c, uint64_t m, uint32_t ep)
+{
+    (void)c;
+    if (inbox_full || now_us < inbox_until)
+        return false;
+    sends++;
+    if (ep == HV_S2R_SMC_ENDPOINT) {
+        uint8_t type = m & 0xff, id = (m >> 12) & 0xf, size = (m >> 16) & 0xff;
+        uint32_t key = m >> 32;
+        uint64_t value = 0, result = 0;
+
+        assert(type == 0x10 || type == 0x11); /* reads and writes only: no INITIALIZE */
+        assert(cmd_n < 64);
+        cmds[cmd_n++] = (struct cmd){now_us, key, type == 0x11 ? le(&sram[SHMEM - SRAM_BASE], size)
+                                                               : 0, size, type == 0x10, id};
+        if (type == 0x11 && key == MBSE && cmds[cmd_n - 1].val == SLPA)
+            result = slpa_result;
+        if (type == 0x10 && key == MBSE)
+            value = mbse_val;
+        if (type == 0x10 && key == MBSW)
+            for (int i = 0; i < 8; i++)
+                sram[SHMEM - SRAM_BASE + i] = (uint8_t)(mbsw_val >> (8 * i));
+        if (stale_next && type == 0x10) { /* someone else's answer comes first */
+            stale_next = 0;
+            push((uint64_t)((id + 5) & 0xf) << 12 | 4 << 16 | 0xdeadULL << 32, ep, now_us);
+        }
+        push(result | (uint64_t)id << 12 | (uint64_t)size << 16 | value << 32, ep, answer_at());
+    } else if (ep == 0) {
+        uint32_t type = (m >> 52) & 0xff, state = m & 0xffff;
+
+        if (type != 0xb) {
+            iop_touched++;
+            return true;
+        }
+        assert(ap_n < 16);
+        ap_at[ap_n] = now_us;
+        ap_msgs[ap_n++] = state;
+        if (mgmt_dead || (state == 0x201 && need_echo))
+            return true;
+        ap_state = state;
+        push((uint64_t)0xb << 52 | state, 0, now_us + reply_us);
+    } else if (ep == 2 || ep == 4) {
+        echoes++;
+        need_echo = 0;
+    } else {
+        assert(0);
+    }
+    return true;
+}
+
+static bool m_can_recv(void *c)
+{
+    (void)c;
+    return out_n && outbox[0].at <= now_us;
+}
+
+static bool m_recv(void *c, uint64_t *m, uint32_t *ep)
+{
+    (void)c;
+    if (!out_n || outbox[0].at > now_us)
+        return false;
+    *m = outbox[0].msg0;
+    *ep = outbox[0].ep;
+    if (*ep == HV_S2R_SMC_ENDPOINT)
+        inbox_until = now_us + inbox_busy_us; /* busy again after each answer */
+    memmove(outbox, outbox + 1, sizeof(outbox[0]) * --out_n);
+    return true;
+}
+
+static void m_write(void *c, uint64_t pa, const void *buf, size_t size)
+{
+    (void)c;
+    assert(pa >= SRAM_BASE && pa + size <= SRAM_BASE + SRAM_SIZE);
+    memcpy(&sram[pa - SRAM_BASE], buf, size);
+}
+
+static void m_read(void *c, uint64_t pa, void *buf, size_t size)
+{
+    (void)c;
+    assert(pa >= SRAM_BASE && pa + size <= SRAM_BASE + SRAM_SIZE);
+    memcpy(buf, &sram[pa - SRAM_BASE], size);
+}
+
+static void m_udelay(void *c, uint32_t us)
+{
+    (void)c;
+    now_us += us;
+}
+
+static const struct hv_s2r_smc_io io = {
+    NULL, m_can_send, m_can_recv, m_send, m_recv, m_write, m_read, m_udelay,
+};
+
+static void reset(void)
+{
+    memset(sram, 0xee, sizeof(sram));
+    out_n = cmd_n = sends = echoes = iop_touched = need_echo = mgmt_dead = inbox_full = 0;
+    stale_next = 0;
+    inbox_busy_us = inbox_until = 0;
+    ap_n = 0;
+    ap_state = 0x20;
+    now_us = 1000000;
+    reply_us = 300;
+    dead_from = dead_until = 0;
+    slpa_result = 0;
+}
+
+static int find(uint32_t key, int read, int from)
+{
+    for (int i = from; i < cmd_n; i++)
+        if (cmds[i].key == key && cmds[i].read == read)
+            return i;
+    return -1;
+}
+
+static void prepared(struct hv_s2r_smc *s)
+{
+    memset(s, 0x5a, sizeof(*s)); /* whatever a previous sleep left */
+    assert(hv_s2r_smc_prepare(s, &io, SRAM_BASE, SRAM_SIZE, SHMEM) == HV_S2R_SMC_OK);
+    assert(sends == 0);
+}
+
+/* 1, 2, 9, 10: the whole sequence, in Linux's order and gaps, on the guest's buffer. */
+static void sleep_and_back(void)
+{
+    struct hv_s2r_smc s;
+    unsigned long t0;
+    int w, p, a, k, b;
+
+    reset();
+    prepared(&s);
+    s.next_id = 14;
+    t0 = now_us;
+    hv_s2r_smc_stop(&s, &io);
+    assert(s.stop_failed == HV_S2R_SMC_STEP_NONE && s.warned && s.pmvc_sent && s.idle_sent);
+    assert(s.idle_acked && ap_state == 0x201 && iop_touched == 0);
+    assert(s.stop_us == now_us - t0 && s.stop_us <= HV_S2R_SMC_STOP_MAX_US);
+    w = find(MBSE, 0, 0);
+    p = find(PMVC, 0, 0);
+    a = find(MBSE, 0, w + 1);
+    assert(w == 0 && p == 1 && a == 2 && cmd_n == 3);
+    assert(cmds[w].val == SLPW && cmds[w].size == 4);
+    assert(cmds[p].val == HV_S2R_SMC_PMVC_SLEEP && cmds[p].size == 4);
+    assert(cmds[a].val == SLPA);
+    assert(cmds[p].at - cmds[w].at >= HV_S2R_SMC_PMVC_US);
+    assert(cmds[p].at - cmds[w].at <= HV_S2R_SMC_PMVC_US + 2 * reply_us + 1000);
+    assert(cmds[a].at - cmds[w].at >= HV_S2R_SMC_WARN_US);
+    assert(cmds[a].at - cmds[w].at <= HV_S2R_SMC_WARN_US + 3 * reply_us + 1000);
+    assert(ap_n == 1 && ap_msgs[0] == 0x201 && ap_at[0] - cmds[a].at >= HV_S2R_SMC_ARM_US);
+    assert(now_us - ap_at[0] >= HV_S2R_SMC_IDLE_US);
+    assert(cmds[0].id == 14 && cmds[1].id == 15 && cmds[2].id == 0);
+
+    now_us += 60000000; /* the sleep */
+    t0 = now_us;
+    hv_s2r_smc_wake(&s, &io);
+    assert(s.wake_failed == HV_S2R_SMC_STEP_NONE && !s.late && s.on_acked && ap_state == 0x20);
+    assert(ap_n == 2 && ap_msgs[1] == 0x20 && ap_at[1] == t0);
+    k = find(MBSE, 1, 3);
+    b = find(MBSW, 1, 3);
+    w = find(MBSE, 0, 3);
+    p = find(PMVC, 0, 3);
+    assert(k == 3 && b == 4 && w == 5 && p == 6 && cmd_n == 7);
+    assert(cmds[b].size == 8 && s.mbsw_valid && s.mbsw == mbsw_val && s.mbse == mbse_val);
+    assert(cmds[w].val == WAKA && cmds[p].val == HV_S2R_SMC_PMVC_WAKE);
+    assert(cmds[p].at - cmds[w].at >= HV_S2R_SMC_WAKE_PMVC_US);
+    assert(s.wake_us == now_us - t0 && iop_touched == 0 && out_n == 0);
+
+    /* once: a second wake() sends nothing */
+    b = sends;
+    hv_s2r_smc_wake(&s, &io);
+    hv_s2r_smc_stop(&s, &io);
+    assert(sends == b);
+}
+
+/* 1, 2, 3: every refusal sends nothing and takes nothing; stop() and wake() then do nothing. */
+static void refusals(void)
+{
+    struct hv_s2r_smc s;
+
+    reset();
+    memset(&s, 0, sizeof(s));
+    assert(hv_s2r_smc_prepare(&s, &io, SRAM_BASE, SRAM_SIZE, 0) == HV_S2R_SMC_NO_BUFFER);
+    assert(hv_s2r_smc_prepare(&s, &io, SRAM_BASE, SRAM_SIZE, SRAM_BASE - 8) ==
+           HV_S2R_SMC_NO_BUFFER);
+    assert(hv_s2r_smc_prepare(&s, &io, SRAM_BASE, SRAM_SIZE, SRAM_BASE + SRAM_SIZE - 4) ==
+           HV_S2R_SMC_NO_BUFFER);
+    assert(hv_s2r_smc_prepare(&s, &io, SRAM_BASE, 0, SRAM_BASE) == HV_S2R_SMC_NO_BUFFER);
+    assert(hv_s2r_smc_prepare(&s, &io, UINT64_MAX - 3, 4, UINT64_MAX - 3) ==
+           HV_S2R_SMC_NO_BUFFER);
+    assert(hv_s2r_smc_prepare(&s, &io, SRAM_BASE, SRAM_SIZE, SRAM_BASE + SRAM_SIZE - 8) ==
+           HV_S2R_SMC_OK);
+    hv_s2r_smc_prepare(&s, &io, SRAM_BASE, SRAM_SIZE, 0);
+    assert(!s.ready);
+    hv_s2r_smc_stop(&s, &io);
+    hv_s2r_smc_wake(&s, &io);
+    assert(sends == 0 && cmd_n == 0);
+
+    push(0x18 | (uint64_t)0xabcd << 32, HV_S2R_SMC_ENDPOINT, now_us); /* the guest's, waiting */
+    assert(hv_s2r_smc_prepare(&s, &io, SRAM_BASE, SRAM_SIZE, SHMEM) == HV_S2R_SMC_BUSY);
+    assert(out_n == 1 && !s.ready);
+    hv_s2r_smc_stop(&s, &io);
+    assert(sends == 0 && out_n == 1);
+    out_n = 0;
+
+    inbox_full = 1;
+    assert(hv_s2r_smc_prepare(&s, &io, SRAM_BASE, SRAM_SIZE, SHMEM) == HV_S2R_SMC_INBOX_FULL);
+    assert(!s.ready && sends == 0);
+
+    /* no stop(), no wake(): a prepared sleep that was called off sends nothing */
+    inbox_full = 0;
+    prepared(&s);
+    hv_s2r_smc_wake(&s, &io);
+    assert(sends == 0);
+}
+
+/* 4, 5: events are taken and counted, syslog and ioreport answered, the rest counted. */
+static void traffic(void)
+{
+    struct hv_s2r_smc s;
+    unsigned long t;
+
+    reset();
+    prepared(&s);
+    t = now_us;
+    push(0x18 | (uint64_t)0x1111 << 32, HV_S2R_SMC_ENDPOINT, t + 10000);
+    push(0x18 | (uint64_t)0x2222 << 32, HV_S2R_SMC_ENDPOINT, t + 100000);
+    push((uint64_t)5 << 52 | 3, 2, t + 150000);   /* a syslog line */
+    push((uint64_t)8 << 52 | 1, 4, t + 160000);   /* ioreport */
+    push((uint64_t)1 << 52 | 7, 1, t + 170000);   /* crashlog: not answered here */
+    push(0x00 | (uint64_t)9 << 12, HV_S2R_SMC_ENDPOINT, t + 180000); /* no such command */
+    need_echo = 1; /* the idle notice waits for the syslog answer */
+    hv_s2r_smc_stop(&s, &io);
+    assert(s.events == 2 && s.last_event == 0x2222);
+    assert(s.echoed == 2 && echoes == 2 && s.foreign == 2);
+    assert(s.idle_acked && s.stop_failed == HV_S2R_SMC_STEP_NONE);
+
+    /* an answer with another id, while a command waits for its own: not taken for it */
+    stale_next = 1;
+    hv_s2r_smc_wake(&s, &io);
+    assert(s.mbse == mbse_val && s.foreign == 3 && s.wake_failed == HV_S2R_SMC_STEP_NONE);
+
+    /* one that waits past the syslog: the idle notice is not answered, the rest goes on */
+    reset();
+    prepared(&s);
+    need_echo = 1; /* owed, but nothing comes to answer */
+    hv_s2r_smc_stop(&s, &io);
+    assert(s.idle_sent && !s.idle_acked && s.stop_failed == HV_S2R_SMC_STEP_IDLE);
+    assert(s.stop_us <= HV_S2R_SMC_STOP_MAX_US);
+    hv_s2r_smc_wake(&s, &io);
+    assert(ap_msgs[ap_n - 1] == 0x20 && find(MBSE, 0, 3) >= 0); /* 8: the way back all the same */
+}
+
+/* 6, 7, 8: an SMC that stops answering, at each step, for good or until after the sleep. */
+static void dead(int step, int recovers)
+{
+    struct hv_s2r_smc s;
+    int before;
+
+    reset();
+    prepared(&s);
+    dead_from = 0;
+    dead_until = NEVER;
+    if (step == 1) { /* pmVC: let slpw through */
+        dead_from = now_us + 1000;
+    } else if (step == 2) { /* slpa */
+        dead_from = now_us + HV_S2R_SMC_PMVC_US + 1000;
+    } else if (step == 3) { /* the idle notice only */
+        dead_until = 0;
+        mgmt_dead = 1;
+    }
+    hv_s2r_smc_stop(&s, &io);
+    assert(s.stop_us <= HV_S2R_SMC_STOP_MAX_US);
+    assert(s.warned);
+    if (step == 0) {
+        assert(s.stop_failed == HV_S2R_SMC_STEP_SLPW && cmd_n == 1 && !s.idle_sent && ap_n == 0);
+    } else if (step == 1) {
+        assert(s.stop_failed == HV_S2R_SMC_STEP_PMVC && cmd_n == 2 && !s.idle_sent);
+    } else if (step == 2) {
+        assert(s.stop_failed == HV_S2R_SMC_STEP_SLPA && cmd_n == 3 && !s.idle_sent);
+    } else {
+        assert(s.stop_failed == HV_S2R_SMC_STEP_IDLE && s.idle_sent && !s.idle_acked);
+    }
+    assert(s.pending == (step < 3));
+
+    now_us += 60000000;
+    if (recovers && step < 3) {
+        dead_until = now_us - reply_us; /* the owed answer is there at the wake */
+        for (int i = 0; i < out_n; i++)
+            if (outbox[i].at == NEVER)
+                outbox[i].at = now_us;
+    }
+    mgmt_dead = 0;
+    before = cmd_n;
+    hv_s2r_smc_wake(&s, &io);
+    assert(s.wake_us <= 2 * HV_S2R_SMC_REPLY_US + 6 * HV_S2R_SMC_REPLY_US + 20000);
+    if (step < 3 && !recovers) {
+        /* 7: the answer is still owed; nothing more is sent on top of it */
+        assert(s.late && cmd_n == before && s.wake_failed != HV_S2R_SMC_STEP_NONE);
+        assert(ap_n == 0 || ap_msgs[ap_n - 1] == 0x20);
+        return;
+    }
+    assert(!s.late && !s.pending && s.wake_failed == HV_S2R_SMC_STEP_NONE);
+    assert(find(MBSE, 0, before) >= 0 && cmds[find(MBSE, 0, before)].val == WAKA);
+    /* pmVC is taken back only if it went out */
+    assert((find(PMVC, 0, before) >= 0) == s.pmvc_sent);
+    /* 8: the AP on notice only if the idle notice went out */
+    assert((ap_n && ap_msgs[ap_n - 1] == 0x20) == s.idle_sent);
+}
+
+/* A result byte that is not 0: logged, and the sequence goes on (Linux does the same). */
+static void refused_key(void)
+{
+    struct hv_s2r_smc s;
+
+    reset();
+    prepared(&s);
+    slpa_result = 0x84;
+    hv_s2r_smc_stop(&s, &io);
+    assert(s.first_result == 0x84 && s.idle_sent && s.idle_acked);
+    assert(s.stop_failed == HV_S2R_SMC_STEP_NONE);
+}
+
+/* A slow but living SMC: every answer just inside the limit, the whole stop still bounded. */
+static void slow(void)
+{
+    struct hv_s2r_smc s;
+
+    reset();
+    reply_us = HV_S2R_SMC_REPLY_US - 2 * HV_S2R_SMC_POLL_US;
+    prepared(&s);
+    hv_s2r_smc_stop(&s, &io);
+    assert(s.stop_failed == HV_S2R_SMC_STEP_NONE && s.idle_acked);
+    assert(s.stop_us <= HV_S2R_SMC_STOP_MAX_US);
+    hv_s2r_smc_wake(&s, &io);
+    assert(s.wake_failed == HV_S2R_SMC_STEP_NONE && !s.late);
+}
+
+/* 6: an inbox slow to take each command and an SMC slow to answer it share one wait. */
+static void slow_inbox(void)
+{
+    struct hv_s2r_smc s;
+
+    reset();
+    reply_us = HV_S2R_SMC_REPLY_US - 2 * HV_S2R_SMC_POLL_US;
+    prepared(&s);
+    inbox_busy_us = HV_S2R_SMC_REPLY_US - 2 * HV_S2R_SMC_POLL_US;
+    hv_s2r_smc_stop(&s, &io);
+    assert(s.stop_us <= HV_S2R_SMC_STOP_MAX_US);
+    assert(s.stop_failed == HV_S2R_SMC_STEP_PMVC);
+}
+
+int main(void)
+{
+    sleep_and_back();
+    refusals();
+    traffic();
+    for (int step = 0; step < 4; step++) {
+        dead(step, 0);
+        dead(step, 1);
+    }
+    refused_key();
+    slow();
+    slow_inbox();
+    puts("ok");
+    return 0;
+}
+"""
+
+
+@pytest.fixture(scope="module")
+def output(tmp_path_factory):
+    tmp = tmp_path_factory.mktemp("s2r_smc")
+    (tmp / "t.c").write_text(HARNESS)
+    exe = tmp / "t"
+    subprocess.run([*host_cc(), "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-g", f"-I{WIN}",
+                    str(tmp / "t.c"), str(WIN / "hv_s2r_smc.c"), "-o", str(exe)],
+                   check=True, stdin=subprocess.DEVNULL)
+    run = subprocess.run([str(exe)], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    assert run.returncode == 0, run.stdout + run.stderr
+    return run.stdout
+
+
+def test_smc_sleep_and_wake(output):
+    assert output.strip().endswith("ok")
+
+
+def test_smc_module_never_restarts_the_session():
+    # 2, 9: no INITIALIZE, no IOP power state, no CPU stop, nothing from smc.c or rtkit.c
+    src = (WIN / "hv_s2r_smc.c").read_text()
+    for banned in ("rtkit_", "smc_init", "smc_shutdown", "asc_cpu", "0x17", "INITIALIZE"):
+        assert banned not in src, banned
