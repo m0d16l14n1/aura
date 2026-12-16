@@ -28,8 +28,6 @@ void hv_windows_abort_guest(void);
 int hv_windows_configure(u64 flags);
 int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size);
 bool hv_standalone_mu_active(void);
-/* winsleep=1 (payload.c): offer Modern Standby to a T8142 standalone Mu guest; see hv.c. */
-void hv_windows_set_s0ix(bool on);
 /* winhib=1 (payload.c): prepare a T8142 standalone Mu boot for Windows hibernation; see hv.c. */
 void hv_windows_set_hib(bool on);
 int hv_windows_configure_ecpu(u64 state, u64 khz);
