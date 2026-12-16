@@ -246,10 +246,11 @@ static void sleep_and_back(void)
     assert(cmds[w].val == SLPW && cmds[w].size == 4);
     assert(cmds[p].val == HV_S2R_SMC_PMVC_SLEEP && cmds[p].size == 4);
     assert(cmds[a].val == SLPA);
-    assert(cmds[p].at - cmds[w].at >= HV_S2R_SMC_PMVC_US);
-    assert(cmds[p].at - cmds[w].at <= HV_S2R_SMC_PMVC_US + 2 * reply_us + 1000);
-    assert(cmds[a].at - cmds[w].at >= HV_S2R_SMC_WARN_US);
-    assert(cmds[a].at - cmds[w].at <= HV_S2R_SMC_WARN_US + 3 * reply_us + 1000);
+    /* as Linux: each gap starts at the answer of the command before it */
+    assert(cmds[p].at - cmds[w].at >= reply_us + HV_S2R_SMC_PMVC_US);
+    assert(cmds[p].at - cmds[w].at <= reply_us + HV_S2R_SMC_PMVC_US + 1000);
+    assert(cmds[a].at - cmds[p].at >= reply_us + HV_S2R_SMC_WARN_US - HV_S2R_SMC_PMVC_US);
+    assert(cmds[a].at - cmds[p].at <= reply_us + HV_S2R_SMC_WARN_US - HV_S2R_SMC_PMVC_US + 1000);
     assert(ap_n == 1 && ap_msgs[0] == 0x201 && ap_at[0] - cmds[a].at >= HV_S2R_SMC_ARM_US);
     assert(now_us - ap_at[0] >= HV_S2R_SMC_IDLE_US);
     assert(cmds[0].id == 14 && cmds[1].id == 15 && cmds[2].id == 0);
@@ -266,7 +267,7 @@ static void sleep_and_back(void)
     assert(k == 3 && b == 4 && w == 5 && p == 6 && cmd_n == 7);
     assert(cmds[b].size == 8 && s.mbsw_valid && s.mbsw == mbsw_val && s.mbse == mbse_val);
     assert(cmds[w].val == WAKA && cmds[p].val == HV_S2R_SMC_PMVC_WAKE);
-    assert(cmds[p].at - cmds[w].at >= HV_S2R_SMC_WAKE_PMVC_US);
+    assert(cmds[p].at - cmds[w].at >= reply_us + HV_S2R_SMC_WAKE_PMVC_US);
     assert(s.wake_us == now_us - t0 && iop_touched == 0 && out_n == 0);
 
     /* once: a second wake() sends nothing */
@@ -332,7 +333,8 @@ static void traffic(void)
     push((uint64_t)8 << 52 | 1, 4, t + 160000);   /* ioreport */
     push((uint64_t)1 << 52 | 7, 1, t + 170000);   /* crashlog: not answered here */
     push(0x00 | (uint64_t)9 << 12, HV_S2R_SMC_ENDPOINT, t + 180000); /* no such command */
-    need_echo = 1; /* the idle notice waits for the syslog answer */
+    need_echo = 1;              /* the idle notice waits for the syslog answer */
+    inbox_until = t + 155000;   /* which the inbox takes only some time after the line came */
     hv_s2r_smc_stop(&s, &io);
     assert(s.events == 2 && s.last_event == 0x2222);
     assert(s.echoed == 2 && echoes == 2 && s.foreign == 2);

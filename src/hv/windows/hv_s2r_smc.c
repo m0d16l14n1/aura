@@ -30,7 +30,6 @@
 /* The time a half has waited so far; only the waits here move it. */
 struct clock {
     uint32_t us;
-    uint32_t sent; /* when the last command went out */
 };
 
 static void wait_us(const struct hv_s2r_smc_io *io, struct clock *c, uint32_t us)
@@ -39,7 +38,7 @@ static void wait_us(const struct hv_s2r_smc_io *io, struct clock *c, uint32_t us
     c->us += us;
 }
 
-static void take(struct hv_s2r_smc *s, const struct hv_s2r_smc_io *io, uint64_t msg, uint32_t ep)
+static void take(struct hv_s2r_smc *s, uint64_t msg, uint32_t ep)
 {
     uint32_t type = (msg >> 52) & 0xff;
 
@@ -69,13 +68,24 @@ static void take(struct hv_s2r_smc *s, const struct hv_s2r_smc_io *io, uint64_t 
     } else if ((ep == RTKIT_EP_SYSLOG && type == SYSLOG_LOG) ||
                (ep == RTKIT_EP_IOREPORT &&
                 (type == IOREPORT_UNKNOWN1 || type == IOREPORT_UNKNOWN2))) {
-        /* the answer the guest's RTKit would give: the message back */
-        if (io->send(io->ctx, msg, ep))
-            s->echoed++;
-        else
+        /* the answer the guest's RTKit would give: the message back, when the inbox takes it */
+        if (s->owed_n < HV_S2R_SMC_OWED) {
+            s->owed[s->owed_n].msg = msg;
+            s->owed[s->owed_n++].ep = ep;
+        } else {
             s->foreign++;
+        }
     } else {
         s->foreign++;
+    }
+}
+
+/* The answers owed go first, as far as the inbox takes them; nothing waits for it here. */
+static void pay(struct hv_s2r_smc *s, const struct hv_s2r_smc_io *io)
+{
+    while (s->owed_n && io->can_send(io->ctx) && io->send(io->ctx, s->owed[0].msg, s->owed[0].ep)) {
+        s->echoed++;
+        memmove(&s->owed[0], &s->owed[1], sizeof(s->owed[0]) * --s->owed_n);
     }
 }
 
@@ -84,13 +94,11 @@ static void drain(struct hv_s2r_smc *s, const struct hv_s2r_smc_io *io)
     uint64_t msg;
     uint32_t ep;
 
-    while (io->recv(io->ctx, &msg, &ep))
-        take(s, io, msg, ep);
-}
-
-static uint32_t left(uint32_t since, uint32_t now, uint32_t total)
-{
-    return now - since < total ? total - (now - since) : 0;
+    pay(s, io);
+    while (io->recv(io->ctx, &msg, &ep)) {
+        take(s, msg, ep);
+        pay(s, io);
+    }
 }
 
 /* Waits @us, taking what comes meanwhile. */
@@ -159,7 +167,6 @@ static bool command(struct hv_s2r_smc *s, const struct hv_s2r_smc_io *io, struct
     }
     s->pending = true;
     s->pending_id = id;
-    c->sent = c->us;
     if (!io->send(io->ctx, msg, HV_S2R_SMC_ENDPOINT)) {
         s->pending = false;
         return false;
@@ -213,7 +220,6 @@ enum hv_s2r_smc_refusal hv_s2r_smc_prepare(struct hv_s2r_smc *s, const struct hv
 void hv_s2r_smc_stop(struct hv_s2r_smc *s, const struct hv_s2r_smc_io *io)
 {
     struct clock c = {0};
-    uint32_t warned_at;
 
     if (!s->ready || s->warned || s->idle_sent)
         return;
@@ -223,14 +229,13 @@ void hv_s2r_smc_stop(struct hv_s2r_smc *s, const struct hv_s2r_smc_io *io)
         s->stop_failed = HV_S2R_SMC_STEP_SLPW;
         goto out;
     }
-    /* The gaps count from when slpw went out, not from its answer. */
-    warned_at = c.sent;
-    gap(s, io, &c, left(warned_at, c.us, HV_S2R_SMC_PMVC_US));
+    /* As in Linux, each gap starts at the answer of the command before it. */
+    gap(s, io, &c, HV_S2R_SMC_PMVC_US);
     if (!command(s, io, &c, SMC_WRITE_KEY, KEY_PMVC, 4, HV_S2R_SMC_PMVC_SLEEP, &s->pmvc_sent)) {
         s->stop_failed = HV_S2R_SMC_STEP_PMVC;
         goto out;
     }
-    gap(s, io, &c, left(warned_at, c.us, HV_S2R_SMC_WARN_US));
+    gap(s, io, &c, HV_S2R_SMC_WARN_US - HV_S2R_SMC_PMVC_US);
     if (!command(s, io, &c, SMC_WRITE_KEY, KEY_MBSE, 4, MBSE_SLPA, NULL)) {
         s->stop_failed = HV_S2R_SMC_STEP_SLPA;
         goto out;
