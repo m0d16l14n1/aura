@@ -51,6 +51,9 @@
  *  9. The watchdog outlives the sleep and resets a healthy machine.  finish() stops it and gives
  *     back whatever was set before.
  * 10. The save area is read after the reset: see 7 in hv_s2r_t8142.h.
+ * 11. How long the sleep was is not known, and the guest's time cannot be made right.  The PMU's
+ *     clock, which runs through the sleep, is read in prepare() and again in finish(), before
+ *     its alarm is given back; @clock_ret says whether the second read worked.
  */
 
 #ifndef HV_S2R_T8142_COMMIT_H
@@ -104,11 +107,13 @@ struct hv_s2r_t8142_commit {
     uint8_t wake_at[4]; /* the PMU's clock at the alarm, in its byte order */
 
     /* for the caller's log */
-    uint32_t seconds;                       /* the alarm, from prepare() */
-    uint32_t still_on;                      /* domains that did not go off */
-    uint32_t late;                          /* domains that did not come back */
-    int alarm_ret;                          /* 0 once the alarm was set behind the commit */
-    int rtc_ret;                            /* 0 once the PMU's alarm was given back */
+    uint32_t seconds;  /* the alarm, from prepare() */
+    uint32_t still_on; /* domains that did not go off */
+    uint32_t late;     /* domains that did not come back */
+    int alarm_ret;     /* 0 once the alarm was set behind the commit */
+    int rtc_ret;       /* 0 once the PMU's alarm was given back */
+    uint64_t clock[2]; /* the PMU's clock in prepare() and in finish(), in 1/65536 s */
+    int clock_ret;     /* 0 once the second was read */
     uint32_t woke[HV_S2R_T8142_WAKE_WORDS]; /* the sources that called, of the ones let through */
 };
 
