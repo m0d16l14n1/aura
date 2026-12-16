@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: MIT
 """Suspend to RAM under a Windows guest: the opt-in and the register snapshot
-(src/hv/windows/hv_s2r.h, hv_vcpu_snapshot.h), and one core's power cycle (hv_s2r_cpu.h).
+(src/hv/windows/hv_s2r.h, hv_vcpu_snapshot.h), and the cores' power cycles (hv_s2r_cpu.h).
 
 The decisions are compiled from the headers; the order and the hook are source rules, as they
 only run at EL2.  What the snapshot really brings back is proven on the machine, by the
-rehearsals that winsleep=2 and winsleep=3 turn on.  Nothing here touches hardware.
+rehearsals that winsleep=2 to 4 turn on.  Nothing here touches hardware.
 """
 
 from pathlib import Path
@@ -38,7 +38,8 @@ static void modes(void)
     assert(hv_s2r_parse_mode("\n") == HV_S2R_OFF);
     assert(hv_s2r_parse_mode("0") == HV_S2R_OFF);
     assert(hv_s2r_parse_mode("3") == HV_S2R_CYCLE);
-    assert(hv_s2r_parse_mode("4") == HV_S2R_OFF);
+    assert(hv_s2r_parse_mode("4") == HV_S2R_FREEZE);
+    assert(hv_s2r_parse_mode("5") == HV_S2R_OFF);
     assert(hv_s2r_parse_mode("12") == HV_S2R_OFF);
     assert(hv_s2r_parse_mode("2 ") == HV_S2R_OFF);
     assert(hv_s2r_parse_mode("yes") == HV_S2R_OFF);
@@ -183,9 +184,44 @@ static void power_cycle(void)
     assert(!hv_s2r_cpu_debug_base(0x20000));
 }
 
+static void freeze(void)
+{
+    /* ten cores, the boot core 0, all quiet, the next timer a second away */
+    const struct hv_s2r_freeze_state ok = {
+        .others = 0x3fe, .proven = 0x3fe, .in_guest = 0x3ff, .idle = 0x3fe,
+        .deadline = 25000000, .now = 1000000, .freq = 24000000,
+    };
+    struct hv_s2r_freeze_state s;
+
+#define WITH(change) (s = ok, change, hv_s2r_freeze_decide(&s))
+    assert(WITH((void)0) == HV_S2R_FREEZE_OK);
+    assert(WITH(s.others = 0) == HV_S2R_FREEZE_NOT_PROVEN); /* nothing to learn from */
+    for (int i = 1; i < 10; i++) { /* any one core is enough to stop it */
+        assert(WITH(s.proven &= ~(1ULL << i)) == HV_S2R_FREEZE_NOT_PROVEN);
+        assert(WITH(s.in_guest &= ~(1ULL << i)) == HV_S2R_FREEZE_NOT_GUEST);
+        assert(WITH(s.idle &= ~(1ULL << i)) == HV_S2R_FREEZE_AWAKE);
+    }
+    assert(WITH(s.pending = 1) == HV_S2R_FREEZE_PENDING);
+    /* a timer that has fired, one just too near, the nearest that is far enough, and none */
+    assert(WITH(s.deadline = 0) == HV_S2R_FREEZE_TIMER);
+    assert(WITH(s.deadline = s.now) == HV_S2R_FREEZE_TIMER);
+    assert(WITH(s.deadline = s.now + 4799999) == HV_S2R_FREEZE_TIMER);
+    assert(WITH(s.deadline = s.now + 4800000) == HV_S2R_FREEZE_OK);
+    assert(WITH(s.deadline = ~0ULL) == HV_S2R_FREEZE_OK);
+
+    /* six cores and four: one of the other cluster stays, whichever the boot core is in */
+    static const unsigned char two[10] = {0, 0, 0, 0, 0, 0, 1, 1, 1, 1};
+    static const unsigned char one[4] = {0, 0, 0, 0};
+    assert(hv_s2r_freeze_partial(0x3fe, two, 10, 0) == 0x3be);
+    assert(hv_s2r_freeze_partial(0x3bf, two, 10, 6) == 0x3be);
+    assert(hv_s2r_freeze_partial(0x1fe & ~0x40, two, 10, 0) == 0x13e);
+    assert(hv_s2r_freeze_partial(0xe, one, 4, 0) == 0xe); /* never a whole one to lose */
+}
+
 int main(void)
 {
     power_cycle();
+    freeze();
     modes();
     features();
     refusals();
@@ -336,19 +372,52 @@ def test_power_cycle_order():
     assert at == sorted(at)
 
     # the boot core arms the way back before it asks, and starts the core again on every path
+    ask = body(src, "static bool s2r_cpu_ask(")
+    assert ask.index("smp_cycle_arm(") < ask.index("HV_S2R_CPU_REQUEST);") < ask.index(
+        "hv_kick_cpu(")
+    back = body(src, "static bool s2r_cpu_back(")
+    assert back.index("&c->cancel, 1") < back.index("smp_cycle_restart(cpu);")
+    # a lost core stays armed
+    assert "disarm" not in back and "s2r_cpu_done" not in back
     boot = body(src, "static void s2r_cpu_power_cycle(")
-    assert boot.index("smp_cycle_arm(") < boot.index("HV_S2R_CPU_REQUEST);")
-    assert boot.index("&c->cancel, 1") < boot.index("smp_cycle_restart(cpu);")
-    lost = boot[boot.index("did not come back"):]
-    assert "smp_cycle_disarm" not in lost[:lost.index("return;")]
+    assert re.search(r"if \(!s2r_cpu_back\(cpu, off\)\)\s*return;", boot)
+
+
+def test_freeze_order():
+    """hv_s2r_cpu.h, failure modes 10 to 13."""
+    src = no_comments((WIN / "hv_s2r_cpu.c").read_text())
+    freeze = body(src, "static void s2r_freeze(")
+    # every core that went down is started, then compared, and only then let go and disarmed
+    steps = ["s2r_cpu_ask(i, true)", "s2r_cpu_going(i)", "s2r_freeze_wait_off(",
+             "smp_cycle_cluster_word(0)", "if ((down & BIT(i)) && s2r_cpu_back(",
+             "s2r_cpu_whole(i", "->hold, 0", "s2r_cpu_done(i)"]
+    at = [freeze.index(s) for s in steps]
+    assert at == sorted(at)
+    assert "return" not in freeze[freeze.index("s2r_cpu_ask("):freeze.index("s2r_cpu_done(i)")]
+    # with a whole cluster down, no read of a core's own registers
+    assert "smp_cycle_status" not in freeze and "smp_cycle_is_off" not in freeze
+    assert "whole ? smp_cycle_pmgr_off(i) : smp_cycle_is_off(i)" in src
+    assert "smp_cycle_status" not in body(src, "static bool s2r_cpu_back(")
+
+    # a whole cluster only after a freeze in part, and only with words that are known to answer
+    attempt = body(src, "static void s2r_freeze_try(")
+    whole = attempt.index("s2r_freeze(others, true);")
+    assert attempt.count(", true);") == 1
+    assert attempt.index("hv_s2r_freeze_decide(") < attempt.index("s2r_freeze_part_ok") < whole
+    assert attempt.index("if (!(others & ~s2r_cpu_pmgr_ok))") < whole
+
+    # the core holds only after it said that it is back
+    cycle = body(src, "static void s2r_cpu_cycle(")
+    assert cycle.index("HV_S2R_CPU_AWAKE") < cycle.index("&c->hold") < cycle.index("smp_send_ipi(")
 
 
 def test_power_cycle_is_its_own_opt_in():
     s2r = no_comments((WIN / "hv_s2r.c").read_text())
     init = body(s2r, "void hv_s2r_init(void)")
-    assert re.search(r"if \(hv_s2r_mode >= HV_S2R_CYCLE\)\s*hv_s2r_cpu_init\(\);", init)
+    assert re.search(r"if \(hv_s2r_mode >= HV_S2R_CYCLE\)\s*hv_s2r_cpu_init\(hv_s2r_mode >= HV_S2R_FREEZE\);", init)
     src = no_comments((WIN / "hv_s2r_cpu.c").read_text())
     assert src.count("&s2r_cpu_on, true") == 1
+    assert re.search(r"if \(freeze && all\) \{[^}]*s2r_freeze_others = others;", src)
     idle = body(src, "void hv_s2r_cpu_idle(")
     assert idle.index("&s2r_cpu_on") < idle.index("return;") < idle.index("smp_id()")
 

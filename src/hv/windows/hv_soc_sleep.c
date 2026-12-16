@@ -163,6 +163,11 @@ static unsigned long long hv_soc_sleep_own_deadline(void)
     return v < p ? v : p;
 }
 
+unsigned long long hv_soc_sleep_nearest_deadline(unsigned long long mask)
+{
+    return hv_soc_sleep_min_deadline(hv_soc_sleep_deadline, MAX_CPUS, mask);
+}
+
 /* One sample's headroom: the nearest deadline of the idle cores and this one, unless another
  * core is running the guest. */
 static void hv_soc_sleep_note_headroom(void)
@@ -173,9 +178,8 @@ static void hv_soc_sleep_note_headroom(void)
     unsigned int b = HV_SOC_SLEEP_HEADROOM_AWAKE;
 
     if (!(in_guest & ~idle & ~self))
-        b = hv_soc_sleep_headroom_bucket(
-            hv_soc_sleep_min_deadline(hv_soc_sleep_deadline, MAX_CPUS, (in_guest & idle) | self),
-            hv_host_counter(), mrs(CNTFRQ_EL0));
+        b = hv_soc_sleep_headroom_bucket(hv_soc_sleep_nearest_deadline((in_guest & idle) | self),
+                                         hv_host_counter(), mrs(CNTFRQ_EL0));
     __atomic_add_fetch(&hv_soc_sleep_headroom[b], 1, __ATOMIC_RELAXED);
 }
 

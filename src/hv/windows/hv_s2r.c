@@ -56,7 +56,7 @@ void hv_s2r_init(void)
     printf("HV: s2r: register rehearsal on during standby (winsleep=%d); the SoC does not sleep\n",
            hv_s2r_mode);
     if (hv_s2r_mode >= HV_S2R_CYCLE)
-        hv_s2r_cpu_init();
+        hv_s2r_cpu_init(hv_s2r_mode >= HV_S2R_FREEZE);
 }
 
 /* Failure mode 5. */
