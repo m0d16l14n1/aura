@@ -33,6 +33,21 @@
  *     reported once with the epoch, not printed each time.
  *  7. No memory for the snapshots means no rehearsal, not a failed boot.
  *
+ * aura's console is not readable from Windows, so the last finished epoch also goes back to the
+ * guest: HV_STANDBY_CTL_EXIT returns hv_s2r_report_word() (hv.h).  Glass's AppleCpuFreqPep
+ * already stores that return in its service key as StandbyLastRet on every wake.
+ *
+ *  8. An older reader treats EXIT's x0 as "1 accepted".  Below winsleep=2 it is exactly 1, and
+ *     bit 0 is always set.
+ *  9. The PEP keeps the low 32 bits as a LONG.  The word fits in 31 bits, so it never reads
+ *     negative and nothing is cut off.
+ * 10. A field that overflows would change its neighbour.  Counts saturate, masks keep their
+ *     width (HV_S2R_REPORT_CPUS cores; T8142 has 10).
+ * 11. EXIT also comes with the display already on, no epoch ending.  The word stays the one of the
+ *     last finished epoch; it is not cleared.
+ * 12. "Nothing ran" must not read like "everything failed": the armed bit and the mode say what
+ *     was asked, the masks what passed, and a stop has its own bit even after earlier passes.
+ *
  * Kept free of other aura headers so the host tests can compile it alone.
  */
 
@@ -62,11 +77,56 @@ static inline int hv_s2r_rehearsal_due(int on, int standby_active, unsigned long
     return on && standby_active && now >= next;
 }
 
+/* Failure modes 8 to 12: one finished epoch, as HV_STANDBY_CTL_EXIT gives it back to the guest. */
+#define HV_S2R_REPORT_CPUS 10
+
+struct hv_s2r_report {
+    int armed; /* the rehearsals were turned on at boot (winsleep=2 and up) */
+    enum hv_s2r_mode mode;
+    unsigned long long rehearsed; /* cores with a good rehearsal in the epoch */
+    unsigned refused;             /* rehearsals a core refused */
+    int rehearsal_stopped;        /* a register did not come back: rehearsals are off */
+    unsigned long long cycled;    /* cores that lost power and came back whole (winsleep=3) */
+    int cycle_stopped;            /* a power cycle or a freeze failed: they are off */
+    unsigned freezes_part, freezes_whole; /* freezes that came back (winsleep=4) */
+};
+
+/*
+ * The word, bit by bit:
+ *   0      always 1 ("accepted", as before)
+ *   1      armed                     2..4   mode
+ *   5      rehearsals stopped        6      power cycles stopped
+ *   7..16  rehearsed cores           17..26 power-cycled cores
+ *   27..28 refused, at most 3        29     a freeze in part came back
+ *   30     a freeze of whole clusters came back
+ *   31     always 0
+ */
+static inline unsigned hv_s2r_report_word(const struct hv_s2r_report *r)
+{
+    const unsigned long long cpus = (1ULL << HV_S2R_REPORT_CPUS) - 1;
+    unsigned w = 1;
+
+    if (!r->armed)
+        return w;
+    w |= 1u << 1;
+    w |= ((unsigned)r->mode & 7u) << 2;
+    w |= (r->rehearsal_stopped ? 1u : 0u) << 5;
+    w |= (r->cycle_stopped ? 1u : 0u) << 6;
+    w |= (unsigned)(r->rehearsed & cpus) << 7;
+    w |= (unsigned)(r->cycled & cpus) << 17;
+    w |= (r->refused > 3 ? 3u : r->refused) << 27;
+    w |= (r->freezes_part ? 1u : 0u) << 29;
+    w |= (r->freezes_whole ? 1u : 0u) << 30;
+    return w;
+}
+
 /* hv_s2r.c, at EL2 */
 void hv_s2r_set_mode(enum hv_s2r_mode mode);
 int hv_s2r_standby_wanted(void);
 void hv_s2r_init(void);
 void hv_s2r_idle(void);
 void hv_s2r_epoch_end(void);
+/* HV_STANDBY_CTL_EXIT's answer: 1, or the last finished epoch's hv_s2r_report_word(). */
+unsigned int hv_s2r_exit_word(void);
 
 #endif

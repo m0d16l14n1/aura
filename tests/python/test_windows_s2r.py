@@ -218,8 +218,78 @@ static void freeze(void)
     assert(hv_s2r_freeze_partial(0xe, one, 4, 0) == 0xe); /* never a whole one to lose */
 }
 
+/* Failure modes 8 to 12: the word EXIT gives back to the guest. */
+static void report(void)
+{
+    struct hv_s2r_report r;
+    unsigned w;
+
+    /* 8: not armed (winsleep=1 or off) is exactly the old answer, whatever the fields say */
+    memset(&r, 0xff, sizeof(r));
+    r.armed = 0;
+    assert(hv_s2r_report_word(&r) == 1);
+
+    /* 12: armed, nothing ran yet: bit 0, armed, the mode, and nothing else */
+    memset(&r, 0, sizeof(r));
+    r.armed = 1;
+    r.mode = HV_S2R_REHEARSE;
+    assert(hv_s2r_report_word(&r) == (1u | 2u | (2u << 2)));
+    r.mode = HV_S2R_FREEZE;
+    assert(hv_s2r_report_word(&r) == (1u | 2u | (4u << 2)));
+
+    /* each field in its place */
+    memset(&r, 0, sizeof(r));
+    r.armed = 1;
+    r.mode = HV_S2R_REHEARSE;
+    r.rehearsal_stopped = 1;
+    assert(hv_s2r_report_word(&r) == (0xbu | (1u << 5)));
+    r.rehearsal_stopped = 0;
+    r.cycle_stopped = 1;
+    assert(hv_s2r_report_word(&r) == (0xbu | (1u << 6)));
+    r.cycle_stopped = 0;
+    r.rehearsed = 0x3ff;
+    assert(hv_s2r_report_word(&r) == (0xbu | (0x3ffu << 7)));
+    r.rehearsed = 0;
+    r.cycled = 0x3fe;
+    assert(hv_s2r_report_word(&r) == (0xbu | (0x3feu << 17)));
+    r.cycled = 0;
+    r.refused = 2;
+    assert(hv_s2r_report_word(&r) == (0xbu | (2u << 27)));
+    r.refused = 0;
+    r.freezes_part = 1;
+    assert(hv_s2r_report_word(&r) == (0xbu | (1u << 29)));
+    r.freezes_part = 0;
+    r.freezes_whole = 7;
+    assert(hv_s2r_report_word(&r) == (0xbu | (1u << 30)));
+
+    /* 10: no field reaches its neighbour */
+    memset(&r, 0, sizeof(r));
+    r.armed = 1;
+    r.mode = HV_S2R_REHEARSE;
+    r.rehearsed = ~0ULL;
+    assert(hv_s2r_report_word(&r) == (0xbu | (0x3ffu << 7)));
+    r.rehearsed = 0;
+    r.cycled = ~0ULL;
+    assert(hv_s2r_report_word(&r) == (0xbu | (0x3ffu << 17)));
+    r.cycled = 0;
+    for (unsigned n = 3; n; n <<= 1) {
+        r.refused = n;
+        assert(hv_s2r_report_word(&r) == (0xbu | (3u << 27)));
+    }
+
+    /* 9 and 12: everything at once still fits in 31 bits, and a stop shows next to passes */
+    memset(&r, 0xff, sizeof(r));
+    r.armed = 1;
+    r.mode = HV_S2R_FREEZE;
+    w = hv_s2r_report_word(&r);
+    assert(w == 0x7ffffff3u);
+    assert(!(w & 0x80000000u) && (w & 1));
+    assert(HV_S2R_REPORT_CPUS == 10);
+}
+
 int main(void)
 {
+    report();
     power_cycle();
     freeze();
     modes();
@@ -427,3 +497,29 @@ def test_power_cycle_is_its_own_opt_in():
     assert wake.index("if (!smp_cycle[i].fn)") < wake.index("msr(TPIDR_EL2")
     startup = no_comments((REPO / "src/startup.c").read_text())
     assert re.search(r"smp_cycle_wake\(\);\s*smp_secondary_entry\(\);", startup)
+
+
+def test_exit_reports_the_last_epoch():
+    """Failure modes 8 and 11: what EXIT gives back, and when the word changes."""
+    hv = no_comments((WIN / "hv.c").read_text())
+    exit_ = body(body(hv, "u64 hv_standby_ctl(u64 op)"), "if (op == HV_STANDBY_CTL_EXIT)")
+    # the epoch ends (and its word is made) before the answer, on every EXIT, epoch or not
+    assert exit_.index("hv_s2r_epoch_end();") < exit_.rindex("return hv_s2r_exit_word();")
+    assert "return 1;" not in exit_
+
+    s2r = no_comments((WIN / "hv_s2r.c").read_text())
+    word = body(s2r, "u32 hv_s2r_exit_word(void)")
+    assert "hv_s2r_report_word(" not in word  # only read here, made once per epoch
+    end = body(s2r, "void hv_s2r_epoch_end(void)")
+    assert end.index("hv_s2r_cpu_epoch_end(&r)") < end.index("hv_s2r_report_word(&r)")
+    # 11: the word is written only where an epoch ends, and once at boot before any could
+    assert s2r.count("&hv_s2r_last_word,") == 3  # init, epoch_end, the load in exit_word
+    assert "__atomic_store_n(&hv_s2r_last_word" in end
+    init = body(s2r, "void hv_s2r_init(void)")
+    assert init.index("__atomic_store_n(&hv_s2r_last_word") < init.index("&hv_s2r_rehearsing, true")
+    # a power-cycle stop counts only on a boot that armed them
+    cpu = no_comments((WIN / "hv_s2r_cpu.c").read_text())
+    assert "r->cycle_stopped = s2r_cpu_armed && !" in body(cpu, "void hv_s2r_cpu_epoch_end(")
+    assert cpu.count("s2r_cpu_armed = true;") == 1
+    # 8: a boot that never armed answers exactly 1
+    assert re.search(r"if \(!hv_s2r_rehearsals\)\s*return 1;", word)

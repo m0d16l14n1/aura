@@ -3315,7 +3315,8 @@ u64 hv_standby_ctl(u64 op)
             hv_soc_sleep_epoch_end();
             hv_s2r_epoch_end();
         }
-        return 1;
+        /* 1, or with winsleep=2 and up the last finished epoch (hv_s2r.h, failure mode 8). */
+        return hv_s2r_exit_word();
     }
     return 0;
 }

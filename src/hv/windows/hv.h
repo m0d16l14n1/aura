@@ -314,7 +314,9 @@ u64 hv_standby_ctl(u64 op);
 /*
  * Vendor HVC for the guest's Modern Standby epoch (display off, standby entered).  While active,
  * a guest WFI held at EL2 is bounded at HV_STANDBY_WFI_WAKE_RATE instead of HV_WFI_WAKE_RATE
- * (hv.c).  x1 = op.  Returns x0 = 1 accepted, 0 refused (HV_AURA_CAP_STANDBY_WAKE clear); QUERY
+ * (hv.c).  x1 = op.  Returns x0 = 1 accepted, 0 refused (HV_AURA_CAP_STANDBY_WAKE clear); EXIT
+ * is never refused, and with winsleep=2 and up its x0 is the last finished epoch's report word
+ * instead of 1, bit 0 still set (hv_s2r_report_word() in hv_s2r.h).  QUERY
  * returns the state in bit 0 and the number of entries in bits 32..63.  SOC_SLEEP_QUERY
  * (HV_AURA_CAP_SOC_SLEEP_QUERY) changes nothing and returns x0..x2 as hv_soc_sleep.h describes;
  * a firmware without it returns x0 = 0.

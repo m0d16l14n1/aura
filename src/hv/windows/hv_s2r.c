@@ -27,6 +27,8 @@ static u64 hv_s2r_cpus_ok; /* this epoch, by CPU index */
 static u32 hv_s2r_count_ok;
 static u32 hv_s2r_count_refused;
 static u32 hv_s2r_last_refusal;
+/* Failure mode 11: the last finished epoch, as hv_s2r_report_word() made it. */
+static u32 hv_s2r_last_word;
 
 void hv_s2r_set_mode(enum hv_s2r_mode mode)
 {
@@ -52,6 +54,10 @@ void hv_s2r_init(void)
         return;
     }
     memset(hv_s2r_rehearsals, 0, size);
+    /* Failure mode 12: armed, before any epoch ended.  Never 0, which reads as "refused". */
+    __atomic_store_n(&hv_s2r_last_word,
+                     hv_s2r_report_word(&(struct hv_s2r_report){.armed = 1, .mode = hv_s2r_mode}),
+                     __ATOMIC_RELEASE);
     __atomic_store_n(&hv_s2r_rehearsing, true, __ATOMIC_RELEASE);
     printf("HV: s2r: register rehearsal on during standby (winsleep=%d); the SoC does not sleep\n",
            hv_s2r_mode);
@@ -110,9 +116,25 @@ void hv_s2r_epoch_end(void)
     u32 ok = __atomic_exchange_n(&hv_s2r_count_ok, 0, __ATOMIC_RELAXED);
     u32 refused = __atomic_exchange_n(&hv_s2r_count_refused, 0, __ATOMIC_RELAXED);
     u64 cpus = __atomic_exchange_n(&hv_s2r_cpus_ok, 0, __ATOMIC_RELAXED);
+    struct hv_s2r_report r = {
+        .armed = 1,
+        .mode = hv_s2r_mode,
+        .rehearsed = cpus,
+        .refused = refused,
+        .rehearsal_stopped = !__atomic_load_n(&hv_s2r_rehearsing, __ATOMIC_RELAXED),
+    };
 
     printf("HV: s2r: epoch rehearsals ok %u on cpus 0x%lx, refused %u (last reason %u)%s\n", ok,
            cpus, refused, __atomic_load_n(&hv_s2r_last_refusal, __ATOMIC_RELAXED),
            __atomic_load_n(&hv_s2r_rehearsing, __ATOMIC_RELAXED) ? "" : ", stopped by a failure");
-    hv_s2r_cpu_epoch_end();
+    hv_s2r_cpu_epoch_end(&r);
+    __atomic_store_n(&hv_s2r_last_word, hv_s2r_report_word(&r), __ATOMIC_RELEASE);
+}
+
+/* Failure modes 8 and 11. */
+u32 hv_s2r_exit_word(void)
+{
+    if (!hv_s2r_rehearsals)
+        return 1;
+    return __atomic_load_n(&hv_s2r_last_word, __ATOMIC_ACQUIRE);
 }

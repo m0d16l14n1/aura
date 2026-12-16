@@ -67,6 +67,7 @@ extern u64 hv_cpus_idle_el2;
 
 static struct s2r_cpu *s2r_cpus[MAX_CPUS];
 static bool s2r_cpu_on;
+static bool s2r_cpu_armed; /* s2r_cpu_on was set once: a later false is a stop */
 
 /* The boot core's; the epoch's end, on any core, reads and clears the counts for its one line. */
 static int s2r_cpu_last = -1;
@@ -122,6 +123,7 @@ void hv_s2r_cpu_init(int freeze)
                 s2r_freeze_cluster[i] = (smp_get_mpidr(i) >> 16) & 0xff;
         s2r_freeze_others = others;
     }
+    s2r_cpu_armed = true;
     __atomic_store_n(&s2r_cpu_on, true, __ATOMIC_RELEASE);
     printf("HV: s2r: %d cores power-cycle one at a time during standby%s\n", n,
            s2r_freeze_others ? ", then together" : "");
@@ -645,8 +647,12 @@ void hv_s2r_cpu_idle(int standby, unsigned long long proven)
     s2r_cpu_power_cycle(cpu);
 }
 
-void hv_s2r_cpu_epoch_end(void)
+void hv_s2r_cpu_epoch_end(struct hv_s2r_report *r)
 {
+    r->cycled = s2r_cpu_ok_mask;
+    r->cycle_stopped = s2r_cpu_armed && !__atomic_load_n(&s2r_cpu_on, __ATOMIC_RELAXED);
+    r->freezes_part = s2r_freeze_parts;
+    r->freezes_whole = s2r_freeze_wholes;
     if (!s2r_cpu_seen && !s2r_cpu_unanswered && !s2r_cpu_refused)
         return;
     printf("HV: s2r: epoch power cycles ok %u on cpus 0x%lx, no answer %u, refused %u (last "
