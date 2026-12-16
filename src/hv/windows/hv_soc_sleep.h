@@ -53,7 +53,10 @@
  *     deadline as it goes idle in a standby epoch, and every sample puts the nearest one among
  *     the idle cores into a histogram, printed once when the epoch ends.  It is a measurement
  *     only and changes no timer.  Its own risks:
- *       - a disabled or masked timer raises nothing, so it is no deadline;
+ *       - a disabled timer raises nothing, so it is no deadline;
+ *       - a timer that has already fired is due now, masked or not: aura's own timer
+ *         reflection sets IMASK on a fired guest timer while its interrupt is delivered, so
+ *         IMASK alone means "no deadline" only while the condition has not been met;
  *       - a virtual compare value plus CNTVOFF past the counter's range never fires, and must
  *         not wrap round to look imminent;
  *       - a deadline already passed counts as the nearest bucket, not as far away;
@@ -174,18 +177,24 @@ static inline int hv_soc_sleep_sample_due(int ready, int standby_active, unsigne
     return ready && standby_active && now >= next;
 }
 
-/* Failure mode 11.  CNTx_CTL bits (Arm ARM): ENABLE 0, IMASK 1. */
-#define HV_SOC_SLEEP_TIMER_ENABLE 1ULL
-#define HV_SOC_SLEEP_TIMER_IMASK  2ULL
-#define HV_SOC_SLEEP_NO_DEADLINE  (~0ULL)
+/* Failure mode 11.  CNTx_CTL bits (Arm ARM): ENABLE 0, IMASK 1, ISTATUS 2. */
+#define HV_SOC_SLEEP_TIMER_ENABLE  1ULL
+#define HV_SOC_SLEEP_TIMER_IMASK   2ULL
+#define HV_SOC_SLEEP_TIMER_ISTATUS 4ULL
+#define HV_SOC_SLEEP_NO_DEADLINE   (~0ULL)
 
 /* When one guest timer fires, in the host counter: its compare value plus the offset between
- * the host counter and the guest's view of it.  NO_DEADLINE if it can raise nothing. */
+ * the host counter and the guest's view of it.  0 if it has fired already, NO_DEADLINE if it
+ * can raise nothing. */
 static inline unsigned long long hv_soc_sleep_timer_deadline(unsigned long long ctl,
                                                              unsigned long long cval,
                                                              unsigned long long offset)
 {
-    if ((ctl & (HV_SOC_SLEEP_TIMER_ENABLE | HV_SOC_SLEEP_TIMER_IMASK)) != HV_SOC_SLEEP_TIMER_ENABLE)
+    if (!(ctl & HV_SOC_SLEEP_TIMER_ENABLE))
+        return HV_SOC_SLEEP_NO_DEADLINE;
+    if (ctl & HV_SOC_SLEEP_TIMER_ISTATUS)
+        return 0;
+    if (ctl & HV_SOC_SLEEP_TIMER_IMASK)
         return HV_SOC_SLEEP_NO_DEADLINE;
     if (cval >= HV_SOC_SLEEP_NO_DEADLINE - offset)
         return HV_SOC_SLEEP_NO_DEADLINE;
