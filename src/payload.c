@@ -28,6 +28,7 @@
 #include "mitigations.h"
 #include "nvme.h"
 #include "payload_profile.h"
+#include "pmu_counter.h"
 #include "secboot.h"
 #include "smp.h"
 #ifdef SPTM_VIRT_ESP
@@ -668,6 +669,10 @@ int payload_run(void)
          * The log so far into aura-winmu-last.log, in this session: the last chance on T8142,
          * where ANS does not start again once it is handed on. What follows goes to USB0.
          */
+        u8 last_exit;
+        if (!pmu_read_win_note(&last_exit))
+            printf("Payload: winmu: the last Windows session's exit reached step 0x%x\n",
+                   last_exit);
         winmu_log_save_at_handoff();
         bool ans_handed_on;
         if (chip_id == T8142) {

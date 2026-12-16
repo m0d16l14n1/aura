@@ -54,6 +54,8 @@ static unsigned writes, disables;
 static int adt_dummy;
 static void *adt = &adt_dummy;
 static void real_wdt_disable(void);
+static void mdelay(u32 ms)
+{ (void)ms; }
 static void wdt_disable(void)
 {
     disables++;

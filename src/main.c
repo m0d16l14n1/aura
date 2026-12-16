@@ -272,11 +272,11 @@ void run_actions(void)
          * Nothing services a gadget's events but its writes, and the console writes only to a
          * pipe the host has opened (DTR): without a loop like the proxy window's, the host's
          * enumeration requests go unanswered and no device ever appears. Answer them for up to
-         * 8 s, until a reader opens a port (passive-serial-log.py looks every 0.2 s). After
+         * 2 s, until a reader opens a port (passive-serial-log.py looks every 0.2 s). After
          * that its writes service the gadget, and in the guest the host tick does.
          */
         int ready = -1;
-        for (int i = 0; i < 8000 && ready < 0; i++) {
+        for (int i = 0; i < 2000 && ready < 0; i++) {
             for (int j = 0; j < USB_IODEV_COUNT; j++) {
                 iodev_id_t iodev = IODEV_USB0 + j;
                 if (!iodev_get_usage(iodev))
@@ -290,7 +290,7 @@ void run_actions(void)
         if (ready >= 0)
             printf("Stage 2: USB console up, read on USB%d\n", ready);
         else
-            printf("Stage 2: USB console up; no reader opened a port in 8 s\n");
+            printf("Stage 2: USB console up; no reader opened a port in 2 s\n");
     }
 #endif
 
