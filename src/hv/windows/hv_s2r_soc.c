@@ -66,6 +66,7 @@ static u32 soc_allowed;
 static u64 soc_not_before;
 static u32 soc_sleeps, soc_verdict, soc_failure;
 static u64 soc_generation; /* 16 */
+static u64 soc_boot_tag;   /* 17 */
 static u32 soc_tries[HV_S2R_SOC_VERDICTS];
 
 static u32 soc_r32(void *ctx, u64 pa)
@@ -200,9 +201,23 @@ int hv_s2r_soc_allowed(void)
     return __atomic_load_n(&soc_allowed, __ATOMIC_ACQUIRE);
 }
 
+void hv_s2r_soc_tag_init(void)
+{
+    u64 seed = 0;
+    u32 len = 0;
+    int node = adt_path_offset(adt, "/chosen");
+    const u8 *p = node < 0 ? NULL : adt_getprop(adt, node, "random-seed", &len);
+
+    if (p && len >= sizeof(seed))
+        memcpy(&seed, p, sizeof(seed));
+    __atomic_store_n(&soc_boot_tag, hv_s2r_soc_boot_tag(seed, mrs(CNTPCT_EL0)), __ATOMIC_RELEASE);
+    printf("HV: s2r: soc: boot tag set (%s seed)\n", p && len >= sizeof(seed) ? "ADT" : "no");
+}
+
 unsigned long long hv_s2r_soc_generation(void)
 {
-    return hv_s2r_soc_generation_word(__atomic_load_n(&soc_generation, __ATOMIC_ACQUIRE));
+    return hv_s2r_soc_generation_word(__atomic_load_n(&soc_boot_tag, __ATOMIC_ACQUIRE),
+                                      __atomic_load_n(&soc_generation, __ATOMIC_ACQUIRE));
 }
 
 /* 2, 12 */

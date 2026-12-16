@@ -128,13 +128,36 @@ static void judge(void)
     a.cluster_late = 1;    assert(hv_s2r_soc_judge(&a) == HV_S2R_SOC_FAIL_CLUSTER);
 }
 
-/* 16: never 0, so a driver tells "no sleep yet" from "no such op"; the count never reaches bit 63 */
+/*
+ * 16: never 0, so a driver tells "no sleep yet" from "no such op"; neither the count nor the tag
+ * reaches bit 63 or the other's bits.  17: a fresh boot (a hibernation's resume) differs from the
+ * boot before it at the same count.
+ */
 static void generation(void)
 {
-    assert(hv_s2r_soc_generation_word(0) == VALID);
-    assert(hv_s2r_soc_generation_word(3) == (VALID | 3));
-    assert(hv_s2r_soc_generation_word(~0ULL) == ~0ULL);
-    assert(hv_s2r_soc_generation_word(VALID) == VALID);
+    unsigned long long t1, t2, t3, ticks;
+    int collisions = 0;
+
+    assert(hv_s2r_soc_generation_word(0, 0) == VALID);
+    assert(hv_s2r_soc_generation_word(0, 3) == (VALID | 3));
+    assert(hv_s2r_soc_generation_word(5, 3) == (VALID | (5ULL << 32) | 3));
+    assert(hv_s2r_soc_generation_word(~0ULL, ~0ULL) == ~0ULL);
+    assert(hv_s2r_soc_generation_word(0, VALID) == VALID);
+    assert(hv_s2r_soc_generation_word(0, 1ULL << 32) == VALID);      /* the count stays low */
+    assert(hv_s2r_soc_generation_word(1ULL << 31, 0) == VALID);      /* the tag stays below 63 */
+    assert(hv_s2r_soc_generation_word(7, 0) != hv_s2r_soc_generation_word(8, 0));
+
+    /* The tag takes the seed and the counter both, and lands in its 31 bits. */
+    t1 = hv_s2r_soc_boot_tag(0, 1000);
+    t2 = hv_s2r_soc_boot_tag(0, 1001);
+    t3 = hv_s2r_soc_boot_tag(1, 1000);
+    assert(t1 != t2 && t1 != t3 && t2 != t3);
+    assert((t1 | t2 | t3) <= HV_S2R_SOC_GEN_TAG);
+    /* No seed, boots a few ticks apart: they still differ (no seed reads as 0). */
+    for (ticks = 1; ticks < 4096; ticks++)
+        if (hv_s2r_soc_boot_tag(0, ticks) == hv_s2r_soc_boot_tag(0, ticks - 1))
+            collisions++;
+    assert(collisions == 0);
 }
 
 int main(void)
@@ -286,3 +309,23 @@ def test_generation_grows_before_any_core_runs_the_guest():
     assert "if (op == HV_STANDBY_CTL_SOC_GENERATION)\n        return hv_s2r_soc_generation();" in fn
     h = (WIN / "hv.h").read_text()
     assert re.search(r"#define HV_STANDBY_CTL_SOC_GENERATION\s+6ULL", h)
+
+
+def test_generation_tags_the_boot_before_the_guest_runs():
+    """17: the boot's tag is chosen once, at boot, on the M5 whether winsleep is on or not (a
+    hibernation needs it either way), from the ADT's seed and the counter; op 6 never walks the
+    ADT, which the guest could have changed by then."""
+    soc = no_comments((WIN / "hv_s2r_soc.c").read_text())
+    tag = body(soc, "void hv_s2r_soc_tag_init(void)")
+    assert '"random-seed"' in tag and "CNTPCT_EL0" in tag
+    assert "hv_s2r_soc_boot_tag(" in tag
+    gen = body(soc, "unsigned long long hv_s2r_soc_generation(void)")
+    assert "soc_boot_tag" in gen and "adt" not in gen
+    assert "hv_s2r_soc_tag_init" not in body(soc, "void hv_s2r_soc_init(void)")
+    hv = no_comments((WIN / "hv.c").read_text())
+    i = hv.index("hv_s2r_soc_tag_init();")
+    # In the M5's branch, before the s2r setup and outside its winsleep checks.
+    branch = hv.rindex("chip_id == T8142", 0, i)
+    assert hv.index("hv_s2r_init();", i) > i
+    assert "hv_s2r_standby_wanted()" not in hv[hv.rindex("\n", 0, i):i]
+    assert hv.count("hv_s2r_soc_tag_init();") == 1 and branch < i

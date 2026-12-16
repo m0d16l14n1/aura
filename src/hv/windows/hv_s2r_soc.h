@@ -73,6 +73,12 @@
  *     wake, whole or not: the domains went down either way.  A driver takes the allowance back
  *     before it touches its hardware (no sleep can start while a core runs the guest), then
  *     compares the number with the one it read when it stopped.
+ * 17. A hibernation's resume is a fresh boot: the count starts again, so a driver that stopped
+ *     before the image was written would read the same word and call its device warm.  The
+ *     word also carries a tag of this boot (bits 32-62), chosen once at boot from the ADT's
+ *     random seed and the counter, on the M5 whether winsleep is on or not.  Two boots share a
+ *     tag only by chance (2^-31), and then only if they also share the count.  Drivers compare
+ *     the word for equality only.
  *
  * Kept free of other aura headers so the host tests can compile it alone.
  */
@@ -229,15 +235,35 @@ int hv_s2r_soc_can_commit(void);
 unsigned long long hv_s2r_soc_allow(int allow);
 int hv_s2r_soc_allowed(void);
 
-/* 16: AURASTBY op 6's answer, HV_S2R_SOC_GEN_VALID always set; 0 from a firmware without it. */
+/*
+ * 16, 17: AURASTBY op 6's answer, HV_S2R_SOC_GEN_VALID always set; 0 from a firmware without it.
+ * Bits 32-62 tag the boot, bits 0-31 count the wakes.
+ */
 #define HV_S2R_SOC_GEN_VALID (1ULL << 63)
-#define HV_S2R_SOC_GEN_COUNT ((1ULL << 63) - 1)
+#define HV_S2R_SOC_GEN_TAG   ((1ULL << 31) - 1)
+#define HV_S2R_SOC_GEN_COUNT ((1ULL << 32) - 1)
 
-static inline unsigned long long hv_s2r_soc_generation_word(unsigned long long wakes)
+static inline unsigned long long hv_s2r_soc_generation_word(unsigned long long tag,
+                                                            unsigned long long wakes)
 {
-    return HV_S2R_SOC_GEN_VALID | (wakes & HV_S2R_SOC_GEN_COUNT);
+    return HV_S2R_SOC_GEN_VALID | ((tag & HV_S2R_SOC_GEN_TAG) << 32) |
+           (wakes & HV_S2R_SOC_GEN_COUNT);
 }
 
+/* 17: the boot's tag from the seed (0 without one) and the counter; a 64-bit mix, then 31 bits. */
+static inline unsigned long long hv_s2r_soc_boot_tag(unsigned long long seed,
+                                                     unsigned long long ticks)
+{
+    unsigned long long z = seed + ticks * 0x9e3779b97f4a7c15ULL;
+
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    z ^= z >> 31;
+    return z & HV_S2R_SOC_GEN_TAG;
+}
+
+/* 17: at boot, before the guest runs; hv.c on the M5 */
+void hv_s2r_soc_tag_init(void);
 unsigned long long hv_s2r_soc_generation(void);
 /*
  * From the whole freeze's hold window on the boot core, every core in @others off: sleeps if

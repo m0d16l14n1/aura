@@ -1964,6 +1964,7 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
             else
                 printf("HV: standalone failed to insert /chosen/%s\n", HV_WINDOWS_S0IX_PROPERTY);
         }
+        hv_s2r_soc_tag_init(); /* hv_s2r_soc.h 17: hibernation needs it, winsleep or not */
         hv_soc_sleep_init();
         hv_s2r_init();
     } else if (chip_id == T8152) {
