@@ -15,8 +15,10 @@
  *   winsleep=4  and, once each core did that, all of them but the boot core lose power together
  *               and come back, which is the state a sleep is committed from.  The SoC never
  *               sleeps.
+ *   winsleep=5  and, from such a freeze, the SoC sleeps while the guest allows it
+ *               (hv_s2r_soc.h).
  *
- * Nothing here commits a sleep yet; hv_soc_sleep_query() says so (HV_SOC_SLEEP_NO_COMMIT).
+ * Below winsleep=5 nothing commits a sleep; hv_soc_sleep_query() says so (HV_SOC_SLEEP_NO_COMMIT).
  *
  * Ways this can go wrong, and what each part does about it:
  *
@@ -47,6 +49,9 @@
  *     last finished epoch; it is not cleared.
  * 12. "Nothing ran" must not read like "everything failed": the armed bit and the mode say what
  *     was asked, the masks what passed, and a stop has its own bit even after earlier passes.
+ * 13. winsleep=5 has more to say than there are bits.  With mode 5 the two core masks give way to
+ *     the SoC's sleeps, why there was none and what did not come back; the mode bits say which
+ *     layout a reader has.  Each freeze proves every core anyway, which is what the masks said.
  *
  * Kept free of other aura headers so the host tests can compile it alone.
  */
@@ -60,12 +65,13 @@ enum hv_s2r_mode {
     HV_S2R_REHEARSE = 2,
     HV_S2R_CYCLE = 3,
     HV_S2R_FREEZE = 4,
+    HV_S2R_SOC = 5,
 };
 
 /* The value of winsleep=, ended by the string's or the line's end (failure mode 1). */
 static inline enum hv_s2r_mode hv_s2r_parse_mode(const char *val)
 {
-    if (val[0] < '1' || val[0] > '4' || (val[1] != '\0' && val[1] != '\n'))
+    if (val[0] < '1' || val[0] > '5' || (val[1] != '\0' && val[1] != '\n'))
         return HV_S2R_OFF;
     return (enum hv_s2r_mode)(val[0] - '0');
 }
@@ -89,6 +95,10 @@ struct hv_s2r_report {
     unsigned long long cycled;    /* cores that lost power and came back whole (winsleep=3) */
     int cycle_stopped;            /* a power cycle or a freeze failed: they are off */
     unsigned freezes_part, freezes_whole; /* freezes that came back (winsleep=4) */
+    unsigned soc_sleeps;                  /* sleeps of the SoC that came back (winsleep=5) */
+    unsigned soc_verdict; /* the last reason there was none (enum hv_s2r_soc_verdict) */
+    unsigned soc_failure; /* what did not come back (enum hv_s2r_soc_failure), 0 if all did */
+    int soc_stopped;      /* a sleep failed: they are off */
 };
 
 /*
@@ -100,6 +110,10 @@ struct hv_s2r_report {
  *   27..28 refused, at most 3        29     a freeze in part came back
  *   30     a freeze of whole clusters came back
  *   31     always 0
+ *
+ * With mode 5, bits 7..26 are instead (failure mode 13):
+ *   7..16  sleeps of the SoC, at most 1023    17..21 the last reason there was none
+ *   22     sleeps stopped                     23..26 what did not come back
  */
 static inline unsigned hv_s2r_report_word(const struct hv_s2r_report *r)
 {
@@ -112,8 +126,15 @@ static inline unsigned hv_s2r_report_word(const struct hv_s2r_report *r)
     w |= ((unsigned)r->mode & 7u) << 2;
     w |= (r->rehearsal_stopped ? 1u : 0u) << 5;
     w |= (r->cycle_stopped ? 1u : 0u) << 6;
-    w |= (unsigned)(r->rehearsed & cpus) << 7;
-    w |= (unsigned)(r->cycled & cpus) << 17;
+    if (r->mode == HV_S2R_SOC) {
+        w |= (r->soc_sleeps > 1023 ? 1023u : r->soc_sleeps) << 7;
+        w |= (r->soc_verdict & 31u) << 17;
+        w |= (r->soc_stopped ? 1u : 0u) << 22;
+        w |= (r->soc_failure & 15u) << 23;
+    } else {
+        w |= (unsigned)(r->rehearsed & cpus) << 7;
+        w |= (unsigned)(r->cycled & cpus) << 17;
+    }
     w |= (r->refused > 3 ? 3u : r->refused) << 27;
     w |= (r->freezes_part ? 1u : 0u) << 29;
     w |= (r->freezes_whole ? 1u : 0u) << 30;

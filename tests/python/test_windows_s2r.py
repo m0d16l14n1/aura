@@ -39,7 +39,9 @@ static void modes(void)
     assert(hv_s2r_parse_mode("0") == HV_S2R_OFF);
     assert(hv_s2r_parse_mode("3") == HV_S2R_CYCLE);
     assert(hv_s2r_parse_mode("4") == HV_S2R_FREEZE);
-    assert(hv_s2r_parse_mode("5") == HV_S2R_OFF);
+    assert(hv_s2r_parse_mode("5") == HV_S2R_SOC);
+    assert(hv_s2r_parse_mode("5\n") == HV_S2R_SOC);
+    assert(hv_s2r_parse_mode("6") == HV_S2R_OFF);
     assert(hv_s2r_parse_mode("12") == HV_S2R_OFF);
     assert(hv_s2r_parse_mode("2 ") == HV_S2R_OFF);
     assert(hv_s2r_parse_mode("yes") == HV_S2R_OFF);
@@ -285,6 +287,37 @@ static void report(void)
     assert(w == 0x7ffffff3u);
     assert(!(w & 0x80000000u) && (w & 1));
     assert(HV_S2R_REPORT_CPUS == 10);
+
+    /* 13: mode 5 has the SoC's fields where the masks were, and only there */
+    memset(&r, 0, sizeof(r));
+    r.armed = 1;
+    r.mode = HV_S2R_SOC;
+    r.rehearsed = r.cycled = ~0ULL;
+    assert(hv_s2r_report_word(&r) == (1u | 2u | (5u << 2)));
+    r.soc_sleeps = 3;
+    assert(hv_s2r_report_word(&r) == (0x17u | (3u << 7)));
+    r.soc_sleeps = 5000;
+    assert(hv_s2r_report_word(&r) == (0x17u | (1023u << 7)));
+    r.soc_sleeps = 0;
+    r.soc_verdict = 6;
+    assert(hv_s2r_report_word(&r) == (0x17u | (6u << 17)));
+    r.soc_verdict = 0;
+    r.soc_stopped = 1;
+    assert(hv_s2r_report_word(&r) == (0x17u | (1u << 22)));
+    r.soc_stopped = 0;
+    r.soc_failure = 9;
+    assert(hv_s2r_report_word(&r) == (0x17u | (9u << 23)));
+    memset(&r, 0xff, sizeof(r));
+    r.armed = 1;
+    r.mode = HV_S2R_SOC;
+    assert(hv_s2r_report_word(&r) == 0x7ffffff7u);
+    /* and below mode 5 the SoC's fields show nowhere */
+    memset(&r, 0, sizeof(r));
+    r.armed = 1;
+    r.mode = HV_S2R_FREEZE;
+    r.soc_sleeps = r.soc_verdict = r.soc_failure = ~0u;
+    r.soc_stopped = 1;
+    assert(hv_s2r_report_word(&r) == (1u | 2u | (4u << 2)));
 }
 
 int main(void)

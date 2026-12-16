@@ -326,6 +326,13 @@ u64 hv_standby_ctl(u64 op);
 #define HV_STANDBY_CTL_ENTER        1ULL
 #define HV_STANDBY_CTL_EXIT         2ULL
 #define HV_STANDBY_CTL_SOC_SLEEP_QUERY 3ULL
+/*
+ * winsleep=5 (hv_s2r_soc.h): SOC_ALLOW says the guest stopped its devices and starts them cold
+ * after a sleep; x0 = 1 accepted, 0 refused (no standby epoch, or the query says NO_COMMIT).
+ * SOC_REVOKE takes it back, x0 = 1; EXIT and the epoch's end take it back too.
+ */
+#define HV_STANDBY_CTL_SOC_ALLOW  4ULL
+#define HV_STANDBY_CTL_SOC_REVOKE 5ULL
 
 /* Vendor HVC for guest deep-retention idle (WFI_MODE=3 with full GPR+SIMD save/restore). */
 #define HV_DEEP_WFI_MAGIC           0x4155524144574649ULL /* "AURADWFI" */

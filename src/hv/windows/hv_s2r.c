@@ -8,6 +8,7 @@
 #include "hv.h"
 #include "hv_platform.h"
 #include "hv_s2r_cpu.h"
+#include "hv_s2r_soc.h"
 #include "hv_vcpu_snapshot.h"
 #include "malloc.h"
 #include "smp.h"
@@ -63,6 +64,8 @@ void hv_s2r_init(void)
            hv_s2r_mode);
     if (hv_s2r_mode >= HV_S2R_CYCLE)
         hv_s2r_cpu_init(hv_s2r_mode >= HV_S2R_FREEZE);
+    if (hv_s2r_mode >= HV_S2R_SOC)
+        hv_s2r_soc_init();
 }
 
 /* Failure mode 5. */
@@ -128,6 +131,8 @@ void hv_s2r_epoch_end(void)
            cpus, refused, __atomic_load_n(&hv_s2r_last_refusal, __ATOMIC_RELAXED),
            __atomic_load_n(&hv_s2r_rehearsing, __ATOMIC_RELAXED) ? "" : ", stopped by a failure");
     hv_s2r_cpu_epoch_end(&r);
+    if (hv_s2r_mode >= HV_S2R_SOC)
+        hv_s2r_soc_epoch_end(&r);
     __atomic_store_n(&hv_s2r_last_word, hv_s2r_report_word(&r), __ATOMIC_RELEASE);
 }
 

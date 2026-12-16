@@ -51,6 +51,7 @@
 #include "utils.h"
 #include "wdt.h"
 #include "hv_s2r.h"
+#include "hv_s2r_soc.h"
 #include "hv_soc_sleep.h"
 #include "xnuboot.h"
 
@@ -3307,7 +3308,13 @@ u64 hv_standby_ctl(u64 op)
         }
         return 1;
     }
+    if (op == HV_STANDBY_CTL_SOC_ALLOW)
+        return __atomic_load_n(&hv_standby_active, __ATOMIC_ACQUIRE) ? hv_s2r_soc_allow(1) : 0;
+    if (op == HV_STANDBY_CTL_SOC_REVOKE)
+        return hv_s2r_soc_allow(0);
     if (op == HV_STANDBY_CTL_EXIT) {
+        /* First: no sleep of the SoC once the guest started to wake its devices. */
+        hv_s2r_soc_allow(0);
         /* Never refused, so the full rate always comes back. */
         if (__atomic_exchange_n(&hv_standby_active, 0, __ATOMIC_ACQ_REL) != 0) {
             __atomic_store_n(&hv_wfi_wake_interval, cntfrq / HV_WFI_WAKE_RATE, __ATOMIC_RELAXED);

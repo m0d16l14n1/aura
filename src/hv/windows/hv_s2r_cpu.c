@@ -5,6 +5,7 @@
 #include "cpu_regs.h"
 #include "hv.h"
 #include "hv_s2r.h"
+#include "hv_s2r_soc.h"
 #include "hv_soc_sleep.h"
 #include "hv_vcpu_snapshot.h"
 #include "hv_vgic.h"
@@ -54,6 +55,9 @@ struct s2r_cpu {
     u64 was, is;
 
     u8 *wake_stack;
+    /* The boot core's only: run first on its wake, with the MMU off (hv_s2r_soc.h, 10). */
+    void (*early)(void *arg);
+    void *early_arg;
     struct s2r_el2 el2, el2_after;
     struct hv_vcpu_snapshot guest, guest_after;
 } ALIGNED(128);
@@ -67,6 +71,7 @@ extern u64 hv_cpus_in_guest;
 extern u64 hv_cpus_idle_el2;
 
 static struct s2r_cpu *s2r_cpus[MAX_CPUS];
+static struct s2r_cpu *s2r_boot; /* winsleep=5: the boot core's, apart from the others' */
 static bool s2r_cpu_on;
 static bool s2r_cpu_armed; /* s2r_cpu_on was set once: a later false is a stop */
 
@@ -84,6 +89,26 @@ static bool s2r_freeze_part_ok, s2r_freeze_whole_ok, s2r_freeze_no_whole;
 static u32 s2r_freeze_parts, s2r_freeze_wholes, s2r_freeze_undone;
 static u32 s2r_freeze_not[HV_S2R_FREEZE_VERDICTS];
 
+/* The context and an uncached wake stack: read with the MMU off (failure mode 5). */
+static struct s2r_cpu *s2r_cpu_alloc(void)
+{
+    struct s2r_cpu *c = memalign(__alignof__(*c), sizeof(*c));
+    u8 *stack = memalign(SZ_16K, S2R_CPU_WAKE_STACK);
+
+    if (!c || !stack) {
+        free(c);
+        free(stack);
+        return NULL;
+    }
+    memset(c, 0, sizeof(*c));
+    memset(stack, 0, S2R_CPU_WAKE_STACK);
+    dc_civac_range(stack, S2R_CPU_WAKE_STACK);
+    sysop("dsb sy");
+    mmu_map_uncached((u64)stack, S2R_CPU_WAKE_STACK);
+    c->wake_stack = stack;
+    return c;
+}
+
 void hv_s2r_cpu_init(int freeze)
 {
     int n = 0;
@@ -96,22 +121,13 @@ void hv_s2r_cpu_init(int freeze)
         if (i == boot_cpu_idx || !smp_is_alive(i))
             continue;
 
-        struct s2r_cpu *c = memalign(__alignof__(*c), sizeof(*c));
-        u8 *stack = memalign(SZ_16K, S2R_CPU_WAKE_STACK);
+        struct s2r_cpu *c = s2r_cpu_alloc();
 
-        if (!c || !stack) {
+        if (!c) {
             printf("HV: s2r: no memory to power-cycle CPU %d\n", i);
-            free(c);
-            free(stack);
             all = false;
             break;
         }
-        memset(c, 0, sizeof(*c));
-        memset(stack, 0, S2R_CPU_WAKE_STACK);
-        dc_civac_range(stack, S2R_CPU_WAKE_STACK);
-        sysop("dsb sy");
-        mmu_map_uncached((u64)stack, S2R_CPU_WAKE_STACK);
-        c->wake_stack = stack;
         __atomic_store_n(&s2r_cpus[i], c, __ATOMIC_RELEASE);
         others |= BIT(i);
         n++;
@@ -291,6 +307,125 @@ static void s2r_cpu_cycle(struct s2r_cpu *c)
     while (__atomic_load_n(&c->hold, __ATOMIC_ACQUIRE)) /* failure mode 13 */
         sysop("yield");
     smp_send_ipi(smp_id()); /* failure mode 8 */
+}
+
+/* ---- the boot core's own power loss, in a sleep of the SoC (winsleep=5) ---- */
+
+extern u8 _stack_bot[];
+
+int hv_s2r_cpu_boot_init(void)
+{
+    if (chip_id != T8142 || s2r_boot)
+        return s2r_boot ? 0 : -1;
+    s2r_boot = s2r_cpu_alloc();
+    return s2r_boot ? 0 : -1;
+}
+
+/* As s2r_cpu_wake(), after the sleep's own first steps. */
+static void s2r_boot_wake(void *arg)
+{
+    struct s2r_cpu *c = arg;
+
+    msr(DAIF, 0xf << 6);
+    if (c->early)
+        c->early(c->early_arg); /* returns only if the sleep is the one that was armed */
+    s2r_cpu_wake(c);
+}
+
+int hv_s2r_cpu_boot_arm(void)
+{
+    struct s2r_cpu *c = s2r_boot;
+
+    return c && smp_cycle_arm_boot(c->wake_stack + S2R_CPU_WAKE_STACK, s2r_boot_wake, c);
+}
+
+/* Failure mode 5: the frames the wake returns to, and the context, from here up. */
+void hv_s2r_cpu_boot_clean(void)
+{
+    u64 sp = (u64)__builtin_frame_address(0) & ~(u64)15;
+
+    dc_civac_range((void *)sp, (u64)_stack_bot - sp);
+    dc_civac_range(s2r_boot, sizeof(*s2r_boot));
+    sysop("dsb sy");
+}
+
+/* A saved core's timers, for a counter that moved by @add (hv_s2r_soc.h, 13). */
+static void s2r_cpu_shift(struct s2r_cpu *c, u64 add)
+{
+    c->el2.v_CNTP_CVAL_EL0 = hv_s2r_soc_shift(c->el2.v_CNTP_CVAL_EL0, add);
+    c->el2.v_CNTV_CVAL_EL0 = hv_s2r_soc_shift(c->el2.v_CNTV_CVAL_EL0, add);
+    c->guest.reg[HV_VCPU_REG_CNTP_CVAL_EL02] =
+        hv_s2r_soc_shift(c->guest.reg[HV_VCPU_REG_CNTP_CVAL_EL02], add);
+    /* An offset, not a deadline: it wraps, as stolen_time does (hv_add_time()). */
+    c->guest.reg[HV_VCPU_REG_CNTVOFF_EL2] += add;
+    dc_cvac_range(c, sizeof(*c));
+}
+
+void hv_s2r_cpu_shift_saved(unsigned long long cores, unsigned long long add)
+{
+    if (!add)
+        return;
+    for (int i = 0; i < MAX_CPUS; i++)
+        if ((cores & BIT(i)) && s2r_cpus[i])
+            s2r_cpu_shift(s2r_cpus[i], add);
+    if (s2r_boot)
+        s2r_cpu_shift(s2r_boot, add);
+    sysop("dsb sy");
+}
+
+/*
+ * As s2r_cpu_cycle(), on the boot core: down(arg) runs on the saved context and does not
+ * return once it committed; the reset comes back through early(arg), and up(arg) runs with the
+ * MMU on, before anything of the guest's or EL2's is put back.
+ */
+enum hv_s2r_cpu_boot hv_s2r_cpu_boot_cycle(u64 (*down)(void *arg), void (*early)(void *arg),
+                                           void (*up)(void *arg), void *arg)
+{
+    struct s2r_cpu *c = s2r_boot;
+
+    if (!c)
+        return HV_S2R_CPU_BOOT_REFUSED;
+    c->refusal = hv_vcpu_snapshot_save(&c->guest);
+    if (c->refusal != HV_VCPU_OK)
+        return HV_S2R_CPU_BOOT_REFUSED;
+    s2r_el2_save(&c->el2);
+    c->mair = mrs(MAIR_EL1);
+    c->tcr = mrs(TCR_EL1);
+    c->ttbr0 = mrs(TTBR0_EL1);
+    c->ttbr1 = mrs(TTBR1_EL1);
+    c->sctlr = mrs(SCTLR_EL1);
+    c->early = early;
+    c->early_arg = arg;
+    s2r_cpu_set(c, HV_S2R_CPU_DOWN);
+
+    bool slept = hv_s2r_ctx_call(&c->sp, down, arg);
+
+    smp_cycle_disarm_boot();
+    if (slept) {
+        s2r_cpu_set(c, HV_S2R_CPU_MMU_ON);
+        up(arg);
+        hv_vcpu_snapshot_restore_host(&c->guest);
+    }
+    s2r_el2_restore(&c->el2);
+    hv_vcpu_snapshot_restore_guest(&c->guest);
+
+    s2r_el2_save(&c->el2_after);
+    c->el2_diff = s2r_el2_diff(c);
+    c->diff = HV_VCPU_DIFF_SHAPE;
+    if (hv_vcpu_snapshot_save(&c->guest_after) == HV_VCPU_OK)
+        c->diff = hv_vcpu_snapshot_diff(&c->guest, &c->guest_after);
+    s2r_cpu_set(c, HV_S2R_CPU_IDLE);
+    if (!slept)
+        return HV_S2R_CPU_BOOT_NOT_DOWN;
+    if (!c->el2_diff && c->diff < 0)
+        return HV_S2R_CPU_BOOT_WHOLE;
+    if (c->el2_diff)
+        printf("HV: s2r: soc sleep FAILED on the boot core: %s was 0x%lx, came back 0x%lx\n",
+               c->el2_diff, c->was, c->is);
+    else
+        printf("HV: s2r: soc sleep FAILED on the boot core: %s did not come back\n",
+               hv_vcpu_reg_name(c->diff));
+    return HV_S2R_CPU_BOOT_DIFF;
 }
 
 /* ---- the boot core ---- */
@@ -511,10 +646,15 @@ static void s2r_freeze(u64 cores, bool whole)
     bool frozen = down == cores && (off = s2r_freeze_wait_off(cores, whole)) == cores;
     u64 at = mrs(CNTPCT_EL0);
 
+    bool slept = false;
+
     if (frozen) {
         udelay(S2R_FREEZE_HOLD_US);
         word[0] = smp_cycle_cluster_word(0);
         word[1] = smp_cycle_cluster_word(1);
+        /* winsleep=5: the SoC's sleep, before any of them starts again (hv_s2r_soc.h, 4). */
+        if (whole && s2r_boot)
+            slept = hv_s2r_soc_try(cores, s2r_freeze_whole_ok);
     }
 
     /* Failure modes 10 and 12: all of them, whatever became of the one before. */
@@ -542,6 +682,8 @@ static void s2r_freeze(u64 cores, bool whole)
         if (back & BIT(i))
             s2r_cpu_done(i);
 
+    if (slept)
+        hv_s2r_soc_cpus_back(good); /* hv_s2r_soc.h, 12 */
     if (!good || (down == cores && !frozen)) {
         s2r_cpu_stop_all();
         printf("HV: s2r: freeze FAILED: wanted cpus 0x%lx, down 0x%lx, off 0x%lx, back 0x%lx; "

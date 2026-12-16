@@ -1,0 +1,438 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * winsleep=5: the SoC's sleep under Modern Standby.  hv_s2r_soc.h has the ways it can go wrong;
+ * the numbers in the comments are those.
+ */
+
+#include "hv_s2r_soc.h"
+#include "adt.h"
+#include "aic.h"
+#include "cpu_regs.h"
+#include "hv.h"
+#include "hv_s2r.h"
+#include "hv_s2r_aic.h"
+#include "hv_s2r_clock.h"
+#include "hv_s2r_cpu.h"
+#include "hv_s2r_t8142.h"
+#include "hv_s2r_t8142_commit.h"
+#include "hv_s2r_t8142_pcie.h"
+#include "hv_soc_sleep.h"
+#include "malloc.h"
+#include "memory.h"
+#include "soc.h"
+#include "string.h"
+#include "utils.h"
+#include "windows_compat.h"
+#include "windows_n1.h"
+
+#define S2R_SOC_MAGIC 0x50454c53434f5341ULL /* "ASOCSLEP" */
+
+#define S2R_SOC_WATCHDOG_S   30
+#define S2R_SOC_BOOT_WFI_US  3000 /* the Linux driver's boot_wfi_delay_ms */
+#define S2R_SOC_TAKE_MAX     64
+#define S2R_SOC_TIMER_MASKED BIT(1)
+#define S2R_SOC_UPMCR0_IMODE GENMASK(18, 16)
+
+enum s2r_soc_stage {
+    S2R_SOC_IDLE = 0,
+    S2R_SOC_COMMITTED,
+};
+
+extern char _data_start[], _bss_end[];
+
+/* Everything the way down and the way back use: cleaned to memory before the commit (8). */
+struct s2r_soc {
+    u64 magic;
+    u32 stage;
+    u32 seconds;                     /* the alarm */
+    enum hv_s2r_soc_verdict refused; /* down()'s, when it did not commit */
+    enum hv_s2r_soc_failure failure; /* up()'s */
+    u64 others;
+    struct hv_s2r_clock_mark before, after;
+    struct hv_s2r_clock k;
+    struct hv_s2r_t8142 s;
+    struct hv_s2r_t8142_commit c;
+    struct hv_s2r_t8142_pcie p;
+    struct hv_s2r_aic aic;
+} ALIGNED(128);
+
+static struct s2r_soc *soc;
+static u32 *soc_cfg;
+static u32 soc_cfg_words;
+static struct hv_s2r_aic_layout soc_aic;
+
+static bool soc_ready, soc_stopped;
+static u32 soc_allowed;
+static u64 soc_not_before;
+static u32 soc_sleeps, soc_verdict, soc_failure;
+static u32 soc_tries[HV_S2R_SOC_VERDICTS];
+
+static u32 soc_r32(void *ctx, u64 pa)
+{
+    (void)ctx;
+    return read32(pa);
+}
+
+static void soc_w32(void *ctx, u64 pa, u32 val)
+{
+    (void)ctx;
+    write32(pa, val);
+}
+
+static u64 soc_r64(void *ctx, u64 pa)
+{
+    (void)ctx;
+    return read64(pa);
+}
+
+static void soc_w64(void *ctx, u64 pa, u64 val)
+{
+    (void)ctx;
+    write64(pa, val);
+}
+
+static void soc_delay(void *ctx, u32 us)
+{
+    (void)ctx;
+    udelay(us);
+}
+
+static const struct hv_s2r_t8142_io soc_io = {
+    .r32 = soc_r32,
+    .w32 = soc_w32,
+    .r64 = soc_r64,
+    .w64 = soc_w64,
+    .delay_us = soc_delay,
+};
+
+/* 1 */
+static bool soc_windows_ok(const struct hv_s2r_t8142_window *w, size_t n, const char *what)
+{
+    for (size_t i = 0; i < n; i++) {
+        int path[8];
+        u64 base = 0, size = 0;
+
+        if (adt_path_offset_trace(adt, w[i].node, path) < 0 ||
+            adt_get_reg(adt, path, "reg", w[i].idx, &base, &size) < 0 ||
+            !hv_s2r_soc_window_ok(w[i].reg_base, w[i].offset, w[i].size, base, size)) {
+            printf("HV: s2r: soc: %s window %s[%d] at 0x%lx+0x%x (0x%x) is not this machine's "
+                   "(ADT 0x%lx, 0x%lx)\n",
+                   what, w[i].node, w[i].idx, (u64)w[i].reg_base, w[i].offset, w[i].size, base,
+                   size);
+            return false;
+        }
+    }
+    return true;
+}
+
+/* 7, 14: the AIC as hv_s2r_aic.h reads it, from aura's own. */
+static bool soc_aic_layout(void)
+{
+    if (!aic || aic->version != 3 || aic->nr_die > HV_S2R_AIC_MAX_DIES ||
+        aic->extintrcfg_stride != aic->intmaskset_stride ||
+        aic->intmaskset_stride != aic->intmaskclear_stride)
+        return false;
+    soc_aic = (struct hv_s2r_aic_layout){
+        .base = aic->base,
+        .version = aic->version,
+        .nr_die = aic->nr_die,
+        .nr_irq = aic->nr_irq,
+        .max_irq = aic->max_irq,
+        .die_stride = aic->extintrcfg_stride,
+        .event = aic->regs.event,
+        .irq_cfg = aic->regs.config,
+        .sw_set = aic->regs.sw_set,
+        .sw_clr = aic->regs.sw_clr,
+        .mask_set = aic->regs.mask_set,
+        .mask_clr = aic->regs.mask_clr,
+    };
+    soc_cfg_words = soc_aic.nr_die * soc_aic.nr_irq;
+    soc_cfg = memalign(64, soc_cfg_words * sizeof(*soc_cfg));
+    return soc_cfg != NULL;
+}
+
+void hv_s2r_soc_init(void)
+{
+    if (chip_id != T8142) {
+        printf("HV: s2r: soc: the sleep steps are the M5's (T8142) only; winsleep=5 stays off\n");
+        return;
+    }
+    if (!soc_windows_ok(hv_s2r_t8142_windows, hv_s2r_t8142_window_count, "t8142") ||
+        !soc_windows_ok(hv_s2r_t8142_commit_windows, hv_s2r_t8142_commit_window_count, "commit") ||
+        !soc_windows_ok(hv_s2r_t8142_pcie_windows, hv_s2r_t8142_pcie_window_count, "pcie")) {
+        printf("HV: s2r: soc: winsleep=5 stays off\n");
+        return;
+    }
+    if (!soc_aic_layout()) {
+        printf("HV: s2r: soc: the AIC is not laid out as the save expects; winsleep=5 stays off\n");
+        return;
+    }
+    soc = memalign(__alignof__(*soc), sizeof(*soc));
+    if (!soc || hv_s2r_cpu_boot_init()) {
+        printf("HV: s2r: soc: no memory for the boot core's context; winsleep=5 stays off\n");
+        free(soc);
+        soc = NULL;
+        return;
+    }
+    memset(soc, 0, sizeof(*soc));
+    __atomic_store_n(&soc_ready, true, __ATOMIC_RELEASE);
+    printf("HV: s2r: soc: winsleep=5 ready: the SoC sleeps in standby once the guest allows it\n");
+}
+
+int hv_s2r_soc_can_commit(void)
+{
+    return __atomic_load_n(&soc_ready, __ATOMIC_ACQUIRE) &&
+           !__atomic_load_n(&soc_stopped, __ATOMIC_ACQUIRE);
+}
+
+/* 3: given with the standby epoch, taken back by the guest or by the epoch's end. */
+unsigned long long hv_s2r_soc_allow(int allow)
+{
+    if (allow && !hv_s2r_soc_can_commit())
+        return 0;
+    __atomic_store_n(&soc_allowed, allow ? 1 : 0, __ATOMIC_RELEASE);
+    return 1;
+}
+
+int hv_s2r_soc_allowed(void)
+{
+    return __atomic_load_n(&soc_allowed, __ATOMIC_ACQUIRE);
+}
+
+/* 2, 12 */
+static void soc_fail(enum hv_s2r_soc_failure f)
+{
+    if (f == HV_S2R_SOC_WHOLE)
+        return;
+    if (!soc_failure)
+        soc_failure = f;
+    __atomic_store_n(&soc_stopped, true, __ATOMIC_RELEASE);
+    __atomic_store_n(&soc_allowed, 0, __ATOMIC_RELEASE);
+    printf("HV: s2r: soc sleep FAILED (%u); no more this boot\n", f);
+}
+
+static struct hv_s2r_clock_mark soc_mark(void)
+{
+    return (struct hv_s2r_clock_mark){.counter = mrs(CNTPCT_EL0), .ticks = get_ticks()};
+}
+
+/* 8: aura's image and what the way back reads, before the first step. */
+static void s2r_soc_clean(struct s2r_soc *s)
+{
+    dc_cvac_range((void *)_base, _rodata_end - _base);
+    dc_cvac_range((void *)_data_start, _bss_end - _data_start);
+    dc_cvac_range(soc_cfg, soc_cfg_words * sizeof(*soc_cfg));
+    dc_cvac_range(s, sizeof(*s));
+    sysop("dsb sy");
+}
+
+/* 8, 10: what the reset reads with the MMU off, right before the commit. */
+static void s2r_soc_clean_last(struct s2r_soc *s)
+{
+    s->magic = S2R_SOC_MAGIC;
+    s->stage = S2R_SOC_COMMITTED;
+    dc_civac_range(s, sizeof(*s));
+    hv_s2r_cpu_boot_clean();
+}
+
+/*
+ * On the boot core's saved context, every other core off and interrupts masked.  Returns 0 when a
+ * step refused (s->refused says which), with everything undone; does not return once committed.
+ * The order is the Linux driver's apple_sleep_commit() (hv_s2r_t8142_commit.h).
+ */
+static u64 s2r_soc_down(void *arg)
+{
+    struct s2r_soc *s = arg;
+    const struct hv_s2r_t8142_io *io = &soc_io;
+
+    s2r_soc_clean(s);
+    /* 9: the reset takes the wake stack from here on; a refusal disarms it again */
+    if (!hv_s2r_cpu_boot_arm()) {
+        s->refused = HV_S2R_SOC_REFUSED;
+        return 0;
+    }
+
+    enum hv_s2r_t8142_refusal r = hv_s2r_t8142_prepare(&s->c, io, s->seconds);
+
+    if (r != HV_S2R_T8142_OK) {
+        s->refused = r == HV_S2R_T8142_BUS_BUSY ? HV_S2R_SOC_PMU_BUSY
+                     : r == HV_S2R_T8142_NO_PMU ? HV_S2R_SOC_NO_PMU
+                                                : HV_S2R_SOC_TOO_SOON;
+        return 0;
+    }
+    s->before = soc_mark(); /* 13: next to the PMU's first clock read */
+    /* 14: every line masked from here */
+    if (hv_s2r_aic_save(&s->aic, io, &soc_aic, soc_cfg, soc_cfg_words) != HV_S2R_AIC_OK) {
+        hv_s2r_t8142_finish(&s->c, io);
+        s->refused = HV_S2R_SOC_AIC;
+        return 0;
+    }
+    hv_s2r_t8142_extra_down(&s->c, io);
+    hv_s2r_t8142_usb_down(&s->s, io);
+    hv_s2r_t8142_pcie_down(&s->p, io);
+    hv_s2r_t8142_pmp_down(&s->c, io);
+    hv_s2r_t8142_last_watchdog(&s->c, io);
+    hv_s2r_t8142_memory_down(&s->s, io);
+    hv_s2r_t8142_power_down(&s->s, io);
+    s2r_soc_clean_last(s);
+    hv_s2r_t8142_go(io); /* no way to call it off from here */
+    hv_s2r_t8142_alarm(&s->c, io);
+    udelay(S2R_SOC_BOOT_WFI_US);
+
+    /* The Linux driver's sleep_quiet_cpu() and sleep_deep_wfi_arm(), on the boot core: no
+     * C1_6 power-down of its own, the SoC takes it. */
+    msr(CNTP_CTL_EL0, 0);
+    msr(CNTV_CTL_EL0, 0);
+    msr(SYS_CNTP_CTL_EL02, 0);
+    msr(SYS_CNTV_CTL_EL02, 0);
+    reg_clr(SYS_IMP_APL_PMCR0, PMCR0_IMODE_MASK);
+    reg_clr(SYS_IMP_APL_UPMCR0, S2R_SOC_UPMCR0_IMODE);
+    msr(CNTP_CTL_EL0, S2R_SOC_TIMER_MASKED);
+    msr(CNTV_CTL_EL0, S2R_SOC_TIMER_MASKED);
+    reg_set(SYS_IMP_APL_DEEP_SLEEP_EL1, DEEP_SLEEP_ENABLE);
+    sysop("isb");
+    for (;;) {
+        sysop("dsb sy");
+        sysop("isb");
+        cpu_wfi_stateless();
+        hv_s2r_aic_take(&s->aic, io, S2R_SOC_TAKE_MAX);
+        msr(SYS_IMP_APL_IPI_SR_EL1, IPI_SR_PENDING);
+    }
+}
+
+/* 10: from the reset, the MMU off, on the wake stack. */
+static void s2r_soc_early(void *arg)
+{
+    struct s2r_soc *s = arg;
+
+    hv_s2r_t8142_watchdog(&soc_io, S2R_SOC_WATCHDOG_S); /* the 5 s of last_watchdog() still run */
+    if (s->magic != S2R_SOC_MAGIC || s->stage != S2R_SOC_COMMITTED)
+        reboot();
+}
+
+/* 12, 13, 14: the MMU on, before any of EL2's or the guest's registers go back. */
+static void s2r_soc_up(void *arg)
+{
+    struct s2r_soc *s = arg;
+    const struct hv_s2r_t8142_io *io = &soc_io;
+    struct hv_s2r_soc_after a = {0};
+
+    s->stage = S2R_SOC_IDLE;
+    hv_s2r_aic_restore(&s->aic, io); /* the Linux driver's order: before the hardware wakes */
+    hv_s2r_t8142_up(&s->s, io);
+    hv_s2r_t8142_woke(&s->c, io);
+    hv_s2r_t8142_pcie_up(&s->p, io);
+    if (s->p.fabric)
+        a.fabric_ret = hv_windows_n1_after_sleep();
+    hv_s2r_t8142_finish(&s->c, io);
+    s->after = soc_mark();
+
+    hv_s2r_clock_judge(&s->k, &s->before, &s->after, s->c.clock, s->c.clock_ret == 0,
+                       mrs(CNTFRQ_EL0));
+    hv_s2r_cpu_shift_saved(s->others, s->k.virt_add);
+    hv_add_time(-(s64)s->k.virt_add);
+    timer_windows_offset += s->k.ticks_add;
+
+    a.cluster_late = s->s.cluster_late;
+    a.ps_late = s->s.ps_late;
+    a.cfg_lost = s->s.cfg_lost;
+    a.pcie_late = s->p.late;
+    a.rtc_ret = s->c.rtc_ret;
+    a.clock_flags = s->k.flags;
+    s->failure = hv_s2r_soc_judge(&a);
+}
+
+static bool soc_backs_off(enum hv_s2r_soc_verdict v)
+{
+    return v == HV_S2R_SOC_PCIE || v == HV_S2R_SOC_PMU_BUSY || v == HV_S2R_SOC_NO_PMU ||
+           v == HV_S2R_SOC_AIC;
+}
+
+static int soc_not(enum hv_s2r_soc_verdict v, u64 now)
+{
+    soc_verdict = v;
+    soc_tries[v]++;
+    if (soc_backs_off(v))
+        soc_not_before = now + HV_S2R_SOC_BACKOFF_S * mrs(CNTFRQ_EL0);
+    return 0;
+}
+
+int hv_s2r_soc_try(unsigned long long others, int proven)
+{
+    struct hv_s2r_soc_state st = {
+        .ready = __atomic_load_n(&soc_ready, __ATOMIC_ACQUIRE),
+        .stopped = __atomic_load_n(&soc_stopped, __ATOMIC_ACQUIRE),
+        .proven = proven,
+        .allowed = hv_s2r_soc_allowed(),
+        .now = hv_host_counter(),
+        .not_before = soc_not_before,
+    };
+
+    /* 4: read here, with every other core off and this one's interrupts masked */
+    if (st.ready && !st.stopped && st.proven && st.allowed) {
+        u64 deadline = hv_soc_sleep_nearest_deadline(others | BIT(boot_cpu_idx));
+
+        st.reasons = hv_soc_sleep_query().reasons;
+        st.alarm =
+            hv_s2r_t8142_alarm_seconds(hv_s2r_soc_ms_left(deadline, st.now, mrs(CNTFRQ_EL0)));
+        st.pending = mrs(ISR_EL1) != 0;
+        st.pcie_ready = hv_s2r_t8142_pcie_ready(&soc_io);
+    }
+
+    enum hv_s2r_soc_verdict v = hv_s2r_soc_decide(&st);
+
+    if (v != HV_S2R_SOC_OK)
+        return soc_not(v, st.now);
+
+    soc->others = others;
+    soc->seconds = st.alarm;
+    soc->refused = HV_S2R_SOC_OK;
+    soc->failure = HV_S2R_SOC_WHOLE;
+
+    switch (hv_s2r_cpu_boot_cycle(s2r_soc_down, s2r_soc_early, s2r_soc_up, soc)) {
+        case HV_S2R_CPU_BOOT_REFUSED:
+            return soc_not(HV_S2R_SOC_REFUSED, st.now);
+        case HV_S2R_CPU_BOOT_NOT_DOWN:
+            return soc_not(soc->refused, st.now);
+        case HV_S2R_CPU_BOOT_DIFF:
+            soc_fail(soc->failure != HV_S2R_SOC_WHOLE ? soc->failure : HV_S2R_SOC_FAIL_REGS);
+            return 1;
+        case HV_S2R_CPU_BOOT_WHOLE:
+            break;
+    }
+    soc_verdict = HV_S2R_SOC_OK;
+    soc_tries[HV_S2R_SOC_OK]++;
+    if (soc->failure != HV_S2R_SOC_WHOLE) {
+        soc_fail(soc->failure);
+        return 1;
+    }
+    soc_sleeps++;
+    if (soc_sleeps == 1)
+        printf("HV: s2r: the SoC slept %lu ticks and came back whole (alarm %u s, flags 0x%x, "
+               "AIC events %u)\n",
+               soc->k.slept, soc->seconds, soc->k.flags, soc->aic.taken);
+    return 1;
+}
+
+void hv_s2r_soc_cpus_back(int whole)
+{
+    if (!whole)
+        soc_fail(HV_S2R_SOC_FAIL_CPUS);
+}
+
+/* 15 */
+void hv_s2r_soc_epoch_end(struct hv_s2r_report *r)
+{
+    __atomic_store_n(&soc_allowed, 0, __ATOMIC_RELEASE);
+    r->soc_sleeps = soc_sleeps;
+    /* no try this epoch leaves OK in the word: say why, where the reason is a standing one */
+    r->soc_verdict = !soc_ready ? HV_S2R_SOC_OFF : soc_stopped ? HV_S2R_SOC_STOPPED : soc_verdict;
+    r->soc_failure = soc_failure;
+    r->soc_stopped = __atomic_load_n(&soc_stopped, __ATOMIC_ACQUIRE);
+    if (soc_tries[HV_S2R_SOC_OK] || soc_verdict != HV_S2R_SOC_OK)
+        printf("HV: s2r: soc: %u sleeps this epoch, last verdict %u, failure %u%s\n", soc_sleeps,
+               soc_verdict, soc_failure, r->soc_stopped ? ", stopped" : "");
+    soc_sleeps = 0;
+    soc_verdict = HV_S2R_SOC_OK;
+    memset(soc_tries, 0, sizeof(soc_tries));
+}
