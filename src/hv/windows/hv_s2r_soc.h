@@ -65,6 +65,14 @@
  *     are taken in the last WFI, and all of it goes back before any core runs the guest.
  * 15. The guest is not told.  The sleeps, the last reason there was none and the first failure
  *     go into the epoch's report word (hv_s2r.h), which Glass keeps as StandbyLastRet.
+ * 16. A Windows driver cannot tell whether its device lost power.  It stopped its hardware for
+ *     the allowance, and later starts it again, inside the epoch or after it; the report word
+ *     comes only with EXIT, too late for a device started before.  So the number of wakes
+ *     through the reset vector this boot is AURASTBY op 6 (HV_STANDBY_CTL_SOC_GENERATION).  It
+ *     grows first thing in the way back, before any core runs the guest again, and for every
+ *     wake, whole or not: the domains went down either way.  A driver takes the allowance back
+ *     before it touches its hardware (no sleep can start while a core runs the guest), then
+ *     compares the number with the one it read when it stopped.
  *
  * Kept free of other aura headers so the host tests can compile it alone.
  */
@@ -220,6 +228,17 @@ int hv_s2r_soc_can_commit(void);
 /* HV_STANDBY_CTL_SOC_ALLOW and _REVOKE; the epoch's end revokes too. */
 unsigned long long hv_s2r_soc_allow(int allow);
 int hv_s2r_soc_allowed(void);
+
+/* 16: AURASTBY op 6's answer, HV_S2R_SOC_GEN_VALID always set; 0 from a firmware without it. */
+#define HV_S2R_SOC_GEN_VALID (1ULL << 63)
+#define HV_S2R_SOC_GEN_COUNT ((1ULL << 63) - 1)
+
+static inline unsigned long long hv_s2r_soc_generation_word(unsigned long long wakes)
+{
+    return HV_S2R_SOC_GEN_VALID | (wakes & HV_S2R_SOC_GEN_COUNT);
+}
+
+unsigned long long hv_s2r_soc_generation(void);
 /*
  * From the whole freeze's hold window on the boot core, every core in @others off: sleeps if
  * every gate is clear.  Whether the SoC slept; a failure is in the report and stops the rest.

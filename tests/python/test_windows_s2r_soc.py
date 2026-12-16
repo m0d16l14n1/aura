@@ -128,9 +128,19 @@ static void judge(void)
     a.cluster_late = 1;    assert(hv_s2r_soc_judge(&a) == HV_S2R_SOC_FAIL_CLUSTER);
 }
 
+/* 16: never 0, so a driver tells "no sleep yet" from "no such op"; the count never reaches bit 63 */
+static void generation(void)
+{
+    assert(hv_s2r_soc_generation_word(0) == VALID);
+    assert(hv_s2r_soc_generation_word(3) == (VALID | 3));
+    assert(hv_s2r_soc_generation_word(~0ULL) == ~0ULL);
+    assert(hv_s2r_soc_generation_word(VALID) == VALID);
+}
+
 int main(void)
 {
     gates();
+    generation();
     deadlines();
     shifts();
     windows();
@@ -260,3 +270,19 @@ def test_reset_path_takes_the_boot_wake_only_when_armed():
     assert "smp_cycle_boot_armed()" in fn
     i = fn.index("smp_cycle_boot_armed()")
     assert i < fn.index("smp_s2r_published())\n") or i < fn.index("aura_main()")
+
+
+def test_generation_grows_before_any_core_runs_the_guest():
+    """16: the first thing the way back does, whole or not, so a driver that compares it after
+    taking the allowance back never misses a sleep; and op 6 answers with or without winsleep=5."""
+    soc = no_comments((WIN / "hv_s2r_soc.c").read_text())
+    up = body(soc, "static void s2r_soc_up(void *arg)")
+    in_order(up, ["soc_generation", "hv_s2r_aic_restore("])
+    assert up.index("soc_generation") < up.index("s->stage")
+    gen = body(soc, "unsigned long long hv_s2r_soc_generation(void)")
+    assert "soc_ready" not in gen and "soc_stopped" not in gen
+    hv = no_comments((WIN / "hv.c").read_text())
+    fn = body(hv, "u64 hv_standby_ctl(u64 op)")
+    assert "if (op == HV_STANDBY_CTL_SOC_GENERATION)\n        return hv_s2r_soc_generation();" in fn
+    h = (WIN / "hv.h").read_text()
+    assert re.search(r"#define HV_STANDBY_CTL_SOC_GENERATION\s+6ULL", h)
