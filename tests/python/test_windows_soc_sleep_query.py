@@ -121,6 +121,53 @@ int main(void)
     assert(!hv_soc_sleep_sample_due(0, 1, 101, 100));
     assert(!hv_soc_sleep_sample_due(1, 0, 101, 100));
     assert(hv_soc_sleep_sample_due(1, 1, 0, 0)); /* the first sample of a boot */
+
+    /* failure mode 11: a guest timer's deadline in the host counter */
+    assert(hv_soc_sleep_timer_deadline(HV_SOC_SLEEP_TIMER_ENABLE, 500, 20) == 520);
+    assert(hv_soc_sleep_timer_deadline(HV_SOC_SLEEP_TIMER_ENABLE | 4, 500, 0) == 500); /* ISTATUS */
+    assert(hv_soc_sleep_timer_deadline(0, 500, 0) == HV_SOC_SLEEP_NO_DEADLINE);  /* disabled */
+    assert(hv_soc_sleep_timer_deadline(HV_SOC_SLEEP_TIMER_ENABLE | HV_SOC_SLEEP_TIMER_IMASK, 500,
+                                       0) == HV_SOC_SLEEP_NO_DEADLINE);         /* masked */
+    assert(hv_soc_sleep_timer_deadline(HV_SOC_SLEEP_TIMER_ENABLE, ~0ULL, 0) ==
+           HV_SOC_SLEEP_NO_DEADLINE);                                          /* "never" */
+    /* a far compare value plus the offset must not wrap round to look imminent */
+    assert(hv_soc_sleep_timer_deadline(HV_SOC_SLEEP_TIMER_ENABLE, ~0ULL - 5, 10) ==
+           HV_SOC_SLEEP_NO_DEADLINE);
+    assert(hv_soc_sleep_timer_deadline(HV_SOC_SLEEP_TIMER_ENABLE, ~0ULL - 10, 9) == ~0ULL - 1);
+
+    /* only the cores in the mask count; none in it is no deadline */
+    {
+        unsigned long long d[4] = {900, 100, 0, 400};
+        assert(hv_soc_sleep_min_deadline(d, 4, 0x9) == 400);
+        assert(hv_soc_sleep_min_deadline(d, 4, 0xb) == 100);
+        assert(hv_soc_sleep_min_deadline(d, 4, 0x4) == 0); /* not recorded yet: due now */
+        assert(hv_soc_sleep_min_deadline(d, 4, 0) == HV_SOC_SLEEP_NO_DEADLINE);
+        assert(hv_soc_sleep_min_deadline(d, 2, 0xc) == HV_SOC_SLEEP_NO_DEADLINE); /* past ncpus */
+    }
+
+    /* buckets, at the T8142 1 GHz counter and at 24 MHz */
+    {
+        const unsigned long long g = 1000000000ULL, now = 1ULL << 40;
+        assert(hv_soc_sleep_headroom_bucket(now, now, g) == HV_SOC_SLEEP_HEADROOM_1MS);
+        assert(hv_soc_sleep_headroom_bucket(now - 1, now, g) == HV_SOC_SLEEP_HEADROOM_1MS);
+        assert(hv_soc_sleep_headroom_bucket(0, now, g) == HV_SOC_SLEEP_HEADROOM_1MS);
+        assert(hv_soc_sleep_headroom_bucket(now + g / 1000 - 1, now, g) == HV_SOC_SLEEP_HEADROOM_1MS);
+        assert(hv_soc_sleep_headroom_bucket(now + g / 1000, now, g) == HV_SOC_SLEEP_HEADROOM_10MS);
+        assert(hv_soc_sleep_headroom_bucket(now + g / 20, now, g) == HV_SOC_SLEEP_HEADROOM_100MS);
+        assert(hv_soc_sleep_headroom_bucket(now + g / 2, now, g) == HV_SOC_SLEEP_HEADROOM_1S);
+        assert(hv_soc_sleep_headroom_bucket(now + g, now, g) == HV_SOC_SLEEP_HEADROOM_10S);
+        assert(hv_soc_sleep_headroom_bucket(now + 10 * g - 1, now, g) == HV_SOC_SLEEP_HEADROOM_10S);
+        assert(hv_soc_sleep_headroom_bucket(now + 10 * g, now, g) == HV_SOC_SLEEP_HEADROOM_LONGER);
+        assert(hv_soc_sleep_headroom_bucket(now + 3600 * g, now, g) == HV_SOC_SLEEP_HEADROOM_LONGER);
+        assert(hv_soc_sleep_headroom_bucket(HV_SOC_SLEEP_NO_DEADLINE, now, g) ==
+               HV_SOC_SLEEP_HEADROOM_NONE);
+        assert(hv_soc_sleep_headroom_bucket(now + 24000 * 50, now, 24000000ULL) ==
+               HV_SOC_SLEEP_HEADROOM_100MS);
+        /* no usable counter frequency: nothing is claimed */
+        assert(hv_soc_sleep_headroom_bucket(now + g, now, 0) == HV_SOC_SLEEP_HEADROOM_NONE);
+        assert(hv_soc_sleep_headroom_bucket(now + g, now, 999) == HV_SOC_SLEEP_HEADROOM_NONE);
+    }
+    assert(HV_SOC_SLEEP_HEADROOM_AWAKE == HV_SOC_SLEEP_HEADROOM_COUNT - 1);
     puts("ok");
     return 0;
 }
@@ -295,3 +342,48 @@ def test_init_names_each_power_word():
     src = no_comments((WIN / "hv_soc_sleep.c").read_text())
     init = body(src, "void hv_soc_sleep_init(void)")
     assert re.search(r'printf\("HV: soc sleep: %s gate %u ps 0x%lx\\n"', init)
+
+
+def test_headroom_is_measured_only_and_printed_once_per_epoch():
+    """Failure mode 11: each idle core records its own next guest deadline during a standby
+    epoch; the samples go into a histogram printed when the epoch ends.  No timer changes."""
+    src = no_comments((WIN / "hv_soc_sleep.c").read_text())
+    own = body(src, "static unsigned long long hv_soc_sleep_own_deadline(void)")
+    # this core's own EL02 timers, in the counter domain of hv_guest_timer_counter()
+    for reg in ("CNTV_CTL_EL02", "CNTV_CVAL_EL02", "CNTVOFF_EL2", "CNTP_CTL_EL02",
+                "CNTP_CVAL_EL02"):
+        assert f"mrs({reg})" in own, reg
+    assert "msr(" not in src
+    assert own.count("hv_soc_sleep_timer_deadline(") == 2
+
+    fn = body(src, "void hv_soc_sleep_sample(void)")
+    # recorded only in a standby epoch, by the core itself, before the rate limit
+    rec = fn.index("__atomic_store_n(&hv_soc_sleep_deadline[smp_id()]")
+    assert re.search(r"if \(standby\)\s*__atomic_store_n\(&hv_soc_sleep_deadline\[smp_id\(\)\]", fn)
+    assert fn.index("hv_standby_ctl(") < rec < fn.index("hv_soc_sleep_sample_due(")
+    # the histogram once per sample, after the query
+    assert fn.index("hv_soc_sleep_query();") < fn.index("hv_soc_sleep_note_headroom();")
+    assert fn.count("hv_soc_sleep_note_headroom();") == 1
+
+    note = body(src, "static void hv_soc_sleep_note_headroom(void)")
+    assert "HV_SOC_SLEEP_HEADROOM_AWAKE" in note
+    assert re.search(r"if \(!\(in_guest & ~idle & ~self\)\)", note)
+    assert "(in_guest & idle) | self" in note
+    assert "hv_host_counter()" in note and "mrs(CNTFRQ_EL0)" in note
+    for f in (own, fn, note):
+        assert "printf" not in f
+        assert not re.search(r"0x[0-9a-fA-F]{3,}|\b\d{4,}\b", f)
+
+    end = body(src, "void hv_soc_sleep_epoch_end(void)")
+    assert end.count("printf(") == 1
+    assert "__atomic_exchange_n(&hv_soc_sleep_headroom[i], 0" in end
+    # a new epoch starts conservative: unrecorded cores read as due now
+    assert "__atomic_store_n(&hv_soc_sleep_deadline[i], 0" in end
+    assert end.index("hv_soc_sleep_ready") < end.index("printf(")
+
+    hv = no_comments((WIN / "hv.c").read_text())
+    ctl = body(hv, "u64 hv_standby_ctl(u64 op)")
+    leave = body(ctl, "if (op == HV_STANDBY_CTL_EXIT)")
+    assert leave.count("hv_soc_sleep_epoch_end();") == 1
+    assert ctl.count("hv_soc_sleep_epoch_end();") == 1
+    assert leave.index("standby epoch left") < leave.index("hv_soc_sleep_epoch_end();")

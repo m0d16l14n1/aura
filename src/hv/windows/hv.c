@@ -3308,6 +3308,7 @@ u64 hv_standby_ctl(u64 op)
         if (__atomic_exchange_n(&hv_standby_active, 0, __ATOMIC_ACQ_REL) != 0) {
             __atomic_store_n(&hv_wfi_wake_interval, cntfrq / HV_WFI_WAKE_RATE, __ATOMIC_RELAXED);
             printf("HV: standby epoch left (guest WFI wake %u Hz)\n", HV_WFI_WAKE_RATE);
+            hv_soc_sleep_epoch_end();
         }
         return 1;
     }
