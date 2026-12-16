@@ -65,6 +65,7 @@ static bool soc_ready, soc_stopped;
 static u32 soc_allowed;
 static u64 soc_not_before;
 static u32 soc_sleeps, soc_verdict, soc_failure;
+static u64 soc_generation; /* 16 */
 static u32 soc_tries[HV_S2R_SOC_VERDICTS];
 
 static u32 soc_r32(void *ctx, u64 pa)
@@ -199,6 +200,11 @@ int hv_s2r_soc_allowed(void)
     return __atomic_load_n(&soc_allowed, __ATOMIC_ACQUIRE);
 }
 
+unsigned long long hv_s2r_soc_generation(void)
+{
+    return hv_s2r_soc_generation_word(__atomic_load_n(&soc_generation, __ATOMIC_ACQUIRE));
+}
+
 /* 2, 12 */
 static void soc_fail(enum hv_s2r_soc_failure f)
 {
@@ -317,6 +323,8 @@ static void s2r_soc_up(void *arg)
     const struct hv_s2r_t8142_io *io = &soc_io;
     struct hv_s2r_soc_after a = {0};
 
+    /* 16: before any core runs the guest again, whatever comes back below */
+    __atomic_add_fetch(&soc_generation, 1, __ATOMIC_RELEASE);
     s->stage = S2R_SOC_IDLE;
     hv_s2r_aic_restore(&s->aic, io); /* the Linux driver's order: before the hardware wakes */
     hv_s2r_t8142_up(&s->s, io);

@@ -3312,6 +3312,8 @@ u64 hv_standby_ctl(u64 op)
         return __atomic_load_n(&hv_standby_active, __ATOMIC_ACQUIRE) ? hv_s2r_soc_allow(1) : 0;
     if (op == HV_STANDBY_CTL_SOC_REVOKE)
         return hv_s2r_soc_allow(0);
+    if (op == HV_STANDBY_CTL_SOC_GENERATION)
+        return hv_s2r_soc_generation();
     if (op == HV_STANDBY_CTL_EXIT) {
         /* First: no sleep of the SoC once the guest started to wake its devices. */
         hv_s2r_soc_allow(0);
