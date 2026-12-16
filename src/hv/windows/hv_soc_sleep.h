@@ -47,6 +47,20 @@
  *       - runs before the core marks itself idle, so it never widens the idle window;
  *       - prints only through the query's log-on-change.
  *     Outside a standby epoch it costs a few loads.
+ * 11. A real sleep stops the arch timers, so the guest's next timer deadline must become the
+ *     AON wake time, and a sleep is only worth its entry and exit cost if that deadline is far
+ *     enough away.  Nothing measured that yet.  So each idle core records its own next guest
+ *     deadline as it goes idle in a standby epoch, and every sample puts the nearest one among
+ *     the idle cores into a histogram, printed once when the epoch ends.  It is a measurement
+ *     only and changes no timer.  Its own risks:
+ *       - a disabled or masked timer raises nothing, so it is no deadline;
+ *       - a virtual compare value plus CNTVOFF past the counter's range never fires, and must
+ *         not wrap round to look imminent;
+ *       - a deadline already passed counts as the nearest bucket, not as far away;
+ *       - a core not idle, or not in the guest, adds no deadline; a sample with another core
+ *         awake has its own bucket, so it is never counted as headroom;
+ *       - only this core's own registers are read, at EL2, in the same counter domain as
+ *         hv_guest_timer_counter(); no other core's registers are touched.
  *
  * Kept free of other aura headers so the host tests can compile it alone.
  */
@@ -160,10 +174,74 @@ static inline int hv_soc_sleep_sample_due(int ready, int standby_active, unsigne
     return ready && standby_active && now >= next;
 }
 
+/* Failure mode 11.  CNTx_CTL bits (Arm ARM): ENABLE 0, IMASK 1. */
+#define HV_SOC_SLEEP_TIMER_ENABLE 1ULL
+#define HV_SOC_SLEEP_TIMER_IMASK  2ULL
+#define HV_SOC_SLEEP_NO_DEADLINE  (~0ULL)
+
+/* When one guest timer fires, in the host counter: its compare value plus the offset between
+ * the host counter and the guest's view of it.  NO_DEADLINE if it can raise nothing. */
+static inline unsigned long long hv_soc_sleep_timer_deadline(unsigned long long ctl,
+                                                             unsigned long long cval,
+                                                             unsigned long long offset)
+{
+    if ((ctl & (HV_SOC_SLEEP_TIMER_ENABLE | HV_SOC_SLEEP_TIMER_IMASK)) != HV_SOC_SLEEP_TIMER_ENABLE)
+        return HV_SOC_SLEEP_NO_DEADLINE;
+    if (cval >= HV_SOC_SLEEP_NO_DEADLINE - offset)
+        return HV_SOC_SLEEP_NO_DEADLINE;
+    return cval + offset;
+}
+
+/* The nearest recorded deadline of the cores in mask. */
+static inline unsigned long long hv_soc_sleep_min_deadline(const unsigned long long *per_cpu,
+                                                           unsigned int ncpus,
+                                                           unsigned long long mask)
+{
+    unsigned long long min = HV_SOC_SLEEP_NO_DEADLINE;
+
+    for (unsigned int i = 0; i < ncpus && i < 64; i++)
+        if ((mask >> i) & 1 && per_cpu[i] < min)
+            min = per_cpu[i];
+    return min;
+}
+
+/* Headroom buckets: under 1 ms, 10 ms, 100 ms, 1 s, 10 s; 10 s or more; no guest timer armed;
+ * another core awake. */
+enum hv_soc_sleep_headroom {
+    HV_SOC_SLEEP_HEADROOM_1MS,
+    HV_SOC_SLEEP_HEADROOM_10MS,
+    HV_SOC_SLEEP_HEADROOM_100MS,
+    HV_SOC_SLEEP_HEADROOM_1S,
+    HV_SOC_SLEEP_HEADROOM_10S,
+    HV_SOC_SLEEP_HEADROOM_LONGER,
+    HV_SOC_SLEEP_HEADROOM_NONE,
+    HV_SOC_SLEEP_HEADROOM_AWAKE,
+    HV_SOC_SLEEP_HEADROOM_COUNT,
+};
+
+static inline unsigned int hv_soc_sleep_headroom_bucket(unsigned long long deadline,
+                                                        unsigned long long now,
+                                                        unsigned long long freq)
+{
+    unsigned long long limit = freq / 1000;
+
+    if (deadline == HV_SOC_SLEEP_NO_DEADLINE || !limit)
+        return HV_SOC_SLEEP_HEADROOM_NONE;
+    if (deadline <= now)
+        return HV_SOC_SLEEP_HEADROOM_1MS;
+    for (unsigned int b = HV_SOC_SLEEP_HEADROOM_1MS; b < HV_SOC_SLEEP_HEADROOM_LONGER; b++) {
+        if (deadline - now < limit)
+            return b;
+        limit *= 10;
+    }
+    return HV_SOC_SLEEP_HEADROOM_LONGER;
+}
+
 /* hv_soc_sleep.c, at EL2 */
 void hv_soc_sleep_init(void);
 int hv_soc_sleep_supported(void);
 struct hv_soc_sleep_answer hv_soc_sleep_query(void);
 void hv_soc_sleep_sample(void);
+void hv_soc_sleep_epoch_end(void);
 
 #endif

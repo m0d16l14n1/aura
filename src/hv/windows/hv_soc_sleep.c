@@ -44,6 +44,13 @@ static u64 hv_soc_sleep_boot_reasons;
 static u64 hv_soc_sleep_unresolved;
 static u64 hv_soc_sleep_last;
 static u64 hv_soc_sleep_next; /* CNTPCT of the idle-path sampler's next sample */
+/*
+ * Failure mode 11.  Each core's next guest timer deadline in the host counter, written by that
+ * core as it goes idle in a standby epoch.  0, a core that has not written one yet, counts as
+ * due now, so a missing record can only understate the headroom.
+ */
+static unsigned long long hv_soc_sleep_deadline[MAX_CPUS];
+static u32 hv_soc_sleep_headroom[HV_SOC_SLEEP_HEADROOM_COUNT];
 
 /* All of a must-stop node's power gates, or false: one it cannot resolve leaves it unresolved. */
 static bool hv_soc_sleep_resolve_gates(const char *path, struct hv_soc_sleep_coproc_entry *e)
@@ -146,22 +153,78 @@ struct hv_soc_sleep_answer hv_soc_sleep_query(void)
     return a;
 }
 
+/* This core's next guest timer deadline, from its own EL02 timers (failure mode 11). */
+static unsigned long long hv_soc_sleep_own_deadline(void)
+{
+    unsigned long long v =
+        hv_soc_sleep_timer_deadline(mrs(CNTV_CTL_EL02), mrs(CNTV_CVAL_EL02), mrs(CNTVOFF_EL2));
+    unsigned long long p = hv_soc_sleep_timer_deadline(mrs(CNTP_CTL_EL02), mrs(CNTP_CVAL_EL02), 0);
+
+    return v < p ? v : p;
+}
+
+/* One sample's headroom: the nearest deadline of the idle cores and this one, unless another
+ * core is running the guest. */
+static void hv_soc_sleep_note_headroom(void)
+{
+    u64 self = BIT(smp_id());
+    u64 in_guest = __atomic_load_n(&hv_cpus_in_guest, __ATOMIC_ACQUIRE);
+    u64 idle = __atomic_load_n(&hv_cpus_idle_el2, __ATOMIC_ACQUIRE);
+    unsigned int b = HV_SOC_SLEEP_HEADROOM_AWAKE;
+
+    if (!(in_guest & ~idle & ~self))
+        b = hv_soc_sleep_headroom_bucket(
+            hv_soc_sleep_min_deadline(hv_soc_sleep_deadline, MAX_CPUS, (in_guest & idle) | self),
+            hv_host_counter(), mrs(CNTFRQ_EL0));
+    __atomic_add_fetch(&hv_soc_sleep_headroom[b], 1, __ATOMIC_RELAXED);
+}
+
 /*
- * From hv_guest_idle_wait(), before the core marks itself idle: during a standby epoch, one
- * core runs the query at most once a second, and the query logs what changed (failure mode 10).
+ * From hv_guest_idle_wait(), before the core marks itself idle: during a standby epoch, each
+ * core records its next guest deadline, and one core runs the query at most once a second.
+ * The query logs what changed (failure mode 10); the headroom waits for the epoch's end (11).
  */
 void hv_soc_sleep_sample(void)
 {
     if (!__atomic_load_n(&hv_soc_sleep_ready, __ATOMIC_ACQUIRE))
         return;
 
+    int standby = hv_standby_ctl(HV_STANDBY_CTL_QUERY) & 1;
     u64 now = mrs(CNTPCT_EL0);
     u64 next = __atomic_load_n(&hv_soc_sleep_next, __ATOMIC_RELAXED);
 
-    if (!hv_soc_sleep_sample_due(1, hv_standby_ctl(HV_STANDBY_CTL_QUERY) & 1, now, next))
+    if (standby)
+        __atomic_store_n(&hv_soc_sleep_deadline[smp_id()], hv_soc_sleep_own_deadline(),
+                         __ATOMIC_RELEASE);
+    if (!hv_soc_sleep_sample_due(1, standby, now, next))
         return;
     if (!__atomic_compare_exchange_n(&hv_soc_sleep_next, &next, now + mrs(CNTFRQ_EL0), false,
                                      __ATOMIC_RELAXED, __ATOMIC_RELAXED))
         return;
     hv_soc_sleep_query();
+    hv_soc_sleep_note_headroom();
+}
+
+/* From hv_standby_ctl() as the epoch ends: one line for the whole epoch, then a clean start. */
+void hv_soc_sleep_epoch_end(void)
+{
+    u32 h[HV_SOC_SLEEP_HEADROOM_COUNT];
+    u32 total = 0;
+
+    if (!__atomic_load_n(&hv_soc_sleep_ready, __ATOMIC_ACQUIRE))
+        return;
+    for (int i = 0; i < HV_SOC_SLEEP_HEADROOM_COUNT; i++) {
+        h[i] = __atomic_exchange_n(&hv_soc_sleep_headroom[i], 0, __ATOMIC_RELAXED);
+        total += h[i];
+    }
+    for (int i = 0; i < MAX_CPUS; i++)
+        __atomic_store_n(&hv_soc_sleep_deadline[i], 0, __ATOMIC_RELAXED);
+    if (!total)
+        return;
+    printf("HV: soc sleep: epoch guest timer headroom <1ms %u <10ms %u <100ms %u <1s %u <10s %u "
+           ">=10s %u none %u, core awake %u\n",
+           h[HV_SOC_SLEEP_HEADROOM_1MS], h[HV_SOC_SLEEP_HEADROOM_10MS],
+           h[HV_SOC_SLEEP_HEADROOM_100MS], h[HV_SOC_SLEEP_HEADROOM_1S],
+           h[HV_SOC_SLEEP_HEADROOM_10S], h[HV_SOC_SLEEP_HEADROOM_LONGER],
+           h[HV_SOC_SLEEP_HEADROOM_NONE], h[HV_SOC_SLEEP_HEADROOM_AWAKE]);
 }
