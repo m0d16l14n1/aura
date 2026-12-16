@@ -113,6 +113,14 @@ int main(void)
             HV_SOC_SLEEP_COPROC_ON | HV_SOC_SLEEP_GATE_MISSING | HV_SOC_SLEEP_EL2_USER) ==
            (HV_SOC_SLEEP_VALID | HV_SOC_SLEEP_REASONS));
     assert(HV_SOC_SLEEP_COPROC_COUNT <= 63);
+
+    /* the idle-path sampler: only once set up, only in a standby epoch, not before its time */
+    assert(hv_soc_sleep_sample_due(1, 1, 100, 100));
+    assert(hv_soc_sleep_sample_due(1, 1, 101, 100));
+    assert(!hv_soc_sleep_sample_due(1, 1, 99, 100));
+    assert(!hv_soc_sleep_sample_due(0, 1, 101, 100));
+    assert(!hv_soc_sleep_sample_due(1, 0, 101, 100));
+    assert(hv_soc_sleep_sample_due(1, 1, 0, 0)); /* the first sample of a boot */
     puts("ok");
     return 0;
 }
@@ -250,3 +258,38 @@ def test_only_t8142_rows_offer_it():
     hv = no_comments((WIN / "hv.c").read_text())
     boot = body(hv, "hv_boot_windows_mu_standalone(")
     assert "hv_soc_sleep_init();" in boot
+
+
+def test_sampler_is_bounded_and_outside_the_idle_window():
+    """Failure mode 10: the idle path samples, but cheaply, rarely, and never inside the window
+    in which the core counts as idle."""
+    src = no_comments((WIN / "hv_soc_sleep.c").read_text())
+    fn = body(src, "void hv_soc_sleep_sample(void)")
+    # gated before any read: set-up finished and a standby epoch, through the tested helper
+    i_ready = fn.index("hv_soc_sleep_ready")
+    i_due = fn.index("hv_soc_sleep_sample_due(")
+    i_cas = fn.index("__atomic_compare_exchange_n(&hv_soc_sleep_next")
+    i_query = fn.index("hv_soc_sleep_query();")
+    assert i_ready < i_due < i_cas < i_query
+    # the early-out on ready comes before the standby query and the counter reads
+    assert fn.index("return;") < fn.index("hv_standby_ctl(")
+    # one period of the counter: once a second, from CNTFRQ, not a literal
+    assert "mrs(CNTFRQ_EL0)" in fn and "mrs(CNTPCT_EL0)" in fn
+    assert not re.search(r"0x[0-9a-fA-F]{3,}|\b\d{4,}\b", fn)
+    # it prints only through the query's change log
+    assert "printf" not in fn
+    for bad in ("read32", "write32", "write64", "malloc", "asc_"):
+        assert bad not in fn, bad
+
+    exc = no_comments((WIN / "hv_exc.c").read_text())
+    wait = body(exc, "void hv_guest_idle_wait(void)")
+    assert wait.count("hv_soc_sleep_sample();") == 1
+    assert wait.index("hv_soc_sleep_sample();") < wait.index("__atomic_or_fetch(&hv_cpus_idle_el2")
+
+
+def test_init_names_each_power_word():
+    """The first boot log must carry the PS registers each must-stop entry resolved to, so they
+    can be checked against the Linux table before anything relies on them."""
+    src = no_comments((WIN / "hv_soc_sleep.c").read_text())
+    init = body(src, "void hv_soc_sleep_init(void)")
+    assert re.search(r'printf\("HV: soc sleep: %s gate %u ps 0x%lx\\n"', init)

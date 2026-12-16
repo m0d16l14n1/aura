@@ -39,6 +39,14 @@
  *     from a query.  The reset-vector check used here only reads, once at boot.
  *  9. Hardware facts as literals would hold for one machine.  Nodes are found by name and
  *     their gates and power words come from the ADT's PMGR tables.
+ * 10. Until a guest asks, nothing shows which blockers are real during a Modern Standby
+ *     epoch.  So aura samples the query itself from its idle path, hv_soc_sleep_sample().
+ *     That path is hot and runs on every core, so the sampler:
+ *       - only samples during a standby epoch, once set-up has finished;
+ *       - lets one core sample at most once a second (a compare-exchange on the next time);
+ *       - runs before the core marks itself idle, so it never widens the idle window;
+ *       - prints only through the query's log-on-change.
+ *     Outside a standby epoch it costs a few loads.
  *
  * Kept free of other aura headers so the host tests can compile it alone.
  */
@@ -145,9 +153,17 @@ static inline struct hv_soc_sleep_answer hv_soc_sleep_decide(const struct hv_soc
     return a;
 }
 
+/* Whether the idle-path sampler takes a sample now (failure mode 10). */
+static inline int hv_soc_sleep_sample_due(int ready, int standby_active, unsigned long long now,
+                                          unsigned long long next)
+{
+    return ready && standby_active && now >= next;
+}
+
 /* hv_soc_sleep.c, at EL2 */
 void hv_soc_sleep_init(void);
 int hv_soc_sleep_supported(void);
 struct hv_soc_sleep_answer hv_soc_sleep_query(void);
+void hv_soc_sleep_sample(void);
 
 #endif

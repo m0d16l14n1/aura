@@ -2,6 +2,7 @@
 
 #include "fb.h"
 #include "hv_platform.h"
+#include "hv_soc_sleep.h"
 #include "hv_exc_internal.h"
 #include "hv_borealis_j804.h"
 #include "hv_ane_j804.h"
@@ -2654,6 +2655,8 @@ void hv_guest_idle_wait(void)
         hv_arm_wfi_wake();
         if (hv_nv2_cpu_in_vm())
             hv_nv2_child_sync_tick();
+        /* Before the idle mark, so sampling never widens the idle window. */
+        hv_soc_sleep_sample();
         /* Quiet for hv_soc_sleep_query() only for the wait itself. */
         __atomic_or_fetch(&hv_cpus_idle_el2, BIT(smp_id()), __ATOMIC_RELEASE);
 #ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
