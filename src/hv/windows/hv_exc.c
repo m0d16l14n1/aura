@@ -390,6 +390,7 @@ void hv_reset_stolen_time(void)
     msr(CNTVOFF_EL2, 0);
 }
 extern u64 hv_cpus_in_guest;
+extern u64 hv_cpus_idle_el2;
 extern u64 hv_rendezvous_pending;
 extern int hv_pinned_cpu;
 extern int hv_want_cpu;
@@ -2666,7 +2667,10 @@ void hv_guest_idle_wait(void)
         hv_arm_wfi_wake();
         if (hv_nv2_cpu_in_vm())
             hv_nv2_child_sync_tick();
+        /* Quiet for hv_soc_sleep_query() only for the wait itself. */
+        __atomic_or_fetch(&hv_cpus_idle_el2, BIT(smp_id()), __ATOMIC_RELEASE);
         cpu_wfi_stateless();
+        __atomic_and_fetch(&hv_cpus_idle_el2, ~BIT(smp_id()), __ATOMIC_RELEASE);
     }
 }
 

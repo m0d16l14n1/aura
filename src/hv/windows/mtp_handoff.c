@@ -522,6 +522,11 @@ void hv_windows_mtp_poll(void)
     __atomic_store_n(&mtp.busy, 0, __ATOMIC_RELEASE);
 }
 
+bool hv_windows_mtp_active(void)
+{
+    return __atomic_load_n(&mtp.ready, __ATOMIC_ACQUIRE);
+}
+
 void hv_windows_mtp_report(void)
 {
 #ifdef AURA_WINDOWS

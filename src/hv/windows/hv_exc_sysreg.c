@@ -2,6 +2,7 @@
 
 #include "hv_exc_internal.h"
 #include "hv_psci_suspend.h"
+#include "hv_soc_sleep.h"
 
 #ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
 static bool t8142_sysreg_assist_logged;
@@ -1407,6 +1408,13 @@ bool hv_handle_aura_call(struct exc_info *ctx) {
     }
     if (ctx->regs[0] == HV_STANDBY_CTL_MAGIC) {
         ctx->regs[0] = hv_standby_ctl(ctx->regs[1]);
+        /* The one op with more than x0 to say; the others leave x1 and x2 as they were. */
+        if (ctx->regs[1] == HV_STANDBY_CTL_SOC_SLEEP_QUERY) {
+            struct hv_soc_sleep_answer a = hv_soc_sleep_query();
+            ctx->regs[0] = a.reasons;
+            ctx->regs[1] = a.coprocs;
+            ctx->regs[2] = a.vcpus;
+        }
         return true;
     }
     if (ctx->regs[0] == HV_DEEP_WFI_MAGIC) {

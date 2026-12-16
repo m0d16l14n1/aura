@@ -636,6 +636,25 @@ bool smp_resets_return_here(void)
 }
 
 /*
+ * smp_resets_return_here() without its writes, for a caller that only asks: a hypervisor
+ * deciding whether a guest's sleep could come back. Where RVBAR is not locked it would have to
+ * be pointed here first, which is the commit's job, so the answer is no. Otherwise it reads the
+ * locked RVBAR of a running secondary, as the original does, and leaves everything as it was.
+ */
+bool smp_resets_would_return_here(void)
+{
+    if (boot_cpu_idx < 0 || cpu_features->apple_sysregs_unlocked)
+        return false;
+    for (int i = 0; i < MAX_CPUS; i++) {
+        if (i == boot_cpu_idx || !cpu_info[i].valid || !smp_is_alive(i))
+            continue;
+        u64 rvbar = read64(cpu_info[i].impl_reg);
+        return (rvbar & RVBAR_LOCK) && smp_rvbar_reaches_here(rvbar & RVBAR_ADDR);
+    }
+    return false;
+}
+
+/*
  * An OS at EL2 powers cores off and suspends itself, and the locked RVBAR brings every
  * core back here. A secondary needs only its spin table entry, which still holds the
  * OS's release target. The boot core takes resume_pa. Linux reads this layout in

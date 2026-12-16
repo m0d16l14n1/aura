@@ -48,6 +48,7 @@
 #include "usb.h"
 #include "utils.h"
 #include "wdt.h"
+#include "hv_soc_sleep.h"
 #include "xnuboot.h"
 
 /* hv_vuart.c: guest serial bytes the secondary CDC could not take (the G5b status block). */
@@ -121,6 +122,8 @@ static bool hv_has_ecv;
 static bool hv_should_exit[MAX_CPUS];
 bool hv_started_cpus[MAX_CPUS];
 u64 hv_cpus_in_guest;
+/* Cores waiting at EL2 for the guest (hv_guest_idle_wait()), read by hv_soc_sleep_query(). */
+u64 hv_cpus_idle_el2;
 
 /* The common clock uses the qualified T8142 alias in architectural timer
  * units, including the epoch used by the physical timer comparators. */
@@ -1965,6 +1968,7 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
             else
                 printf("HV: standalone failed to insert /chosen/%s\n", HV_WINDOWS_S0IX_PROPERTY);
         }
+        hv_soc_sleep_init();
     } else if (chip_id == T8152) {
         u32 one = 1;
         struct windows_gpu_fw gpu_fw;
