@@ -137,9 +137,9 @@ struct hv_soc_sleep_answer hv_soc_sleep_query(void)
     }
 
     struct hv_soc_sleep_answer a = hv_soc_sleep_decide(&s);
-    /* Logged when the reasons or the coprocessors change; which cores were awake changes on
-     * every call and is not. */
-    u64 seen = a.reasons ^ (a.coprocs << 16);
+    /* Logged when the reasons or the coprocessors change.  Which cores are awake changes on
+     * nearly every call, so neither the mask nor its reason bit is part of the key. */
+    u64 seen = (a.reasons & ~HV_SOC_SLEEP_VCPU_AWAKE) ^ (a.coprocs << 16);
     if (__atomic_exchange_n(&hv_soc_sleep_last, seen, __ATOMIC_RELAXED) != seen)
         printf("HV: soc sleep query: reasons 0x%lx coprocs 0x%lx vcpus 0x%lx\n", (u64)a.reasons,
                (u64)a.coprocs, (u64)a.vcpus);

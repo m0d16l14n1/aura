@@ -210,6 +210,8 @@ def test_query_reads_only_power_words():
     # prints only when the answer changes
     assert query.count("printf(") == 1
     assert re.search(r"__atomic_exchange_n\(&hv_soc_sleep_last, [^;]*\) != ", query)
+    # which cores are awake changes between samples; it must not be part of the change key
+    assert re.search(r"u64 seen = \(a\.reasons & ~HV_SOC_SLEEP_VCPU_AWAKE\)", query)
 
 
 def test_table_comes_from_the_adt_in_header_order():
