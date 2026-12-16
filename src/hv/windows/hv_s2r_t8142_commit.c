@@ -1,0 +1,494 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * T8142's commit to a sleep of the SoC.  See hv_s2r_t8142_commit.h for the order and for what can
+ * go wrong here.
+ *
+ * Lists, order and register use are those of the Linux sleep driver (drivers/soc/apple/sleep.c,
+ * GPL-2.0-only OR MIT), which takes a J815 through a deep sleep and back.
+ */
+
+#include "hv_s2r_t8142_commit.h"
+#include "hv_s2r_t8142_ps.h"
+
+#define WAKE_BASE    0x388004000ULL
+#define SPMI_BASE    0x388714000ULL
+#define SPMI_A0_BASE 0x388908000ULL
+#define WDT_BASE     0x3882b0000ULL
+#define AON_MISC     0x3882b8000ULL
+#define S2R_TIMER    0x3882d4000ULL
+
+#define PMGR "/arm-io/pmgr"
+
+/* clang-format off */
+const struct hv_s2r_t8142_window hv_s2r_t8142_commit_windows[] = {
+    {PMGR, 32, 0x380700000ULL, 0x0, 0x18000},              /* power-state words */
+    {PMGR, 1, 0x388280000ULL, 0x0, 0x10000},               /* the always-on ones */
+    {PMGR, 4, 0x388004000ULL, 0x0, 0x50},                  /* wake sources */
+    {PMGR, 38, 0x3882b8000ULL, 0x0, 0x30},                 /* the watchdog's side of the sleep */
+    {PMGR, 40, 0x3882d0000ULL, 0x4000, 0x4},               /* the commit */
+    {"/arm-io/wdt", 0, 0x3882b0000ULL, 0x0, 0x30},         /* watchdogs */
+    {"/arm-io/nub-spmi0", 0, 0x388714000ULL, 0x0, 0x640},  /* the PMU's bus */
+    {"/arm-io/nub-spmi-a0", 0, 0x388908000ULL, 0x420, 0x4},
+};
+const size_t hv_s2r_t8142_commit_window_count = COUNT_OF(hv_s2r_t8142_commit_windows);
+
+/*
+ * Domains that do nothing in the sleep, children first.  The Linux driver's list without what it
+ * keeps on by default: the battery power manager, the SoC's reset control, and the I2C and SPI
+ * buses 0x348, 0x358, 0x368, 0x430, 0x438, 0x448 and 0x458.
+ */
+static const uint32_t off_words[HV_S2R_T8142_OFF] = {
+    0xc010, 0xc008, 0xc000, 0x8020, 0x8018, 0x8010, 0x8008, 0x8000, 0x510, 0x508,
+    0x500, 0x4f8, 0x4f0, 0x4e8, 0x4e0, 0x4d8, 0x460, 0x450, 0x440, 0x400,
+    0x3f8, 0x3f0, 0x3e8, 0x3e0, 0x3d8, 0x3d0, 0x3c8, 0x3c0, 0x3a0, 0x360,
+    0x350, 0x320, 0x310, 0x2f8, 0x2e8, 0x2e0, 0x2d8, 0x2d0, 0x2c0, 0x2a8,
+    0x2a0, 0x298, 0x1b0, 0x198, 0x190,
+};
+
+static const uint32_t aon_off_words[HV_S2R_T8142_AON_OFF] = {
+    0x4180, 0x4108, 0x40f8, 0x40d8, 0x40b8, 0x4080, 0x100, 0xf8, 0xf0, 0xe8,
+    0xe0, 0xd8,
+};
+
+/* More of them, for after the coprocessors' last stop: word, and its parent if that is above. */
+static const struct {
+    uint32_t word;
+    uint32_t parent;
+} extra_words[HV_S2R_T8142_EXTRA] = {
+    {0x518, 0x408}, {0x568, 0x520}, {0x1a0, 0}, {0x1a8, 0},
+    {0x330, 0x2b0}, {0x328, 0x2b0}, {0x4f8, 0x3f0}, {0x500, 0x3f0},
+    {0x3e8, 0x2d8}, {0x3f0, 0x2d8}, {0x2d8, 0}, {0x508, 0x400},
+    {0x510, 0x400}, {0x3f8, 0x2e0}, {0x400, 0x2e0}, {0x2e0, 0},
+};
+
+/* Bits that make the power manager drop writes to some of the words: cleared, and left so. */
+static const struct {
+    uint32_t reg;
+    uint32_t bit;
+} ps_locks[] = {
+    {0x17fe0, 12}, {0x17fe8, 10}, {0x17ff8, 17}, {0x17ff0, 28},
+};
+
+/* USB-C port 0, keyboard and trackpad (two), the PMU's bus, the system controller (two) */
+static const uint16_t wake_sources[] = {72, 89, 108, 152, 168, 190};
+/* clang-format on */
+
+#define PS_PMP 0x598
+
+/* Wake sources: a set bit masks.  The last word has twelve of them. */
+#define WAKE_MASK(i)   (WAKE_BASE + 0x8 + 4 * (i))
+#define WAKE_STATUS(i) (WAKE_BASE + 0x2c + 4 * (i))
+#define WAKE_LAST      0xfffU
+
+#define WD0_COUNT       (WDT_BASE + 0x0)
+#define WD0_CTL         (WDT_BASE + 0xc)
+#define WD1_COUNT       (WDT_BASE + 0x10)
+#define WD2_COUNT       (WDT_BASE + 0x20)
+#define WD2_ALARM       (WDT_BASE + 0x28)
+#define WD2_CTL         (WDT_BASE + 0x2c)
+#define WDT_HZ          24000000U
+#define WDT_MAX_S       170U /* more does not fit the register */
+#define WDT_PREPARE_S   120
+#define WDT_LAST_S      5
+#define AON_AP_DEADLINE (AON_MISC + 0x8)
+#define AON_WDT         (AON_MISC + 0x2c)
+#define AON_WDT_SLEEP   BIT32(5)
+
+/* The PMU's SPMI controller: the second half of each bank is the controller's own events */
+#define SPMI_STATUS     (SPMI_BASE + 0x200)
+#define SPMI_RX_EMPTY   BIT32(30)
+#define SPMI_TX_EMPTY   BIT32(14)
+#define SPMI_CMD        (SPMI_BASE + 0x210)
+#define SPMI_REPLY      (SPMI_BASE + 0x220)
+#define SPMI_SRC_ENABLE (SPMI_BASE + 0x400)
+#define SPMI_NOTIFY     (SPMI_BASE + 0x420)
+#define SPMI_SRC_STATUS (SPMI_BASE + 0x600)
+#define SPMI_EVENT      (SPMI_BASE + 0x620)
+#define SPMI_A0_NOTIFY  (SPMI_A0_BASE + 0x420)
+#define SPMI_DONE       BIT32(0)
+#define SPMI_SRC_PMU    BIT32(2)
+#define SPMI_ACTIVE     BIT32(15)
+#define SPMI_FIFO_WORDS 8
+#define SPMI_POLL_US    1000
+#define SPMI_LATE_US    2000
+#define NOTIFY_SLEEP    0x2000001U
+#define NOTIFY_LAST     0x2000000U /* behind the commit: without the done event */
+
+#define OP_EXT_WRITEL 0x30U
+#define OP_EXT_READL  0x38U
+
+#define PMU_SID         0xeU
+#define PMU_RTC_CTL     0x2000
+#define PMU_RTC_COUNTER 0x2002
+#define PMU_RTC_COMPARE 0x2008
+#define PMU_RTC_MASK    0x200e
+#define PMU_STAGE       0xf801
+#define PMU_STAGE_SLEEP 0x50
+#define RTC_CTL_FIRED   0x02 /* write 1 to clear */
+#define RTC_CTL_ARM     0x41
+
+/* The way back, until Windows runs: what the alarm is early by. */
+#define WAKE_MARGIN_S 2
+
+uint32_t hv_s2r_t8142_alarm_seconds(uint64_t ms_left)
+{
+    uint64_t s = ms_left / 1000;
+
+    if (ms_left == HV_S2R_T8142_NO_DEADLINE || s > HV_S2R_T8142_ALARM_MAX + WAKE_MARGIN_S)
+        return HV_S2R_T8142_ALARM_MAX;
+    if (s < HV_S2R_T8142_ALARM_MIN + WAKE_MARGIN_S)
+        return 0;
+    return (uint32_t)s - WAKE_MARGIN_S;
+}
+
+static void spmi_drain(const struct hv_s2r_t8142_io *io)
+{
+    for (unsigned int i = 0; i < SPMI_FIFO_WORDS && !(rd(io, SPMI_STATUS) & SPMI_RX_EMPTY); i++)
+        rd(io, SPMI_REPLY);
+}
+
+/* One exchange with the PMU, at most four bytes out or eight in.  0, or -1 with nothing to trust.
+ */
+static int pmu_xfer(const struct hv_s2r_t8142_io *io, uint32_t notify, uint16_t addr,
+                    const uint8_t *out, uint8_t *in, unsigned int len)
+{
+    uint32_t op = (out ? OP_EXT_WRITEL : OP_EXT_READL) | (len - 1);
+    uint32_t val;
+
+    rd(io, SPMI_STATUS);
+    wr(io, SPMI_NOTIFY, notify);
+    wr(io, SPMI_CMD, op | PMU_SID << 8 | SPMI_ACTIVE | (uint32_t)addr << 16);
+    if (out) {
+        val = 0;
+        for (unsigned int i = 0; i < len; i++)
+            val |= (uint32_t)out[i] << (8 * i);
+        wr(io, SPMI_CMD, val);
+    }
+
+    /* Not enabled it may never show, and the reply counts just as well. */
+    if (notify & SPMI_DONE)
+        (void)wait_for(io, SPMI_EVENT, SPMI_DONE, SPMI_DONE, SPMI_POLL_US);
+    if (wait_for(io, SPMI_STATUS, SPMI_RX_EMPTY, 0, SPMI_POLL_US))
+        return -1;
+    wr(io, SPMI_EVENT, SPMI_DONE);
+
+    val = rd(io, SPMI_REPLY);
+    if ((val & 0xff) != op || ((val >> 8) & 0x7f) != PMU_SID || (out && !(val & SPMI_ACTIVE)))
+        return -1;
+    for (unsigned int i = 0; in && i < len; i++) {
+        if (!(i % 4)) {
+            if (rd(io, SPMI_STATUS) & SPMI_RX_EMPTY)
+                return -1;
+            val = rd(io, SPMI_REPLY);
+        }
+        in[i] = (uint8_t)(val >> (8 * (i % 4)));
+    }
+    return 0;
+}
+
+static int pmu_read(const struct hv_s2r_t8142_io *io, uint16_t addr, uint8_t *in, unsigned int len)
+{
+    return pmu_xfer(io, NOTIFY_SLEEP, addr, NULL, in, len);
+}
+
+static int pmu_write(const struct hv_s2r_t8142_io *io, uint32_t notify, uint16_t addr,
+                     const uint8_t *out, unsigned int len)
+{
+    return pmu_xfer(io, notify, addr, out, NULL, len);
+}
+
+static int pmu_write8(const struct hv_s2r_t8142_io *io, uint32_t notify, uint16_t addr, uint8_t val)
+{
+    return pmu_write(io, notify, addr, &val, 1);
+}
+
+/* The PMU's latched event, which would hold its bus's wake source up. */
+static void src_ack(const struct hv_s2r_t8142_io *io)
+{
+    if (rd(io, SPMI_SRC_STATUS) & SPMI_SRC_PMU)
+        wr(io, SPMI_SRC_STATUS, SPMI_SRC_PMU);
+}
+
+void hv_s2r_t8142_watchdog(const struct hv_s2r_t8142_io *io, uint32_t seconds)
+{
+    if (seconds > WDT_MAX_S)
+        seconds = WDT_MAX_S;
+    wr(io, WD2_CTL, 0);
+    wr(io, WD2_COUNT, 0);
+    wr(io, WD2_ALARM, seconds * WDT_HZ);
+    wr(io, WD2_CTL, 1);
+}
+
+static uint32_t wake_mask(unsigned int word)
+{
+    uint32_t mask = word == HV_S2R_T8142_WAKE_WORDS - 1 ? WAKE_LAST : UINT32_MAX;
+
+    for (unsigned int i = 0; i < COUNT_OF(wake_sources); i++)
+        if (wake_sources[i] / 32 == word)
+            mask &= ~BIT32(wake_sources[i] % 32);
+    return mask;
+}
+
+/* The PMU's clock, its alarm as it is, and the time to set it to. */
+static int rtc_read(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t8142_io *io)
+{
+    uint8_t clock[6];
+    uint32_t at;
+
+    if (pmu_read(io, PMU_RTC_COMPARE, c->rtc_compare, 4) ||
+        pmu_read(io, PMU_RTC_CTL, &c->rtc_ctl, 1) || pmu_read(io, PMU_RTC_MASK, &c->rtc_mask, 1) ||
+        pmu_read(io, PMU_RTC_COUNTER, clock, 6))
+        return -1;
+
+    /* Seconds, behind two bytes of fraction. */
+    at = clock[2] | (uint32_t)clock[3] << 8 | (uint32_t)clock[4] << 16 | (uint32_t)clock[5] << 24;
+    at += c->seconds;
+    for (unsigned int i = 0; i < 4; i++)
+        c->wake_at[i] = (uint8_t)(at >> (8 * i));
+    return 0;
+}
+
+/* The domains that are on, and stay recorded as such, off. */
+static void match(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t8142_io *io)
+{
+    for (unsigned int i = 0; i < COUNT_OF(off_words); i++) {
+        c->off[i] = rd(io, PS_BASE + off_words[i]);
+        if (!PS_ACTUAL(c->off[i]))
+            continue;
+        ps_lower(io, PS_BASE + off_words[i]);
+        c->off_lowered |= 1ULL << i;
+    }
+    for (unsigned int i = 0; i < COUNT_OF(aon_off_words); i++) {
+        c->aon_off[i] = rd(io, PS_AON_BASE + aon_off_words[i]);
+        if (!PS_ACTUAL(c->aon_off[i]))
+            continue;
+        ps_lower(io, PS_AON_BASE + aon_off_words[i]);
+        c->aon_lowered |= BIT32(i);
+    }
+    for (unsigned int i = 0; i < COUNT_OF(off_words); i++)
+        if ((c->off_lowered & (1ULL << i)) &&
+            wait_for(io, PS_BASE + off_words[i], PS_ACTUAL_MASK, 0, PS_TIMEOUT_US))
+            c->still_on++;
+}
+
+enum hv_s2r_t8142_refusal hv_s2r_t8142_prepare(struct hv_s2r_t8142_commit *c,
+                                               const struct hv_s2r_t8142_io *io, uint32_t seconds)
+{
+    uint32_t val;
+
+    *c = (struct hv_s2r_t8142_commit){.seconds = seconds, .alarm_ret = -1};
+    if (!seconds)
+        return HV_S2R_T8142_TOO_SHORT;
+
+    val = rd(io, SPMI_STATUS);
+    if ((val & (SPMI_RX_EMPTY | SPMI_TX_EMPTY)) != (SPMI_RX_EMPTY | SPMI_TX_EMPTY))
+        return HV_S2R_T8142_BUS_BUSY;
+
+    c->notify[0] = rd(io, SPMI_NOTIFY);
+    c->notify[1] = rd(io, SPMI_A0_NOTIFY);
+    /*
+     * The stage byte is for the boot loader, which finds it at the wake.  Nobody here ever gives
+     * the old one back, and neither does the reference.
+     */
+    if (rtc_read(c, io) || pmu_write8(io, NOTIFY_SLEEP, PMU_STAGE, PMU_STAGE_SLEEP)) {
+        /* A late reply would be taken for the next user's. */
+        io->delay_us(io->ctx, SPMI_LATE_US);
+        spmi_drain(io);
+        wr(io, SPMI_EVENT, SPMI_DONE);
+        wr(io, SPMI_NOTIFY, c->notify[0]);
+        return HV_S2R_T8142_NO_PMU;
+    }
+    c->prepared = 1;
+
+    c->wdt[0] = rd(io, WD0_CTL);
+    c->wdt[1] = rd(io, WD2_ALARM);
+    c->wdt[2] = rd(io, WD2_CTL);
+    hv_s2r_t8142_watchdog(io, WDT_PREPARE_S);
+
+    for (unsigned int i = 0; i < COUNT_OF(ps_locks); i++) {
+        val = rd(io, PS_BASE + ps_locks[i].reg);
+        if (val & BIT32(ps_locks[i].bit))
+            wr(io, PS_BASE + ps_locks[i].reg, val & ~BIT32(ps_locks[i].bit));
+    }
+
+    for (unsigned int i = 0; i < HV_S2R_T8142_WAKE_WORDS; i++)
+        c->wake_mask[i] = rd(io, WAKE_MASK(i));
+    for (unsigned int i = 0; i < HV_S2R_T8142_WAKE_WORDS; i++)
+        wr(io, WAKE_MASK(i), wake_mask(i));
+
+    wr(io, WD0_COUNT, 0);
+    wr(io, WD1_COUNT, 0);
+    src_ack(io);
+    wr(io, SPMI_NOTIFY, NOTIFY_SLEEP);
+    wr(io, SPMI_A0_NOTIFY, NOTIFY_SLEEP);
+
+    match(c, io);
+    return HV_S2R_T8142_OK;
+}
+
+void hv_s2r_t8142_extra_down(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t8142_io *io)
+{
+    for (unsigned int i = 0; i < COUNT_OF(extra_words); i++) {
+        uint64_t pa = PS_BASE + extra_words[i].word;
+
+        c->extra[i] = rd(io, pa);
+        if (!PS_ACTUAL(c->extra[i]))
+            continue;
+        ps_lower(io, pa);
+        c->extra_lowered |= BIT32(i);
+        if (wait_for(io, pa, PS_ACTUAL_MASK, 0, PS_TIMEOUT_US))
+            c->still_on++;
+    }
+}
+
+void hv_s2r_t8142_pmp_down(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t8142_io *io)
+{
+    c->pmp = rd(io, PS_BASE + PS_PMP);
+    if (!PS_ACTUAL(c->pmp))
+        return;
+    ps_lower(io, PS_BASE + PS_PMP);
+    c->pmp_lowered = 1;
+    if (wait_for(io, PS_BASE + PS_PMP, PS_ACTUAL_MASK, 0, PS_TIMEOUT_US))
+        c->still_on++;
+}
+
+void hv_s2r_t8142_last_watchdog(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t8142_io *io)
+{
+    c->wdt_aon = rd(io, AON_WDT);
+    c->wdt_marked = 1;
+    wr(io, AON_WDT, c->wdt_aon | AON_WDT_SLEEP);
+    wr(io, WD0_CTL, 0);
+    hv_s2r_t8142_watchdog(io, WDT_LAST_S);
+    wr(io, AON_AP_DEADLINE, 0);
+}
+
+void hv_s2r_t8142_go(const struct hv_s2r_t8142_io *io)
+{
+    wr(io, S2R_TIMER, 1);
+}
+
+static int rtc_arm(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t8142_io *io)
+{
+    uint8_t ctl;
+
+    if (pmu_xfer(io, NOTIFY_LAST, PMU_RTC_CTL, NULL, &ctl, 1))
+        return -1;
+    c->alarm_touched = 1;
+    if ((ctl & RTC_CTL_FIRED) &&
+        pmu_write8(io, NOTIFY_LAST, PMU_RTC_CTL, RTC_CTL_ARM | RTC_CTL_FIRED))
+        return -1;
+    if (pmu_write(io, NOTIFY_LAST, PMU_RTC_COMPARE, c->wake_at, 4) ||
+        pmu_write8(io, NOTIFY_LAST, PMU_RTC_MASK, 0))
+        return -1;
+    return pmu_write8(io, NOTIFY_LAST, PMU_RTC_CTL, RTC_CTL_ARM);
+}
+
+int hv_s2r_t8142_alarm(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t8142_io *io)
+{
+    /* There is no way back any more, so a failure gets a second go and is then only told. */
+    for (unsigned int tries = 0; tries < 2 && c->alarm_ret; tries++) {
+        if (tries)
+            io->delay_us(io->ctx, SPMI_LATE_US);
+        spmi_drain(io);
+        c->alarm_ret = rtc_arm(c, io);
+    }
+
+    if (c->alarm_ret)
+        return c->alarm_ret;
+
+    src_ack(io);
+    c->src_enable = rd(io, SPMI_SRC_ENABLE);
+    c->wake_armed = 1;
+    wr(io, SPMI_SRC_ENABLE, c->src_enable | SPMI_SRC_PMU);
+    return 0;
+}
+
+static void wdt_unmark(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t8142_io *io)
+{
+    if (c->wdt_marked)
+        wr(io, AON_WDT, c->wdt_aon);
+    c->wdt_marked = 0;
+}
+
+void hv_s2r_t8142_woke(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t8142_io *io)
+{
+    for (unsigned int i = 0; i < HV_S2R_T8142_WAKE_WORDS; i++)
+        c->woke[i] = rd(io, WAKE_STATUS(i)) & ~wake_mask(i);
+    wdt_unmark(c, io);
+    hv_s2r_t8142_watchdog(io, WDT_PREPARE_S);
+}
+
+/* Disarmed last, and with the same write its event cleared, should it have come meanwhile. */
+static int rtc_give_back(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t8142_io *io)
+{
+    uint8_t ctl;
+
+    if (pmu_write(io, NOTIFY_SLEEP, PMU_RTC_COMPARE, c->rtc_compare, 4) ||
+        pmu_write8(io, NOTIFY_SLEEP, PMU_RTC_MASK, c->rtc_mask) ||
+        pmu_read(io, PMU_RTC_CTL, &ctl, 1))
+        return -1;
+    ctl = (uint8_t)((c->rtc_ctl & ~RTC_CTL_FIRED) | (ctl & RTC_CTL_FIRED));
+    return pmu_write8(io, NOTIFY_SLEEP, PMU_RTC_CTL, ctl);
+}
+
+static void back(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t8142_io *io, uint64_t pa,
+                 uint32_t saved)
+{
+    if (ps_restore(io, pa, saved))
+        c->late++;
+}
+
+void hv_s2r_t8142_finish(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t8142_io *io)
+{
+    if (!c->prepared)
+        return;
+
+    if (c->pmp_lowered)
+        back(c, io, PS_BASE + PS_PMP, c->pmp);
+    for (unsigned int i = COUNT_OF(extra_words); i-- > 0;) {
+        uint32_t parent = extra_words[i].parent;
+
+        if (!(c->extra_lowered & BIT32(i)))
+            continue;
+        /* Under a parent that is off it cannot come up, and the wait would be for nothing. */
+        if (parent && !PS_ACTUAL(rd(io, PS_BASE + parent)))
+            c->late++;
+        else
+            back(c, io, PS_BASE + extra_words[i].word, c->extra[i]);
+    }
+    for (unsigned int i = COUNT_OF(aon_off_words); i-- > 0;)
+        if (c->aon_lowered & BIT32(i))
+            back(c, io, PS_AON_BASE + aon_off_words[i], c->aon_off[i]);
+    for (unsigned int i = COUNT_OF(off_words); i-- > 0;)
+        if (c->off_lowered & (1ULL << i))
+            back(c, io, PS_BASE + off_words[i], c->off[i]);
+
+    if (c->alarm_touched) {
+        c->rtc_ret = -1;
+        for (unsigned int tries = 0; tries < 2 && c->rtc_ret; tries++) {
+            spmi_drain(io);
+            c->rtc_ret = rtc_give_back(c, io);
+            if (c->rtc_ret)
+                io->delay_us(io->ctx, SPMI_LATE_US);
+        }
+        spmi_drain(io);
+    }
+    src_ack(io);
+    if (c->wake_armed)
+        wr(io, SPMI_SRC_ENABLE,
+           (rd(io, SPMI_SRC_ENABLE) & ~SPMI_SRC_PMU) | (c->src_enable & SPMI_SRC_PMU));
+    wr(io, SPMI_A0_NOTIFY, c->notify[1]);
+    wr(io, SPMI_EVENT, SPMI_DONE);
+    wr(io, SPMI_NOTIFY, c->notify[0]);
+    for (unsigned int i = 0; i < HV_S2R_T8142_WAKE_WORDS; i++)
+        wr(io, WAKE_MASK(i), c->wake_mask[i]);
+
+    wdt_unmark(c, io);
+    wr(io, WD2_CTL, 0);
+    wr(io, WD2_COUNT, 0);
+    wr(io, WD2_ALARM, c->wdt[1]);
+    wr(io, WD2_CTL, c->wdt[2]);
+    wr(io, WD0_COUNT, 0);
+    wr(io, WD0_CTL, c->wdt[0]);
+    c->prepared = 0;
+}
