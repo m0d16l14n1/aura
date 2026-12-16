@@ -2184,6 +2184,7 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
                 printf("HV: standalone failed to insert /chosen/%s\n",
                        HV_WINDOWS_HIBER_WRITE_PROPERTY);
         }
+        hv_soc_sleep_init();
     }
     if (n1_ok && !hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
                                                "aura,windows-n1-v1", n1_desc, sizeof(n1_desc)))

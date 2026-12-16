@@ -10,5 +10,7 @@ bool hv_windows_mtp_map_guest(void);
 bool hv_windows_mtp_stop(void);
 void hv_windows_mtp_poll(void);
 void hv_windows_mtp_report(void);
+/* Whether aura itself services the MTP IOP (the guest's keyboard and trackpad). */
+bool hv_windows_mtp_active(void);
 
 #endif

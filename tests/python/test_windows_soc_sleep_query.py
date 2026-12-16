@@ -1,0 +1,252 @@
+# SPDX-License-Identifier: MIT
+"""The read-only SoC sleep query for the Windows guest (AURASTBY op 3, src/hv/windows/hv_soc_sleep.c).
+
+It says whether the SoC could suspend to RAM now and why not, and changes nothing.  The
+decision is compiled from hv_soc_sleep.h; the rest are source rules for the parts that only run
+at EL2 (no coprocessor register read, no write, no allocation, ADT-resolved table).  Nothing here
+touches hardware.
+"""
+
+from pathlib import Path
+import re
+import subprocess
+
+from host_compiler import host_cc
+
+REPO = Path(__file__).resolve().parents[2]
+WIN = REPO / "src/hv/windows"
+
+HARNESS = r"""
+#include <assert.h>
+#include <stdio.h>
+#include "hv_soc_sleep.h"
+
+#define ALWAYS (HV_SOC_SLEEP_VALID | HV_SOC_SLEEP_NO_COMMIT | HV_SOC_SLEEP_PROTOCOL_UNOWNED)
+
+static struct hv_soc_sleep_state quiet(void)
+{
+    struct hv_soc_sleep_state s = {
+        .qualified = 1, .standby_active = 1, .in_guest = 0xffULL, .idle_at_el2 = 0xfeULL,
+        .self = 0,
+    };
+    return s;
+}
+
+int main(void)
+{
+    struct hv_soc_sleep_state s;
+    struct hv_soc_sleep_answer a;
+
+    /* power words: only the actual field counts, and only 0 is off */
+    assert(hv_soc_sleep_ps_off(0x00000000U));
+    assert(hv_soc_sleep_ps_off(0x0000000fU));  /* asked for on, still off */
+    assert(!hv_soc_sleep_ps_off(0x000000f0U)); /* asked for off, still on */
+    assert(!hv_soc_sleep_ps_off(0x00000040U)); /* clock-gated is not off */
+    assert(!hv_soc_sleep_ps_off(0x000000ffU));
+    assert(hv_soc_sleep_ps_off(0x0f00ff0fU));  /* other fields are not the state */
+
+    /* never "ready" while there is no commit path, and always told from "no such op" (0) */
+    s = quiet();
+    a = hv_soc_sleep_decide(&s);
+    assert(a.reasons == ALWAYS && a.coprocs == 0 && a.vcpus == 0);
+
+    /* not offered: only that, and nothing else is looked at */
+    s = quiet();
+    s.qualified = 0;
+    s.in_guest = 0xff;
+    s.idle_at_el2 = 0;
+    s.coproc_on = 1;
+    a = hv_soc_sleep_decide(&s);
+    assert(a.reasons == (ALWAYS | HV_SOC_SLEEP_NOT_QUALIFIED) && !a.coprocs && !a.vcpus);
+
+    /* the asking core is in the guest and not idle, and does not block */
+    s = quiet();
+    s.idle_at_el2 = 0xfe;
+    s.self = 0;
+    assert(hv_soc_sleep_decide(&s).vcpus == 0);
+    s.self = 3;
+    a = hv_soc_sleep_decide(&s);
+    assert(a.vcpus == 1 && (a.reasons & HV_SOC_SLEEP_VCPU_AWAKE));
+
+    /* a core parked by CPU_OFF is not in the guest and does not block */
+    s = quiet();
+    s.in_guest = 0x0fULL;
+    s.idle_at_el2 = 0x0eULL;
+    assert(!(hv_soc_sleep_decide(&s).reasons & HV_SOC_SLEEP_VCPU_AWAKE));
+    s.idle_at_el2 = 0x0aULL;
+    a = hv_soc_sleep_decide(&s);
+    assert(a.vcpus == 0x04ULL && (a.reasons & HV_SOC_SLEEP_VCPU_AWAKE));
+    /* a self index past the mask must not shift out of range */
+    s.self = 64;
+    assert(hv_soc_sleep_decide(&s).vcpus == 0x05ULL);
+
+    /* an entry the ADT did not resolve blocks: missing is never "off" */
+    s = quiet();
+    s.unresolved = 1ULL << HV_SOC_SLEEP_COPROC_PMP;
+    a = hv_soc_sleep_decide(&s);
+    assert((a.reasons & HV_SOC_SLEEP_GATE_MISSING) && !(a.reasons & HV_SOC_SLEEP_COPROC_ON));
+    assert(a.coprocs == 1ULL << HV_SOC_SLEEP_COPROC_PMP);
+
+    /* a powered must-stop coprocessor blocks, by its index */
+    s = quiet();
+    s.coproc_on = (1ULL << HV_SOC_SLEEP_COPROC_DCP) | (1ULL << HV_SOC_SLEEP_COPROC_GPU);
+    a = hv_soc_sleep_decide(&s);
+    assert((a.reasons & HV_SOC_SLEEP_COPROC_ON) && a.coprocs == s.coproc_on);
+
+    /* boot findings pass through; nothing else in boot_reasons does */
+    s = quiet();
+    s.boot_reasons = HV_SOC_SLEEP_RVBAR | HV_SOC_SLEEP_CTXR | HV_SOC_SLEEP_PCIE_WDT |
+                     HV_SOC_SLEEP_VCPU_AWAKE | (1ULL << 40);
+    a = hv_soc_sleep_decide(&s);
+    assert(a.reasons == (ALWAYS | HV_SOC_SLEEP_RVBAR | HV_SOC_SLEEP_CTXR | HV_SOC_SLEEP_PCIE_WDT));
+
+    s = quiet();
+    s.standby_active = 0;
+    s.el2_user = 1;
+    a = hv_soc_sleep_decide(&s);
+    assert(a.reasons == (ALWAYS | HV_SOC_SLEEP_NO_STANDBY_EPOCH | HV_SOC_SLEEP_EL2_USER));
+
+    /* every reason fits the mask, and the coprocessor table fits x1 */
+    assert(!(HV_SOC_SLEEP_REASONS & HV_SOC_SLEEP_VALID));
+    assert((ALWAYS | HV_SOC_SLEEP_NOT_QUALIFIED | HV_SOC_SLEEP_RVBAR | HV_SOC_SLEEP_CTXR |
+            HV_SOC_SLEEP_PCIE_WDT | HV_SOC_SLEEP_NO_STANDBY_EPOCH | HV_SOC_SLEEP_VCPU_AWAKE |
+            HV_SOC_SLEEP_COPROC_ON | HV_SOC_SLEEP_GATE_MISSING | HV_SOC_SLEEP_EL2_USER) ==
+           (HV_SOC_SLEEP_VALID | HV_SOC_SLEEP_REASONS));
+    assert(HV_SOC_SLEEP_COPROC_COUNT <= 63);
+    puts("ok");
+    return 0;
+}
+"""
+
+
+def body(text, signature):
+    start = text.index("{", text.index(signature))
+    depth = 0
+    for i in range(start, len(text)):
+        depth += {"{": 1, "}": -1}.get(text[i], 0)
+        if depth == 0:
+            return text[start:i + 1]
+    raise AssertionError(signature)
+
+
+def no_comments(text):
+    text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+    return re.sub(r"//[^\n]*", "", text)
+
+
+def define(text, name):
+    m = re.search(rf"#define\s+{name}\s+(\S+)", text)
+    assert m, name
+    return m.group(1)
+
+
+def test_decision(tmp_path):
+    src = tmp_path / "soc_sleep.c"
+    exe = tmp_path / "soc_sleep"
+    src.write_text(HARNESS)
+    subprocess.run([*host_cc(), "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", str(WIN),
+                    str(src), "-o", str(exe)], check=True)
+    out = subprocess.run([str(exe)], check=True, capture_output=True, text=True)
+    assert out.stdout.strip() == "ok"
+
+
+def test_abi_extends_aurastby_without_moving_it():
+    h = (WIN / "hv.h").read_text()
+    assert [define(h, f"HV_STANDBY_CTL_{op}") for op in
+            ("QUERY", "ENTER", "EXIT", "SOC_SLEEP_QUERY")] == ["0ULL", "1ULL", "2ULL", "3ULL"]
+    assert define(h, "HV_AURA_CAP_SOC_SLEEP_QUERY") == "BIT(2)"
+    caps = [define(h, n) for n in ("HV_AURA_CAP_DEEP_WFI", "HV_AURA_CAP_STANDBY_WAKE",
+                                   "HV_AURA_CAP_SOC_SLEEP_QUERY")]
+    assert len(set(caps)) == 3
+
+    fb = no_comments((WIN / "hv_fb_shadow.c").read_text())
+    assert re.search(r"if \(hv_soc_sleep_supported\(\)\)\s*out_caps \|= HV_AURA_CAP_SOC_SLEEP_QUERY;", fb)
+
+
+def test_dispatch_fills_x1_x2_only_for_the_query():
+    sysreg = no_comments((WIN / "hv_exc_sysreg.c").read_text())
+    call = body(sysreg, "bool hv_handle_aura_call(struct exc_info *ctx)")
+    stby = body(call, "if (ctx->regs[0] == HV_STANDBY_CTL_MAGIC)")
+    # ops 0..2 keep their one-register answer, first, as before
+    assert re.match(r"\{\s*ctx->regs\[0\] = hv_standby_ctl\(ctx->regs\[1\]\);", stby)
+    query = body(stby, "if (ctx->regs[1] == HV_STANDBY_CTL_SOC_SLEEP_QUERY)")
+    for reg in ("ctx->regs[0]", "ctx->regs[1]", "ctx->regs[2]"):
+        assert f"{reg} = " in query
+    assert "hv_soc_sleep_query(" in query
+    rest = stby.replace(query, "")
+    assert "regs[2]" not in rest
+    assert not re.search(r"ctx->regs\[1\] = ", rest)
+    # hv_standby_ctl() itself must not act on op 3 (it answers 0 for unknown ops)
+    hv = no_comments((WIN / "hv.c").read_text())
+    assert "SOC_SLEEP" not in body(hv, "u64 hv_standby_ctl(u64 op)")
+    # the hypervisor lock is not taken for it: it is a snapshot, see hv_soc_sleep.h
+    assert "hv_lock" not in query and "spin_lock" not in query
+
+
+def test_query_reads_only_power_words():
+    c = no_comments((WIN / "hv_soc_sleep.c").read_text())
+    query = body(c, "struct hv_soc_sleep_answer hv_soc_sleep_query(void)")
+    # No coprocessor register, no write, no power change, no allocation, no RVBAR write.
+    for bad in ("asc_", "write32", "write64", "set32", "clear32", "mask32", "pmgr_adt_power_",
+                "pmgr_set_mode", "pmgr_power_", "malloc", "calloc", "smp_resets_return_here",
+                "adt_"):
+        assert bad not in query, bad
+    for bad in ("asc_", "write32", "write64", "set32", "clear32", "mask32", "pmgr_adt_power_",
+                "pmgr_set_mode", "pmgr_power_", "smp_resets_return_here"):
+        assert bad not in c, bad
+    assert re.findall(r"\bread\w*\(", query) == ["read32("]
+    assert "hv_soc_sleep_decide(" in query
+    # the atomic loads of the other cores' state
+    for need in ("__atomic_load_n(&hv_cpus_in_guest", "__atomic_load_n(&hv_cpus_idle_el2"):
+        assert need in query
+    # prints only when the answer changes
+    assert query.count("printf(") == 1
+    assert re.search(r"__atomic_exchange_n\(&hv_soc_sleep_last, [^;]*\) != ", query)
+
+
+def test_table_comes_from_the_adt_in_header_order():
+    c = (WIN / "hv_soc_sleep.c").read_text()
+    h = (WIN / "hv_soc_sleep.h").read_text()
+    order = re.findall(r"HV_SOC_SLEEP_COPROC_([A-Z0-9]+),", body(h, "enum hv_soc_sleep_coproc"))
+    assert order[-1] == "COUNT"
+    rows = re.findall(r"\[HV_SOC_SLEEP_COPROC_([A-Z0-9]+)\]\s*=\s*\{\s*\"([a-z0-9-]+)\"", c)
+    assert [r[0] for r in rows] == order[:-1]
+    assert dict(rows) == {"DCP": "dcp", "DCPEXT0": "dcpext0", "DCPEXT1": "dcpext1", "PMP": "pmp",
+                          "GPU": "gfx-asc", "ANS": "ans", "MTP": "mtp", "AOP": "aop",
+                          "SMC": "smc", "SEP": "sep"}
+    # no addresses: nodes by name, gates from the ADT's PMGR table
+    assert not re.search(r"0x[0-9a-fA-F]{6,}", no_comments(c))
+    init = no_comments(body(c, "void hv_soc_sleep_init(void)"))
+    assert "pmgr_adt_gate(" in c and '"power-gates"' in c
+    assert "smp_resets_would_return_here()" in init
+
+
+def test_rvbar_check_used_here_never_writes():
+    smp = no_comments((REPO / "src/smp.c").read_text())
+    fn = body(smp, "bool smp_resets_would_return_here(void)")
+    for bad in ("write64", "write32", "smp_point_rvbar_here", "smp_prepare_rvbar", "msr("):
+        assert bad not in fn, bad
+    assert "smp_rvbar_reaches_here(" in fn
+    assert "RVBAR_LOCK" in fn
+
+
+def test_idle_mask_brackets_the_wait_only():
+    exc = no_comments((WIN / "hv_exc.c").read_text())
+    wait = body(exc, "void hv_guest_idle_wait(void)")
+    i_set = wait.index("__atomic_or_fetch(&hv_cpus_idle_el2")
+    i_wfi = wait.index("cpu_wfi_stateless();")
+    i_clr = wait.index("__atomic_and_fetch(&hv_cpus_idle_el2")
+    assert i_set < i_wfi < i_clr
+    # no early return between setting and clearing it
+    assert "return" not in wait[i_set:i_clr]
+
+
+def test_only_t8142_rows_offer_it():
+    text = (WIN / "hv_platform.c").read_text()
+    rows = re.findall(r"\{[^{}]*\.chip_id\s*=\s*(\w+)[^{}]*\}", text)
+    blocks = re.findall(r"\{[^{}]*\.chip_id\s*=\s*\w+[^{}]*\}", text)
+    flagged = [chip for chip, blk in zip(rows, blocks) if ".supports_soc_sleep_query = true" in blk]
+    assert flagged == ["T8142"] * rows.count("T8142") and flagged
+    hv = no_comments((WIN / "hv.c").read_text())
+    boot = body(hv, "hv_boot_windows_mu_standalone(")
+    assert "hv_soc_sleep_init();" in boot
