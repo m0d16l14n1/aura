@@ -124,7 +124,13 @@ int main(void)
 
     /* failure mode 11: a guest timer's deadline in the host counter */
     assert(hv_soc_sleep_timer_deadline(HV_SOC_SLEEP_TIMER_ENABLE, 500, 20) == 520);
-    assert(hv_soc_sleep_timer_deadline(HV_SOC_SLEEP_TIMER_ENABLE | 4, 500, 0) == 500); /* ISTATUS */
+    /* fired already: due now, even with IMASK set (aura masks a fired timer while delivering) */
+    assert(hv_soc_sleep_timer_deadline(HV_SOC_SLEEP_TIMER_ENABLE | HV_SOC_SLEEP_TIMER_ISTATUS,
+                                       500, 20) == 0);
+    assert(hv_soc_sleep_timer_deadline(HV_SOC_SLEEP_TIMER_ENABLE | HV_SOC_SLEEP_TIMER_ISTATUS |
+                                       HV_SOC_SLEEP_TIMER_IMASK, ~0ULL, 0) == 0);
+    assert(hv_soc_sleep_timer_deadline(HV_SOC_SLEEP_TIMER_ISTATUS, 500, 0) ==
+           HV_SOC_SLEEP_NO_DEADLINE); /* disabled: ISTATUS means nothing */
     assert(hv_soc_sleep_timer_deadline(0, 500, 0) == HV_SOC_SLEEP_NO_DEADLINE);  /* disabled */
     assert(hv_soc_sleep_timer_deadline(HV_SOC_SLEEP_TIMER_ENABLE | HV_SOC_SLEEP_TIMER_IMASK, 500,
                                        0) == HV_SOC_SLEEP_NO_DEADLINE);         /* masked */
