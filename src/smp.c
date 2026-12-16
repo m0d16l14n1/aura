@@ -1233,6 +1233,37 @@ void smp_cycle_restart(int cpu)
     sysop("dsb sy");
 }
 
+bool smp_cycle_arm_boot(void *stack_top, void (*fn)(void *arg), void *arg)
+{
+    if (chip_id != T8142 || !smp_cpu_valid(boot_cpu_idx))
+        return false;
+    smp_reset_stacks[boot_cpu_idx].stack = (u64)stack_top;
+    smp_cycle[boot_cpu_idx].arg = arg;
+    sysop("dsb sy");
+    smp_cycle[boot_cpu_idx].fn = fn;
+    dc_cvac_range(&smp_reset_stacks[boot_cpu_idx], sizeof(smp_reset_stacks[0]));
+    dc_cvac_range(&smp_cycle[boot_cpu_idx], sizeof(smp_cycle[0]));
+    sysop("dsb sy");
+    return true;
+}
+
+void smp_cycle_disarm_boot(void)
+{
+    if (!smp_cpu_valid(boot_cpu_idx))
+        return;
+    smp_cycle[boot_cpu_idx].fn = NULL;
+    sysop("dsb sy");
+    smp_reset_stacks[boot_cpu_idx].stack = (u64)_stack_bot;
+    dc_cvac_range(&smp_reset_stacks[boot_cpu_idx], sizeof(smp_reset_stacks[0]));
+    dc_cvac_range(&smp_cycle[boot_cpu_idx], sizeof(smp_cycle[0]));
+    sysop("dsb sy");
+}
+
+bool smp_cycle_boot_armed(void)
+{
+    return smp_cpu_valid(boot_cpu_idx) && smp_cycle[boot_cpu_idx].fn;
+}
+
 void smp_cycle_wake(void)
 {
     u64 mpidr = mrs(MPIDR_EL1) & 0xFFFFFF;

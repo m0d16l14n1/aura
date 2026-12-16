@@ -83,6 +83,14 @@ u32 smp_cycle_cluster_word(int cluster);
 void smp_cycle_restart(int cpu);
 /* From the reset path, before smp_secondary_entry(): returns if this core was not armed. */
 void smp_cycle_wake(void);
+/*
+ * The boot core's own way back from a sleep of the SoC (hv_s2r_soc.c): while armed, its reset
+ * goes to fn(arg) on the stack given here, through smp_cycle_wake(), and not into aura's boot.
+ * Both are read with the MMU off; arm() cleans them to memory.
+ */
+bool smp_cycle_arm_boot(void *stack_top, void (*fn)(void *arg), void *arg);
+void smp_cycle_disarm_boot(void);
+bool smp_cycle_boot_armed(void);
 
 static inline int smp_id(void)
 {
