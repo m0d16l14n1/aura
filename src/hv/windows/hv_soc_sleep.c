@@ -43,6 +43,7 @@ static bool hv_soc_sleep_ready;
 static u64 hv_soc_sleep_boot_reasons;
 static u64 hv_soc_sleep_unresolved;
 static u64 hv_soc_sleep_last;
+static u64 hv_soc_sleep_next; /* CNTPCT of the idle-path sampler's next sample */
 
 /* All of a must-stop node's power gates, or false: one it cannot resolve leaves it unresolved. */
 static bool hv_soc_sleep_resolve_gates(const char *path, struct hv_soc_sleep_coproc_entry *e)
@@ -83,6 +84,9 @@ void hv_soc_sleep_init(void)
             hv_soc_sleep_unresolved |= BIT(i);
             printf("HV: soc sleep: %s is not resolved; it blocks\n", path);
         }
+        /* Logged so a first boot can check them against the Linux table. */
+        for (u32 g = 0; g < e->ngates; g++)
+            printf("HV: soc sleep: %s gate %u ps 0x%lx\n", path, g, (u64)e->psreg[g]);
     }
 
     /* The checks the Linux boot path makes before it offers an S2R mailbox, without writes. */
@@ -140,4 +144,24 @@ struct hv_soc_sleep_answer hv_soc_sleep_query(void)
         printf("HV: soc sleep query: reasons 0x%lx coprocs 0x%lx vcpus 0x%lx\n", (u64)a.reasons,
                (u64)a.coprocs, (u64)a.vcpus);
     return a;
+}
+
+/*
+ * From hv_guest_idle_wait(), before the core marks itself idle: during a standby epoch, one
+ * core runs the query at most once a second, and the query logs what changed (failure mode 10).
+ */
+void hv_soc_sleep_sample(void)
+{
+    if (!__atomic_load_n(&hv_soc_sleep_ready, __ATOMIC_ACQUIRE))
+        return;
+
+    u64 now = mrs(CNTPCT_EL0);
+    u64 next = __atomic_load_n(&hv_soc_sleep_next, __ATOMIC_RELAXED);
+
+    if (!hv_soc_sleep_sample_due(1, hv_standby_ctl(HV_STANDBY_CTL_QUERY) & 1, now, next))
+        return;
+    if (!__atomic_compare_exchange_n(&hv_soc_sleep_next, &next, now + mrs(CNTFRQ_EL0), false,
+                                     __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+        return;
+    hv_soc_sleep_query();
 }
