@@ -4,6 +4,7 @@
 #include "hv_s2r_cpu.h"
 #include "cpu_regs.h"
 #include "hv.h"
+#include "hv_s2r.h"
 #include "hv_soc_sleep.h"
 #include "hv_vcpu_snapshot.h"
 #include "hv_vgic.h"
