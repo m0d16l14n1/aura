@@ -329,9 +329,10 @@ void _cpu_reset_c(void *stack)
         return;
     }
 
-    if (!is_boot_cpu())
+    if (!is_boot_cpu()) {
+        smp_cycle_wake();
         smp_secondary_entry();
-    else if (smp_s2r_published())
+    } else if (smp_s2r_published())
         smp_s2r_return_to_os();
     else
         aura_main();

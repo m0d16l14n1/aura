@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: MIT
 """Suspend to RAM under a Windows guest: the opt-in and the register snapshot
-(src/hv/windows/hv_s2r.h, hv_vcpu_snapshot.h).
+(src/hv/windows/hv_s2r.h, hv_vcpu_snapshot.h), and one core's power cycle (hv_s2r_cpu.h).
 
 The decisions are compiled from the headers; the order and the hook are source rules, as they
 only run at EL2.  What the snapshot really brings back is proven on the machine, by the
-rehearsal that winsleep=2 turns on.  Nothing here touches hardware.
+rehearsals that winsleep=2 and winsleep=3 turn on.  Nothing here touches hardware.
 """
 
 from pathlib import Path
@@ -20,6 +20,7 @@ HARNESS = r"""
 #include <assert.h>
 #include <string.h>
 #include "hv_s2r.h"
+#include "hv_s2r_cpu.h"
 #include "hv_vcpu_snapshot.h"
 
 #define FPEN (3ULL << 20)
@@ -36,7 +37,8 @@ static void modes(void)
     assert(hv_s2r_parse_mode("") == HV_S2R_OFF);
     assert(hv_s2r_parse_mode("\n") == HV_S2R_OFF);
     assert(hv_s2r_parse_mode("0") == HV_S2R_OFF);
-    assert(hv_s2r_parse_mode("3") == HV_S2R_OFF);
+    assert(hv_s2r_parse_mode("3") == HV_S2R_CYCLE);
+    assert(hv_s2r_parse_mode("4") == HV_S2R_OFF);
     assert(hv_s2r_parse_mode("12") == HV_S2R_OFF);
     assert(hv_s2r_parse_mode("2 ") == HV_S2R_OFF);
     assert(hv_s2r_parse_mode("yes") == HV_S2R_OFF);
@@ -155,8 +157,35 @@ static void differences(void)
     assert(!strcmp(hv_vcpu_reg_name(HV_VCPU_DIFF_SHAPE + 1), "nothing"));
 }
 
+static void power_cycle(void)
+{
+    /* every core in turn, whatever the gaps; the same one again only if it is alone */
+    assert(hv_s2r_cpu_next(0, -1) == -1);
+    assert(hv_s2r_cpu_next(0x3fe, -1) == 1);
+    assert(hv_s2r_cpu_next(0x3fe, 1) == 2);
+    assert(hv_s2r_cpu_next(0x3fe, 9) == 1);
+    assert(hv_s2r_cpu_next(0x202, 1) == 9);
+    assert(hv_s2r_cpu_next(0x10, 4) == 4);
+    assert(hv_s2r_cpu_next(1ULL << 63, 63) == 63);
+
+    /* the wait ends on every way out, and on no step on the way there */
+    for (unsigned int i = HV_S2R_CPU_IDLE; i <= HV_S2R_CPU_MMU_ON; i++)
+        assert(!hv_s2r_cpu_settled(i));
+    assert(hv_s2r_cpu_settled(HV_S2R_CPU_REFUSED));
+    assert(hv_s2r_cpu_settled(HV_S2R_CPU_ABORTED));
+    assert(hv_s2r_cpu_settled(HV_S2R_CPU_AWAKE));
+
+    /* T8142's cores, and nothing written for an MPIDR that is not one */
+    assert(hv_s2r_cpu_debug_base(0x80000000) == 0x210010000ULL);
+    assert(hv_s2r_cpu_debug_base(0x80000005) == 0x210510000ULL);
+    assert(hv_s2r_cpu_debug_base(0x80010103) == 0x211310000ULL);
+    assert(!hv_s2r_cpu_debug_base(0x6));
+    assert(!hv_s2r_cpu_debug_base(0x20000));
+}
+
 int main(void)
 {
+    power_cycle();
     modes();
     features();
     refusals();
@@ -274,3 +303,58 @@ def test_hook_is_gated_and_outside_the_idle_window():
     wait = body(exc, "void hv_guest_idle_wait(void)")
     assert wait.count("hv_s2r_idle();") == 1
     assert wait.index("hv_s2r_idle();") < wait.index("__atomic_or_fetch(&hv_cpus_idle_el2")
+
+
+def test_power_cycle_order():
+    """hv_s2r_cpu.h: what must come before what on the way down and back."""
+    src = no_comments((WIN / "hv_s2r_cpu.c").read_text())
+
+    # way down: memory first (5, 6), the stop request, the sources, and only then the enables;
+    # `state` last, as the boot core acts on it
+    down = body(src, "static u64 s2r_cpu_down(")
+    steps = ["dc_civac_range((void *)sp", "dc_civac_range(c, sizeof(*c));", "smp_cycle_stop_self(",
+             "msr(CNTP_CTL_EL0", "C1_6_POWER_DOWN", "msr(SYS_IMP_APL_PMCR0, 0);", "ED_EDLAR",
+             "ED_EDPRCR", "DEEP_SLEEP_ENABLE", "HV_S2R_CPU_DOWN", "cpu_wfi_stateless();"]
+    at = [down.index(s) for s in steps]
+    assert at == sorted(at)
+
+    # way back: nothing but the kept registers and the stack before the MMU is on
+    wake = body(src, "static void s2r_cpu_wake(")
+    steps = ["msr(DAIF", "msr(MAIR_EL1", "msr(TCR_EL1", "msr(TTBR0_EL1", "msr(TTBR1_EL1",
+             "tlbi alle2", "msr(SCTLR_EL1", "hv_s2r_ctx_resume("]
+    at = [wake.index(s) for s in steps]
+    assert at == sorted(at)
+    assert "printf" not in wake and "state" not in wake
+
+    # then the hypervisor's registers before the guest's, and both compared
+    cycle = body(src, "static void s2r_cpu_cycle(")
+    steps = ["__atomic_compare_exchange_n(&c->state", "hv_vcpu_snapshot_save(&c->guest)",
+             "s2r_el2_save(&c->el2)", "hv_s2r_ctx_call(", "hv_vcpu_snapshot_restore_host(",
+             "s2r_el2_restore(", "hv_vcpu_snapshot_restore_guest(", "s2r_el2_diff(",
+             "hv_vcpu_snapshot_diff(", "HV_S2R_CPU_AWAKE", "smp_send_ipi(smp_id());"]
+    at = [cycle.index(s) for s in steps]
+    assert at == sorted(at)
+
+    # the boot core arms the way back before it asks, and starts the core again on every path
+    boot = body(src, "static void s2r_cpu_power_cycle(")
+    assert boot.index("smp_cycle_arm(") < boot.index("HV_S2R_CPU_REQUEST);")
+    assert boot.index("&c->cancel, 1") < boot.index("smp_cycle_restart(cpu);")
+    lost = boot[boot.index("did not come back"):]
+    assert "smp_cycle_disarm" not in lost[:lost.index("return;")]
+
+
+def test_power_cycle_is_its_own_opt_in():
+    s2r = no_comments((WIN / "hv_s2r.c").read_text())
+    init = body(s2r, "void hv_s2r_init(void)")
+    assert re.search(r"if \(hv_s2r_mode >= HV_S2R_CYCLE\)\s*hv_s2r_cpu_init\(\);", init)
+    src = no_comments((WIN / "hv_s2r_cpu.c").read_text())
+    assert src.count("&s2r_cpu_on, true") == 1
+    idle = body(src, "void hv_s2r_cpu_idle(")
+    assert idle.index("&s2r_cpu_on") < idle.index("return;") < idle.index("smp_id()")
+
+    # a core that was not armed goes the usual way
+    smp = no_comments((REPO / "src/smp.c").read_text())
+    wake = body(smp, "void smp_cycle_wake(void)")
+    assert wake.index("if (!smp_cycle[i].fn)") < wake.index("msr(TPIDR_EL2")
+    startup = no_comments((REPO / "src/startup.c").read_text())
+    assert re.search(r"smp_cycle_wake\(\);\s*smp_secondary_entry\(\);", startup)

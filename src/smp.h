@@ -66,6 +66,21 @@ void smp_s2r_return_to_os(void) __attribute__((noreturn));
 void smp_set_wfe_mode(bool new_mode);
 void smp_send_ipi(int cpu);
 
+/*
+ * Power one running secondary off and on again without its spin-table entry noticing (T8142): the
+ * core keeps its work in memory and comes back into fn(arg), on the stack given here, with EL2's
+ * exceptions set up and the MMU off.  The boot core arms, waits, restarts and disarms; the core
+ * itself stops.  fn does not return.
+ */
+bool smp_cycle_arm(int cpu, void *stack_top, void (*fn)(void *arg), void *arg);
+void smp_cycle_disarm(int cpu);
+void smp_cycle_stop_self(int cpu);
+u64 smp_cycle_status(int cpu);
+bool smp_cycle_is_off(int cpu);
+void smp_cycle_restart(int cpu);
+/* From the reset path, before smp_secondary_entry(): returns if this core was not armed. */
+void smp_cycle_wake(void);
+
 static inline int smp_id(void)
 {
     if (in_el3())

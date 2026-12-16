@@ -2829,6 +2829,13 @@ static void hv_prepare_secondary_stack(int cpu)
     hv_secondary_stacks[cpu] = stack;
 }
 
+/* Where a secondary's EL2 stack in the guest begins. */
+u64 hv_secondary_stack_top(int cpu)
+{
+    return hv_secondary_stacks[cpu] ? (u64)hv_secondary_stacks[cpu] + HV_SECONDARY_STACK_SIZE
+                                    : (u64)smp_secondary_stack(cpu) + SECONDARY_STACK_SIZE;
+}
+
 static void hv_enter_secondary(void *entry, u64 regs[4])
 {
     u8 *stack = hv_secondary_stacks[smp_id()];
@@ -2891,8 +2898,7 @@ int hv_start_secondary(int cpu, void *entry, u64 regs[4])
 
     hv_prepare_secondary_stack(cpu);
     printf("HV: Entering guest secondary %d at %p (EL2 stack %p)\n", cpu, entry,
-           hv_secondary_stacks[cpu] ? hv_secondary_stacks[cpu] + HV_SECONDARY_STACK_SIZE
-                                    : smp_secondary_stack(cpu) + SECONDARY_STACK_SIZE);
+           (void *)hv_secondary_stack_top(cpu));
     memcpy(hv_secondary_regs[cpu], regs, sizeof(hv_secondary_regs[cpu]));
     hv_started_cpus[cpu] = true;
     __atomic_or_fetch(&hv_cpus_in_guest, BIT(cpu), __ATOMIC_ACQUIRE);

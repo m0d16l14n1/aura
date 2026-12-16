@@ -7,6 +7,7 @@
 #include "hv_s2r.h"
 #include "hv.h"
 #include "hv_platform.h"
+#include "hv_s2r_cpu.h"
 #include "hv_vcpu_snapshot.h"
 #include "malloc.h"
 #include "smp.h"
@@ -52,7 +53,10 @@ void hv_s2r_init(void)
     }
     memset(hv_s2r_rehearsals, 0, size);
     __atomic_store_n(&hv_s2r_rehearsing, true, __ATOMIC_RELEASE);
-    printf("HV: s2r: register rehearsal on during standby (winsleep=2); the SoC does not sleep\n");
+    printf("HV: s2r: register rehearsal on during standby (winsleep=%d); the SoC does not sleep\n",
+           hv_s2r_mode);
+    if (hv_s2r_mode >= HV_S2R_CYCLE)
+        hv_s2r_cpu_init();
 }
 
 /* Failure mode 5. */
@@ -76,8 +80,10 @@ void hv_s2r_idle(void)
 
     struct hv_s2r_rehearsal *r = &hv_s2r_rehearsals[smp_id()];
     u64 now = mrs(CNTPCT_EL0);
+    bool standby = hv_standby_ctl(HV_STANDBY_CTL_QUERY) & 1;
 
-    if (!hv_s2r_rehearsal_due(1, hv_standby_ctl(HV_STANDBY_CTL_QUERY) & 1, now, r->next))
+    hv_s2r_cpu_idle(standby, __atomic_load_n(&hv_s2r_cpus_ok, __ATOMIC_RELAXED));
+    if (!hv_s2r_rehearsal_due(1, standby, now, r->next))
         return;
     r->next = now + mrs(CNTFRQ_EL0);
 
@@ -108,4 +114,5 @@ void hv_s2r_epoch_end(void)
     printf("HV: s2r: epoch rehearsals ok %u on cpus 0x%lx, refused %u (last reason %u)%s\n", ok,
            cpus, refused, __atomic_load_n(&hv_s2r_last_refusal, __ATOMIC_RELAXED),
            __atomic_load_n(&hv_s2r_rehearsing, __ATOMIC_RELAXED) ? "" : ", stopped by a failure");
+    hv_s2r_cpu_epoch_end();
 }

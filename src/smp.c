@@ -1001,6 +1001,85 @@ static int smp_start_cpu(int index, const struct cpu_info *cpu)
     return i >= 2000 ? -1 : 0;
 }
 
+/* Read with the MMU off in smp_cycle_wake(), written by the boot core only. */
+static struct {
+    void (*fn)(void *arg);
+    void *arg;
+} smp_cycle[MAX_CPUS] SMP_SHARED;
+
+static u64 smp_cycle_start_base(int cpu)
+{
+    return cpu_start_base + cpu_info[cpu].die * pmgr_die_stride();
+}
+
+bool smp_cycle_arm(int cpu, void *stack_top, void (*fn)(void *arg), void *arg)
+{
+    bool mate = false;
+
+    if (chip_id != T8142 || !smp_cpu_valid(cpu) || cpu == boot_cpu_idx || !smp_is_alive(cpu))
+        return false;
+    /* The last core of a cluster takes the registers below with it. */
+    for (int i = 0; i < MAX_CPUS; i++)
+        if (i != cpu && smp_cpu_valid(i) && cpu_info[i].die == cpu_info[cpu].die &&
+            cpu_info[i].cluster == cpu_info[cpu].cluster && (i == boot_cpu_idx || smp_is_alive(i)))
+            mate = true;
+    if (!mate)
+        return false;
+
+    smp_reset_stacks[cpu].stack = (u64)stack_top;
+    smp_cycle[cpu].arg = arg;
+    sysop("dsb sy");
+    smp_cycle[cpu].fn = fn;
+    sysop("dsb sy");
+    return true;
+}
+
+void smp_cycle_disarm(int cpu)
+{
+    smp_cycle[cpu].fn = NULL;
+    sysop("dsb sy");
+    smp_reset_stacks[cpu].stack = secondary_stack_top(cpu);
+    sysop("dsb sy");
+}
+
+void smp_cycle_stop_self(int cpu)
+{
+    write32(smp_cycle_start_base(cpu) + 0x0, cpu_start_bit(cpu, &cpu_info[cpu]));
+    sysop("dsb sy");
+}
+
+u64 smp_cycle_status(int cpu)
+{
+    return read64(cpu_info[cpu].impl_reg + 0x100);
+}
+
+bool smp_cycle_is_off(int cpu)
+{
+    return !(smp_cycle_status(cpu) & 0xff);
+}
+
+void smp_cycle_restart(int cpu)
+{
+    sysop("dsb sy");
+    write32(smp_cycle_start_base(cpu) + 0x4, cpu_start_bit(cpu, &cpu_info[cpu]));
+    write32(smp_cycle_start_base(cpu) + 0x8 + 4 * cpu_info[cpu].cluster, BIT(cpu_info[cpu].core));
+    sysop("dsb sy");
+}
+
+void smp_cycle_wake(void)
+{
+    u64 mpidr = mrs(MPIDR_EL1) & 0xFFFFFF;
+
+    for (int i = 0; i < MAX_CPUS; i++) {
+        if (smp_reset_stacks[i].mpidr != mpidr)
+            continue;
+        if (!smp_cycle[i].fn)
+            return;
+        msr(TPIDR_EL2, i);
+        smp_cycle[i].fn(smp_cycle[i].arg);
+    }
+}
+
 static int smp_stop_cpu(int index, const struct cpu_info *cpu, bool deep_sleep)
 {
     int i;
