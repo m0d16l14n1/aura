@@ -1208,6 +1208,23 @@ bool smp_cycle_is_off(int cpu)
     return !(smp_cycle_status(cpu) & 0xff);
 }
 
+/* T8142's power manager: a power-state word per core, the first cluster's six and then the second's,
+ * with the state it is in at bits 7:4, and one word per cluster. */
+#define T8142_PS_CORE(cluster, core) (0x30 * (cluster) + 8 * (core))
+#define T8142_CLUSTER_CTL            0x80000
+
+bool smp_cycle_pmgr_off(int cpu)
+{
+    u64 pmgr = smp_cycle_start_base(cpu) - CPU_START_OFF_T8112;
+
+    return !(read32(pmgr + T8142_PS_CORE(cpu_info[cpu].cluster, cpu_info[cpu].core)) & 0xf0);
+}
+
+u32 smp_cycle_cluster_word(int cluster)
+{
+    return read32(cpu_start_base - CPU_START_OFF_T8112 + T8142_CLUSTER_CTL + 4 * cluster);
+}
+
 void smp_cycle_restart(int cpu)
 {
     sysop("dsb sy");

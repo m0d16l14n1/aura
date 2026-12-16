@@ -251,6 +251,8 @@ void hv_soc_sleep_init(void);
 int hv_soc_sleep_supported(void);
 struct hv_soc_sleep_answer hv_soc_sleep_query(void);
 void hv_soc_sleep_sample(void);
+/* The nearest guest timer deadline recorded by the cores in mask, in the host counter. */
+unsigned long long hv_soc_sleep_nearest_deadline(unsigned long long mask);
 void hv_soc_sleep_epoch_end(void);
 
 #endif

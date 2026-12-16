@@ -12,6 +12,9 @@
  *               and checks that all came back.  The SoC never sleeps.
  *   winsleep=3  and each core that passed that also loses power for real and comes back, one at
  *               a time (hv_s2r_cpu.h).  The SoC never sleeps.
+ *   winsleep=4  and, once each core did that, all of them but the boot core lose power together
+ *               and come back, which is the state a sleep is committed from.  The SoC never
+ *               sleeps.
  *
  * Nothing here commits a sleep yet; hv_soc_sleep_query() says so (HV_SOC_SLEEP_NO_COMMIT).
  *
@@ -41,12 +44,13 @@ enum hv_s2r_mode {
     HV_S2R_STANDBY = 1,
     HV_S2R_REHEARSE = 2,
     HV_S2R_CYCLE = 3,
+    HV_S2R_FREEZE = 4,
 };
 
 /* The value of winsleep=, ended by the string's or the line's end (failure mode 1). */
 static inline enum hv_s2r_mode hv_s2r_parse_mode(const char *val)
 {
-    if (val[0] < '1' || val[0] > '3' || (val[1] != '\0' && val[1] != '\n'))
+    if (val[0] < '1' || val[0] > '4' || (val[1] != '\0' && val[1] != '\n'))
         return HV_S2R_OFF;
     return (enum hv_s2r_mode)(val[0] - '0');
 }

@@ -77,6 +77,9 @@ void smp_cycle_disarm(int cpu);
 void smp_cycle_stop_self(int cpu);
 u64 smp_cycle_status(int cpu);
 bool smp_cycle_is_off(int cpu);
+/* The power manager's own words, which answer with the core's whole cluster off too. */
+bool smp_cycle_pmgr_off(int cpu);
+u32 smp_cycle_cluster_word(int cluster);
 void smp_cycle_restart(int cpu);
 /* From the reset path, before smp_secondary_entry(): returns if this core was not armed. */
 void smp_cycle_wake(void);
