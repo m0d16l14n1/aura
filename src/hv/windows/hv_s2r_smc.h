@@ -3,7 +3,8 @@
  * The SMC's part of a sleep of the SoC under Windows: the warning and the commit's notices on the
  * way down, the notices back after the wake.  Follows the Linux SMC driver's last stop and wake for
  * the M5 (drivers/mfd/macsmc.c, apple_smc_last_stop() and apple_smc_sleep_wake() with
- * apple_smc_t8142_hw; GPL-2.0-only OR MIT).  Nothing in aura calls this yet.
+ * apple_smc_t8142_hw; GPL-2.0-only OR MIT).  Nothing in aura calls this yet.  The gaps and the pmVC
+ * values are the M5's: only the T8142 path may call it until another SoC's are checked.
  *
  * The SMC keeps running through the sleep, on the session Windows's SMC driver opened.  Windows is
  * frozen for all of this and never learns that the SoC slept, so both halves are sent from here,
@@ -11,10 +12,17 @@
  *
  *     hv_s2r_smc_prepare()    may refuse; the SMC is sent nothing
  *       the SEP's sleep request, the other coprocessors' stops: no refusal after this point
- *     hv_s2r_smc_stop()       slpw, 40 ms, pmVC = 0x101, to 192 ms, slpa, 1 ms, AP idle, 1 ms
+ *     hv_s2r_smc_stop()       slpw, 40 ms, pmVC = 0x101, 152 ms, slpa, 1 ms, AP idle, 1 ms
  *       hv_s2r_t8142.h / hv_s2r_t8142_commit.h: the domains, the commit
  *   -- sleep, wake --
  *     hv_s2r_smc_wake()       AP on, MBSE and MBSW read, waka, 15 ms, pmVC = 0x100
+ *
+ * Each gap starts at the answer of the command before it, as in Linux.  Linux also reads MSLD (the
+ * lid) after the wake, for its display; that is the guest's to read, so it is not read here.
+ * Two choices differ from Linux: pmVC is taken back after the wake whenever it went out, answered
+ * or not (Linux only when answered, though it notes the request may have landed either way), and
+ * wake() waits for an answer still owed before it sends more (Linux lets it fail the next
+ * command's id check).
  *
  * Ways this can go wrong, and what each part does about it:
  *
@@ -33,14 +41,18 @@
  *     never reaches the guest.  It is counted (@events, @last_event).  After a sleep the guest
  *     re-reads its state instead of relying on events; @mbsw says what woke it.
  *  5. A system endpoint waits for its answer (syslog, ioreport) and the SMC does not go idle.
- *     Those are answered as the guest's RTKit would; anything else is counted (@foreign).
+ *     Those are answered as the guest's RTKit would, ahead of anything else, when the inbox takes
+ *     them (held meanwhile, up to HV_S2R_SMC_OWED, never waited for); anything else is counted
+ *     (@foreign).
  *  6. A dead SMC holds the boot core.  Each command waits at most HV_S2R_SMC_REPLY_US, for a free
  *     inbox and its answer together; the first one unanswered leaves out the rest of that half, as
  *     Linux does.  stop() as a whole stays within HV_S2R_SMC_STOP_MAX_US.
  *  7. An answer given up on arrives after the wake and matches one of the guest's 4-bit ids.
  *     wake() first waits (bounded) for any answer still owed; if one stays missing, @late is set,
  *     @wake_failed names the step it belongs to, nothing more goes to the SMC, and the caller has
- *     the guest's driver start its session over.
+ *     the guest's driver start its session over.  The SMC may then still be warned (@warned) and
+ *     hold pmVC (@pmvc_sent): the caller passes both on, and the guest's driver sends waka and
+ *     pmVC = 0x100 on its new session.
  *  8. The idle notice was sent and the wake half is not: every later SMC command fails.  wake()
  *     sends the AP on notice whenever stop() sent (or tried) the idle notice, and waka (and pmVC
  *     back) whenever slpw went out.  It does nothing when stop() sent nothing.
@@ -72,6 +84,7 @@
 /* Linux allows 5 s per command; one of those would outlast the commit's 5 s watchdog. */
 #define HV_S2R_SMC_REPLY_US 100000
 #define HV_S2R_SMC_POLL_US  100
+#define HV_S2R_SMC_OWED     4 /* answers to syslog/ioreport the inbox has not taken yet */
 /* slpw + pmVC + slpa + the idle notice, each to its full wait, and the gaps. */
 #define HV_S2R_SMC_STOP_MAX_US                                                                     \
     (HV_S2R_SMC_WARN_US + HV_S2R_SMC_ARM_US + HV_S2R_SMC_IDLE_US + 4 * HV_S2R_SMC_REPLY_US)
@@ -126,6 +139,13 @@ struct hv_s2r_smc {
     bool pending;
     uint8_t pending_id;
     uint64_t answer; /* the last answer taken */
+
+    /* answers owed to the SMC's system endpoints, sent first whenever the inbox takes one */
+    struct {
+        uint64_t msg;
+        uint32_t ep;
+    } owed[HV_S2R_SMC_OWED];
+    uint32_t owed_n;
 
     /* results */
     enum hv_s2r_smc_step stop_failed, wake_failed;
