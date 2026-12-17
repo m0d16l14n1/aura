@@ -93,6 +93,18 @@
  *       - the commit checks the session again with every other core stopped, and refuses
  *         rather than stop one that changed since (hv_s2r_pmp.h 1-6);
  *       - with winpmp off aura never touches the PMP, and its words decide as anyone's.
+ * 14. The external display coprocessors (DISPEXT0/1) are the guest's to stop using, and aura's
+ *     to stop: the guest's external display driver votes once it holds a port, and the commit
+ *     stops the firmware and lowers the words (hv_s2r_soc.h 24).  Until then the words are on
+ *     and would block every sleep.  They are passed (aura_stops) only while the guest has given
+ *     its devices up (every role the ADT has voted, the two ports' included), and only for a
+ *     port the commit lowers (hv_s2r_soc_dispext_ports()).  Its risks:
+ *       - an allowance from a guest that does not count the ports' votes would let the commit
+ *         stop a firmware in use: the guest's gate counts every role whose node the ADT has;
+ *       - a port whose ASC or CPU word is not where the ADT has it is not passed: its words
+ *         block as before;
+ *       - the commit lowers the port with every other core stopped, and refuses if its CPU
+ *         word stays on.
  *
  * Kept free of other aura headers so the host tests can compile it alone.
  */
@@ -120,6 +132,12 @@
 #define HV_SOC_SLEEP_EL2_USER         (1ULL << 9)  /* aura itself still drives a device */
 #define HV_SOC_SLEEP_NO_COMMIT        (1ULL << 10) /* this build cannot commit a sleep */
 #define HV_SOC_SLEEP_REASONS          0x7ffULL
+
+/*
+ * Failure mode 14: the address of an entry's @i-th resolved power word.  0, or -1 for an entry
+ * the ADT did not resolve or a word it does not have.
+ */
+int hv_soc_sleep_gate_word(unsigned int coproc, unsigned int i, unsigned long long *out);
 
 /* The table hv_soc_sleep.c resolves from the ADT, by node name, in this order. */
 enum hv_soc_sleep_coproc {

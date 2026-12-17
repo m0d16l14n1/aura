@@ -113,11 +113,11 @@
  * 21. The SEP, which has to be told to sleep and woken by a message (hv_s2r_sep.h).  What
  *     refuses is looked at first on the way down and backed off from (HV_S2R_SOC_SEP): no Touch
  *     ID set up by aura, a message waiting, its DART not as set up.  It is told after the last
- *     step that can refuse, the AIC's, and before the first that lowers anything: if a message
- *     came in between, or it does not go down, the AIC and the PMU are given back and there is
- *     no sleep.  One that was told and did not go down is given up until a reboot, and so is
- *     one that does not wake: no Touch ID, no further sleep (HV_S2R_SOC_FAIL_SEP).  Windows
- *     runs on either way.
+ *     step that can refuse, and before the first that lowers anything but the external
+ *     displays (24): if a message came in between, or it does not go down, the displays' words,
+ *     the AIC and the PMU are given back and there is no sleep.  One that was told and did not
+ *     go down is given up until a reboot, and so is one that does not wake: no Touch ID, no
+ *     further sleep (HV_S2R_SOC_FAIL_SEP).  Windows runs on either way.
  * 22. The SSD's coprocessor (ANS), whose controller, queues and RTKit session are the guest
  *     storage driver's (hv_s2r_ans.h).  Its registers say whether the driver shut the
  *     controller down for a sleep, whatever the guest's vote says: looked at with the MTP and
@@ -136,6 +136,18 @@
  *     clock is judged, under one deadline; one that does not come back is given up until a
  *     reboot (the camera with it) and is not a failure of the sleep.  A PMP aura never
  *     touched (winpmp off) is not looked at: the query's power words decide.
+ * 24. The external display coprocessors, DISPEXT0/1, whose ports are the guest's external display
+ *     driver's (hv_s2r_t8142_dispext.h).  The guest votes for a sleep only once it holds a
+ *     port, so the commit stops the firmware and lowers the port's words, as the Linux driver
+ *     does, right before the SEP is told (the Linux order: displays, then the enclave).  A CPU
+ *     word that stays on refuses: the words are given back with the AIC and the PMU, and the
+ *     sleep backs off (HV_S2R_SOC_DISPEXT).  The firmware stays stopped either way, so a
+ *     refusal here or at the SEP costs the port until a reboot, as a sleep does: the guest's
+ *     driver finds its run bit clear when it takes its vote back.  The words come back before
+ *     hv_s2r_t8142_finish() on the way back, before any core runs the guest; one that does not
+ *     is a domain that did not come back (HV_S2R_SOC_FAIL_DOMAIN).  A port whose ASC or CPU
+ *     word is not where the ADT has it is not lowered, and the query keeps blocking on it
+ *     (hv_soc_sleep.h 14); it does not keep winsleep=5 off.
  *
  * Kept free of other aura headers so the host tests can compile it alone.
  */
@@ -170,6 +182,7 @@ enum hv_s2r_soc_verdict {
     HV_S2R_SOC_SEP,           /* the SEP cannot be told to sleep, or did not go down (21) */
     HV_S2R_SOC_ANS,           /* the SSD's controller is not shut down for a sleep (22) */
     HV_S2R_SOC_PMP,           /* aura's PMP session cannot be stopped for one (23) */
+    HV_S2R_SOC_DISPEXT,       /* an external display's CPU domain did not go off (24) */
     HV_S2R_SOC_VERDICTS,
 };
 
@@ -327,6 +340,8 @@ void hv_s2r_soc_init(void);
 int hv_s2r_soc_can_commit(void);
 /* HV_STANDBY_CTL_SOC_ALLOW and _REVOKE; the epoch's end revokes too. */
 unsigned long long hv_s2r_soc_allow(int allow);
+/* 24: the external display ports the commit lowers, bit n for dcpext<n>; 0 while it cannot. */
+unsigned int hv_s2r_soc_dispext_ports(void);
 int hv_s2r_soc_allowed(void);
 /* 18: AURASTBY op 7, x2 = the buffer (0 takes it back); 0 refused, else hv_s2r_smc_word(). */
 unsigned long long hv_s2r_soc_smc_buffer(unsigned long long pa);

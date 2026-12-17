@@ -20,6 +20,7 @@
 #include "hv_s2r_smc.h"
 #include "hv_s2r_t8142.h"
 #include "hv_s2r_t8142_commit.h"
+#include "hv_s2r_t8142_dispext.h"
 #include "hv_s2r_t8142_pcie.h"
 #include "hv_sep_j804.h"
 #include "hv_soc_sleep.h"
@@ -67,6 +68,7 @@ struct s2r_soc {
     enum hv_s2r_ans_check ans_refused;
     struct hv_s2r_pmp pmp; /* 23 */
     enum hv_s2r_pmp_check pmp_refused;
+    struct hv_s2r_t8142_dispext x; /* 24 */
 } ALIGNED(128);
 
 static struct s2r_soc *soc;
@@ -80,6 +82,7 @@ static u64 soc_not_before;
 static u32 soc_sleeps, soc_verdict, soc_failure;
 static u64 soc_generation; /* 16 */
 static u64 soc_boot_tag;   /* 17 */
+static u32 soc_dispext_ports; /* 24: the external display ports the commit may lower */
 static u32 soc_tries[HV_S2R_SOC_VERDICTS];
 static struct hv_s2r_soc_soon soc_soon; /* 5 */
 
@@ -478,6 +481,39 @@ static bool soc_smc_init(void)
     return true;
 }
 
+/*
+ * 24: a port is lowered only with its ASC where the ADT has it, and its CPU word the one the
+ * query reads for it (hv_soc_sleep.h 12).
+ */
+static void soc_dispext_init(void)
+{
+    static const unsigned int coproc[HV_S2R_T8142_DISPEXT_PORTS] = {
+        HV_SOC_SLEEP_COPROC_DCPEXT0,
+        HV_SOC_SLEEP_COPROC_DCPEXT1,
+    };
+
+    soc_dispext_ports = 0;
+    for (unsigned int j = 0; j < HV_S2R_T8142_DISPEXT_PORTS; j++) {
+        unsigned long long word = 0;
+        u64 want = hv_s2r_t8142_dispext_cpu_word(j);
+
+        if (!soc_windows_ok(&hv_s2r_t8142_dispext_windows[j], 1, "dispext"))
+            continue;
+        if (hv_soc_sleep_gate_word(coproc[j], 0, &word) || word != want) {
+            printf("HV: s2r: soc: dcpext%u's CPU word is 0x%llx, not 0x%lx; it is not lowered\n", j,
+                   word, want);
+            continue;
+        }
+        soc_dispext_ports |= BIT(j);
+    }
+    printf("HV: s2r: soc: external display ports the commit lowers: 0x%x\n", soc_dispext_ports);
+}
+
+unsigned int hv_s2r_soc_dispext_ports(void)
+{
+    return hv_s2r_soc_can_commit() ? soc_dispext_ports : 0;
+}
+
 void hv_s2r_soc_init(void)
 {
     if (chip_id != T8142) {
@@ -490,6 +526,7 @@ void hv_s2r_soc_init(void)
         printf("HV: s2r: soc: winsleep=5 stays off\n");
         return;
     }
+    soc_dispext_init(); /* 24: a port that is not this machine's is only left out */
     if (!soc_aic_layout()) {
         printf("HV: s2r: soc: the AIC is not laid out as the save expects; winsleep=5 stays off\n");
         return;
@@ -680,10 +717,19 @@ static u64 s2r_soc_down(void *arg)
         hv_s2r_t8142_finish(&s->c, io);
         return 0;
     }
+    /* 24: the external displays, as the Linux driver lowers them before the enclave's stop */
+    if (hv_s2r_t8142_dispext_down(&s->x, io, soc_dispext_ports)) {
+        hv_s2r_t8142_dispext_back(&s->x, io);
+        hv_s2r_aic_restore(&s->aic, io);
+        hv_s2r_t8142_finish(&s->c, io);
+        s->refused = HV_S2R_SOC_DISPEXT;
+        return 0;
+    }
     /* 21: the last step that can call the sleep off */
     bool sep_lost;
 
     if (!hv_sep_soc_stop(&sep_lost)) {
+        hv_s2r_t8142_dispext_back(&s->x, io); /* 24 */
         hv_s2r_aic_restore(&s->aic, io);
         hv_s2r_t8142_finish(&s->c, io);
         s->refused = HV_S2R_SOC_SEP;
@@ -767,6 +813,7 @@ static void s2r_soc_up(void *arg)
     /* 20: under the watchdog, as the Linux driver's devices come after the SoC's own steps */
     a.mtp_lost = !hv_windows_mtp_soc_woke();
     a.sep_lost = !hv_sep_soc_woke(); /* 21 */
+    hv_s2r_t8142_dispext_back(&s->x, io); /* 24: before any core runs the guest */
     hv_s2r_t8142_finish(&s->c, io);
     s->after = soc_mark();
 
@@ -780,7 +827,7 @@ static void s2r_soc_up(void *arg)
     hv_pmp_t8142_sleep_woke(&s->pmp);
 
     a.cluster_late = s->s.cluster_late;
-    a.ps_late = s->s.ps_late;
+    a.ps_late = s->s.ps_late + s->x.late; /* 24 */
     a.cfg_lost = s->s.cfg_lost;
     a.pcie_late = s->p.late;
     a.rtc_ret = s->c.rtc_ret;
@@ -792,7 +839,8 @@ static bool soc_backs_off(enum hv_s2r_soc_verdict v)
 {
     return v == HV_S2R_SOC_PCIE || v == HV_S2R_SOC_PMU_BUSY || v == HV_S2R_SOC_NO_PMU ||
            v == HV_S2R_SOC_AIC || v == HV_S2R_SOC_SMC_BUSY || v == HV_S2R_SOC_MTP ||
-           v == HV_S2R_SOC_SEP || v == HV_S2R_SOC_ANS || v == HV_S2R_SOC_PMP;
+           v == HV_S2R_SOC_SEP || v == HV_S2R_SOC_ANS || v == HV_S2R_SOC_PMP ||
+           v == HV_S2R_SOC_DISPEXT;
 }
 
 static int soc_not(enum hv_s2r_soc_verdict v, u64 now)
@@ -845,6 +893,9 @@ int hv_s2r_soc_try(unsigned long long others, int proven)
         case HV_S2R_CPU_BOOT_REFUSED:
             return soc_not(HV_S2R_SOC_REFUSED, st.now);
         case HV_S2R_CPU_BOOT_NOT_DOWN:
+            if (soc->refused == HV_S2R_SOC_DISPEXT) /* 24 */
+                printf("HV: s2r: soc: dcpext CPU word stayed on (ports 0x%x stuck 0x%x)\n",
+                       soc_dispext_ports, soc->x.stuck);
             soc_fail(soc->failure); /* 21: nothing slept, but something was lost on the way */
             return soc_not(soc->refused, st.now);
         case HV_S2R_CPU_BOOT_DIFF:
@@ -863,6 +914,9 @@ int hv_s2r_soc_try(unsigned long long others, int proven)
     if (soc->smc.late || soc->smc.stop_failed || soc->smc.wake_failed)
         printf("HV: s2r: soc: SMC: stop step %u, wake step %u not answered%s; left to the guest\n",
                soc->smc.stop_failed, soc->smc.wake_failed, soc->smc.late ? ", late" : "");
+    if (soc->x.stopped | soc->x.wr_dis | soc->x.adma_stuck | soc->x.late)
+        printf("HV: s2r: soc: dcpext ports 0x%x stopped 0x%x wr-dis 0x%x adma stuck 0x%x late %u\n",
+               soc_dispext_ports, soc->x.stopped, soc->x.wr_dis, soc->x.adma_stuck, soc->x.late);
     if (soc_sleeps == 1)
         printf("HV: s2r: the SoC slept %lu ticks and came back whole (alarm %u s, flags 0x%x, "
                "AIC events %u)\n",

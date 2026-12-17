@@ -137,6 +137,16 @@ void hv_soc_sleep_init(void)
            hv_soc_sleep_boot_reasons, hv_soc_sleep_unresolved);
 }
 
+/* Failure mode 14: for the commit's check of its own table against this one. */
+int hv_soc_sleep_gate_word(unsigned int coproc, unsigned int i, unsigned long long *out)
+{
+    if (coproc >= HV_SOC_SLEEP_COPROC_FIRST_PROTOCOL || (hv_soc_sleep_unresolved & BIT(coproc)) ||
+        i >= hv_soc_sleep_table[coproc].ngates)
+        return -1;
+    *out = hv_soc_sleep_table[coproc].psreg[i];
+    return 0;
+}
+
 int hv_soc_sleep_supported(void)
 {
     return hv_soc_caps_get()->supports_soc_sleep_query &&
@@ -162,6 +172,14 @@ struct hv_soc_sleep_answer hv_soc_sleep_query(void)
         s.el2_user = hv_windows_mtp_holds_soc() || hv_fb_shadow_running();
         if (hv_pmp_t8142_sleep_stops())
             s.aura_stops |= BIT(HV_SOC_SLEEP_COPROC_PMP); /* 13 */
+        if (s.guest_allowed) { /* 14 */
+            unsigned int ports = hv_s2r_soc_dispext_ports();
+
+            if (ports & BIT(0))
+                s.aura_stops |= BIT(HV_SOC_SLEEP_COPROC_DCPEXT0);
+            if (ports & BIT(1))
+                s.aura_stops |= BIT(HV_SOC_SLEEP_COPROC_DCPEXT1);
+        }
         for (int i = 0; i < HV_SOC_SLEEP_COPROC_FIRST_PROTOCOL; i++) {
             const struct hv_soc_sleep_coproc_entry *e = &hv_soc_sleep_table[i];
 

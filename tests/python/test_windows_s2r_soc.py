@@ -433,7 +433,8 @@ def test_smc_refusals_back_off_and_numbers_stay():
         "HV_S2R_SOC_NO_PMU", "HV_S2R_SOC_AIC", "HV_S2R_SOC_REFUSED"]
     assert names[14:] == ["HV_S2R_SOC_SMC_NO_BUFFER", "HV_S2R_SOC_SMC_BUSY",
                           "HV_S2R_SOC_SMC_OWED", "HV_S2R_SOC_MTP", "HV_S2R_SOC_SEP",
-                          "HV_S2R_SOC_ANS", "HV_S2R_SOC_PMP", "HV_S2R_SOC_VERDICTS"]
+                          "HV_S2R_SOC_ANS", "HV_S2R_SOC_PMP", "HV_S2R_SOC_DISPEXT",
+                          "HV_S2R_SOC_VERDICTS"]
     fails = re.findall(r"(HV_S2R_SOC_[A-Z_]+)", body(h, "enum hv_s2r_soc_failure"))
     assert fails == ["HV_S2R_SOC_WHOLE"] + ["HV_S2R_SOC_FAIL_" + n for n in (
         "CLUSTER", "DOMAIN", "MEMORY", "PCIE", "FABRIC", "ALARM", "CLOCK", "REGS", "CPUS",
