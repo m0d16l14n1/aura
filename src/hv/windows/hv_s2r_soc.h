@@ -81,9 +81,12 @@
  *     the word for equality only.
  * 18. The SMC.  Its sleep warning and the commit's notices go out on the guest's own session
  *     (hv_s2r_smc.h), which needs the session's buffer: the guest's SMC driver gives it with
- *     AURASTBY op 7 (HV_STANDBY_CTL_SOC_SMC_BUFFER), checked against the SMC's SRAM window from
- *     the ADT.  No window or no mailbox in the ADT leaves winsleep=5 off; no buffer is a standing
- *     reason (HV_S2R_SOC_SMC_NO_BUFFER), a message in the mailbox one that backs off
+ *     AURASTBY op 7 (HV_STANDBY_CTL_SOC_SMC_BUFFER), checked against a window from the ADT: the
+ *     SMC nub's region-base and region-size: the SRAM, an absolute address, as aura's rtkit
+ *     already takes it on T8152 (no node's reg has it; every M5 boot prints it and where it
+ *     lies, since the public dumps zero it).  A window outside /arm-io's device ranges, or
+ *     no mailbox, leaves winsleep=5 off; no buffer is a standing reason
+ *     (HV_S2R_SOC_SMC_NO_BUFFER), a message in the mailbox one that backs off
  *     (HV_S2R_SOC_SMC_BUSY), both before anything is armed.  The warning goes out after every
  *     refusal and after the PMP, before the last watchdog, as the Linux driver's T8142 last stop
  *     does; the PMU's alarm counts from prepare()'s clock read, so its 0.6 s at most do not make

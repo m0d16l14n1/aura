@@ -142,36 +142,31 @@ static bool soc_smc_recv(void *ctx, uint64_t *msg0, uint32_t *ep)
     if (!asc_recv(ctx, &m))
         return false;
     *msg0 = m.msg0;
-    *ep = m.msg1;
+    *ep = m.msg1 & 0xff;
     return true;
 }
 
-/* @pa is 4-aligned (hv_s2r_smc_buffer_ok()); a short tail keeps the word's other bytes. */
+static u32 soc_smc_r32(u64 pa)
+{
+    return read32(pa);
+}
+
+static void soc_smc_w32(u64 pa, u32 val)
+{
+    write32(pa, val);
+}
+
+/* @pa is 4-aligned (hv_s2r_smc_buffer_ok()) */
 static void soc_smc_sram_write(void *ctx, uint64_t pa, const void *buf, size_t size)
 {
-    const u8 *b = buf;
-
     (void)ctx;
-    for (size_t i = 0; i < size; i += 4) {
-        u32 w = size - i < 4 ? read32(pa + i) : 0;
-
-        for (size_t j = 0; j < 4 && i + j < size; j++)
-            w = (w & ~(0xffU << (8 * j))) | (u32)b[i + j] << (8 * j);
-        write32(pa + i, w);
-    }
+    hv_s2r_smc_sram_out(pa, buf, size, soc_smc_r32, soc_smc_w32);
 }
 
 static void soc_smc_sram_read(void *ctx, uint64_t pa, void *buf, size_t size)
 {
-    u8 *b = buf;
-
     (void)ctx;
-    for (size_t i = 0; i < size; i += 4) {
-        u32 w = read32(pa + i);
-
-        for (size_t j = 0; j < 4 && i + j < size; j++)
-            b[i + j] = w >> (8 * j);
-    }
+    hv_s2r_smc_sram_in(pa, buf, size, soc_smc_r32);
 }
 
 static void soc_smc_udelay(void *ctx, uint32_t us)
@@ -236,35 +231,42 @@ static bool soc_aic_layout(void)
     return soc_cfg != NULL;
 }
 
-/* 18: inside one of /arm-io's ranges, which aura maps as device memory. */
-static bool soc_in_arm_io(u64 base, u64 size)
+/*
+ * 18: the SMC nub's region-base and region-size, and where they lie against /arm-io's ranges.
+ * That they are the SMC's SRAM is not settled (hv_s2r_smc.h, 2): only a window aura maps as
+ * device memory is taken, and every M5 boot says which it was.
+ */
+static enum hv_s2r_smc_window soc_smc_window(u64 *base, u64 *size)
 {
-    u32 r[6 * 16];
-    int node = adt_path_offset(adt, "/arm-io");
-    int len = node < 0 ? -1 : adt_getprop_copy(adt, node, "ranges", r, sizeof(r));
+    int nub = adt_path_offset(adt, "/arm-io/smc/iop-smc-nub");
+    int io = adt_path_offset(adt, "/arm-io");
+    u32 len = 0;
+    const u32 *ranges = io < 0 ? NULL : adt_getprop(adt, io, "ranges", &len);
+    bool have = nub >= 0 && ADT_GETPROP(adt, nub, "region-base", base) >= 0 &&
+                ADT_GETPROP(adt, nub, "region-size", size) >= 0;
+    enum hv_s2r_smc_window w =
+        have ? hv_s2r_smc_window(ranges, ranges ? len : 0, *base, *size) : HV_S2R_SMC_WINDOW_NONE;
+    static const char *const says[] = {
+        [HV_S2R_SMC_WINDOW_NONE] = "in no /arm-io range",
+        [HV_S2R_SMC_WINDOW_DEVICE] = "inside /arm-io's device ranges",
+        [HV_S2R_SMC_WINDOW_BUS] = "a bus address of /arm-io's, not taken",
+    };
 
-    for (int i = 0; len > 0 && i + 6 <= len / 4; i += 6) {
-        u64 p = r[i + 2] | (u64)r[i + 3] << 32;
-        u64 n = r[i + 4] | (u64)r[i + 5] << 32;
-
-        if (base >= p && base - p <= n && size <= n - (base - p))
-            return true;
-    }
-    return false;
+    if (!have)
+        printf("HV: s2r: soc: SMC nub: no region-base or region-size\n");
+    else
+        printf("HV: s2r: soc: SMC nub: region-base 0x%lx region-size 0x%lx: %s\n", *base, *size,
+               says[w]);
+    return have ? w : HV_S2R_SMC_WINDOW_NONE;
 }
 
 /* 18 */
 static bool soc_smc_init(void)
 {
-    int node = adt_path_offset(adt, "/arm-io/smc/iop-smc-nub");
     u64 base = 0, size = 0;
 
-    if (node < 0 || ADT_GETPROP(adt, node, "region-base", &base) < 0 ||
-        ADT_GETPROP(adt, node, "region-size", &size) < 0 || !base || !size || base + size < base ||
-        !soc_in_arm_io(base, size)) {
-        printf("HV: s2r: soc: no SMC SRAM window in the ADT (0x%lx+0x%lx)\n", base, size);
+    if (soc_smc_window(&base, &size) != HV_S2R_SMC_WINDOW_DEVICE)
         return false;
-    }
     soc_smc_asc = asc_init("/arm-io/smc");
     if (!soc_smc_asc) {
         printf("HV: s2r: soc: no SMC mailbox in the ADT\n");
@@ -274,7 +276,6 @@ static bool soc_smc_init(void)
     soc_smc_base = base;
     soc_smc_size = size;
     __atomic_store_n(&soc_smc_ready, true, __ATOMIC_RELEASE);
-    printf("HV: s2r: soc: SMC SRAM window 0x%lx+0x%lx\n", base, size);
     return true;
 }
 
@@ -333,7 +334,8 @@ int hv_s2r_soc_allowed(void)
 /* 18: AURASTBY op 7 */
 unsigned long long hv_s2r_soc_smc_buffer(unsigned long long pa)
 {
-    if (!__atomic_load_n(&soc_smc_ready, __ATOMIC_ACQUIRE))
+    if (!__atomic_load_n(&soc_ready, __ATOMIC_ACQUIRE) ||
+        !__atomic_load_n(&soc_smc_ready, __ATOMIC_ACQUIRE))
         return 0;
     if (pa && !hv_s2r_smc_buffer_ok(soc_smc_base, soc_smc_size, pa)) {
         __atomic_store_n(&soc_smc_shmem, 0, __ATOMIC_RELEASE);
@@ -345,7 +347,7 @@ unsigned long long hv_s2r_soc_smc_buffer(unsigned long long pa)
 
 void hv_s2r_soc_tag_init(void)
 {
-    u64 seed = 0;
+    u64 seed = 0, smc_base = 0, smc_size = 0;
     u32 len = 0;
     int node = adt_path_offset(adt, "/chosen");
     const u8 *p = node < 0 ? NULL : adt_getprop(adt, node, "random-seed", &len);
@@ -354,6 +356,8 @@ void hv_s2r_soc_tag_init(void)
         memcpy(&seed, p, sizeof(seed));
     __atomic_store_n(&soc_boot_tag, hv_s2r_soc_boot_tag(seed, mrs(CNTPCT_EL0)), __ATOMIC_RELEASE);
     printf("HV: s2r: soc: boot tag set (%s seed)\n", p && len >= sizeof(seed) ? "ADT" : "no");
+    /* 18: what the SMC nub's region says, on every M5 boot (winsleep=5 says it again) */
+    soc_smc_window(&smc_base, &smc_size);
 }
 
 unsigned long long hv_s2r_soc_generation(void)
