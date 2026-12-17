@@ -32,6 +32,100 @@ static struct hv_soc_sleep_state quiet(void)
     return s;
 }
 
+/* Failure mode 12: a J815-shaped PMGR table (ids and parents as its ADT lists them; words are
+ * the PS offsets the Linux T8142 table reads, GFX's in its own block). */
+struct fake_dev { unsigned short id; int virt; unsigned long long ps; unsigned short p0, p1; };
+static const struct fake_dev fake_j815[] = {
+    {0x193, 1, 0, 0xb7, 0},          /* DCP0-V */
+    {0xb7, 0, 0x10000, 0x4f, 0},     /* DISP_CPU */
+    {0x4f, 0, 0x318, 0x3e, 0},       /* DISP_FE: never reached */
+    {0x196, 1, 0, 0x71, 0},          /* DISPEXT0-V */
+    {0x71, 0, 0x428, 0x6f, 0},       /* DISPEXT0_CPU */
+    {0x197, 1, 0, 0x63, 0},          /* DISPEXT1-V */
+    {0x63, 0, 0x3b8, 0x61, 0},       /* DISPEXT1_CPU */
+    {0x205, 1, 0, 0x202, 0},         /* GFX-ASC */
+    {0x202, 0, 0x2000110, 0x201, 0}, /* GFX */
+    {0x9f, 0, 0x598, 0, 0},          /* PMP */
+    {0xa0, 0, 0x5a0, 0, 0},          /* PMS_SRAM */
+    /* broken shapes */
+    {0x300, 1, 0, 0, 0},             /* virtual, no parent */
+    {0x301, 1, 0, 0x3ff, 0},         /* parent not in the table */
+    {0x302, 0, 0, 0, 0},             /* real, no word */
+    {0x303, 1, 0, 0x304, 0},         /* cycle */
+    {0x304, 1, 0, 0x303, 0},
+    {0x305, 1, 0, 0xb7, 0x306},      /* two branches, same real device */
+    {0x306, 1, 0, 0xb7, 0},
+    {0x307, 1, 0, 0x308, 0},         /* deep chain */
+    {0x308, 1, 0, 0x309, 0}, {0x309, 1, 0, 0x30a, 0}, {0x30a, 1, 0, 0x30b, 0},
+    {0x30b, 1, 0, 0x30c, 0}, {0x30c, 0, 0x777, 0, 0},
+    {0x30d, 1, 0, 0x30e, 0x30f},     /* a branch that fails fails the whole */
+    {0x30e, 0, 0x111, 0, 0}, {0x30f, 1, 0, 0, 0},
+};
+static unsigned int fake_last_die = 99;
+
+static int fake_lookup(void *ctx, unsigned int die, unsigned int id,
+                       struct hv_soc_sleep_gate_view *out)
+{
+    (void)ctx;
+    fake_last_die = die;
+    for (unsigned int i = 0; i < sizeof(fake_j815) / sizeof(fake_j815[0]); i++) {
+        if (fake_j815[i].id != id)
+            continue;
+        out->found = 1;
+        out->virt = fake_j815[i].virt;
+        out->psreg = fake_j815[i].ps;
+        out->parent[0] = fake_j815[i].p0;
+        out->parent[1] = fake_j815[i].p1;
+        return 0;
+    }
+    out->found = 0;
+    return 0;
+}
+
+static int words_of(unsigned int id, unsigned long long *w, unsigned int *n)
+{
+    *n = 0;
+    return hv_soc_sleep_gate_words(fake_lookup, NULL, 0, id, w, n);
+}
+
+static void gate_words_tests(void)
+{
+    unsigned long long w[HV_SOC_SLEEP_MAX_GATES];
+    unsigned int n;
+
+    /* the virtual gates resolve to the words the Linux table reads, and stop there */
+    assert(words_of(0x193, w, &n) == 0 && n == 1 && w[0] == 0x10000);
+    assert(words_of(0x196, w, &n) == 0 && n == 1 && w[0] == 0x428);
+    assert(words_of(0x197, w, &n) == 0 && n == 1 && w[0] == 0x3b8);
+    assert(words_of(0x205, w, &n) == 0 && n == 1 && w[0] == 0x2000110);
+    /* a real gate is its own word */
+    assert(words_of(0x9f, w, &n) == 0 && n == 1 && w[0] == 0x598);
+    /* PMP's two gates accumulate */
+    n = 0;
+    assert(hv_soc_sleep_gate_words(fake_lookup, NULL, 0, 0x9f, w, &n) == 0);
+    assert(hv_soc_sleep_gate_words(fake_lookup, NULL, 0, 0xa0, w, &n) == 0);
+    assert(n == 2 && w[0] == 0x598 && w[1] == 0x5a0);
+    /* broken shapes never resolve */
+    assert(words_of(0x300, w, &n) < 0);
+    assert(words_of(0x301, w, &n) < 0);
+    assert(words_of(0x302, w, &n) < 0);
+    assert(words_of(0x303, w, &n) < 0);
+    assert(words_of(0x3ff, w, &n) < 0);
+    assert(words_of(0, w, &n) < 0);
+    assert(words_of(0x307, w, &n) < 0);
+    assert(words_of(0x30d, w, &n) < 0);
+    /* two branches to one device: one word */
+    assert(words_of(0x305, w, &n) == 0 && n == 1 && w[0] == 0x10000);
+    /* full: refused, not truncated */
+    n = HV_SOC_SLEEP_MAX_GATES;
+    for (unsigned int i = 0; i < n; i++)
+        w[i] = 0x1000 + i;
+    assert(hv_soc_sleep_gate_words(fake_lookup, NULL, 0, 0x193, w, &n) < 0);
+    /* the entry's die is the one looked up */
+    n = 0;
+    assert(hv_soc_sleep_gate_words(fake_lookup, NULL, 1, 0x193, w, &n) == 0 && fake_last_die == 1);
+}
+
 int main(void)
 {
     struct hv_soc_sleep_state s;
@@ -193,6 +287,7 @@ int main(void)
         assert(hv_soc_sleep_headroom_bucket(now + g, now, 999) == HV_SOC_SLEEP_HEADROOM_NONE);
     }
     assert(HV_SOC_SLEEP_HEADROOM_AWAKE == HV_SOC_SLEEP_HEADROOM_COUNT - 1);
+    gate_words_tests();
     puts("ok");
     return 0;
 }
@@ -303,6 +398,12 @@ def test_table_comes_from_the_adt_in_header_order():
     assert not re.search(r"0x[0-9a-fA-F]{6,}", no_comments(c))
     init = no_comments(body(c, "void hv_soc_sleep_init(void)"))
     assert "pmgr_adt_gate(" in c and '"power-gates"' in c
+    # failure mode 12: virtual gates go through the tested walk, never refused or skipped
+    resolve = no_comments(body(c, "static bool hv_soc_sleep_resolve_gates("))
+    assert "hv_soc_sleep_gate_words(hv_soc_sleep_pmgr_lookup" in resolve
+    assert "gate.virt ||" not in resolve
+    lookup = no_comments(body(c, "static int hv_soc_sleep_pmgr_lookup("))
+    assert "pmgr_device_gate(die, id" in lookup
     assert "smp_resets_would_return_here()" in init
 
 

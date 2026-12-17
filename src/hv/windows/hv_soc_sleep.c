@@ -53,9 +53,28 @@ static u64 hv_soc_sleep_next; /* CNTPCT of the idle-path sampler's next sample *
 static unsigned long long hv_soc_sleep_deadline[MAX_CPUS];
 static u32 hv_soc_sleep_headroom[HV_SOC_SLEEP_HEADROOM_COUNT];
 
-/* All of a must-stop node's power gates, or false: one it cannot resolve leaves it unresolved. */
+/* hv_soc_sleep_gate_words()'s view of the ADT's PMGR table (failure mode 12). */
+static int hv_soc_sleep_pmgr_lookup(void *ctx, unsigned int die, unsigned int id,
+                                    struct hv_soc_sleep_gate_view *out)
+{
+    struct pmgr_gate gate;
+
+    (void)ctx;
+    if (pmgr_device_gate(die, id, &gate) < 0)
+        return -1;
+    out->found = gate.found;
+    out->virt = gate.virt;
+    out->psreg = gate.psreg;
+    out->parent[0] = gate.parent[0];
+    out->parent[1] = gate.parent[1];
+    return 0;
+}
+
+/* All of a must-stop node's power words, or false: one it cannot resolve leaves it unresolved. */
 static bool hv_soc_sleep_resolve_gates(const char *path, struct hv_soc_sleep_coproc_entry *e)
 {
+    unsigned long long words[HV_SOC_SLEEP_MAX_GATES];
+    unsigned int n = 0;
     int node = adt_path_offset(adt, path);
     u32 len = 0;
 
@@ -65,12 +84,18 @@ static bool hv_soc_sleep_resolve_gates(const char *path, struct hv_soc_sleep_cop
     for (u32 i = 0; i < len / 4; i++) {
         struct pmgr_gate gate;
 
-        if (pmgr_adt_gate(path, "power-gates", i, &gate) < 0 || !gate.found || gate.virt ||
-            !gate.psreg)
+        if (pmgr_adt_gate(path, "power-gates", i, &gate) < 0 || !gate.found)
             return false;
-        e->psreg[i] = gate.psreg;
+        if (hv_soc_sleep_gate_words(hv_soc_sleep_pmgr_lookup, NULL, gate.die, gate.id, words, &n) <
+            0)
+            return false;
+        if (gate.virt)
+            printf("HV: soc sleep: %s gate %u is virtual (%.16s), its real parents count\n", path,
+                   i, gate.name);
     }
-    e->ngates = len / 4;
+    for (u32 i = 0; i < n; i++)
+        e->psreg[i] = words[i];
+    e->ngates = n;
     return true;
 }
 

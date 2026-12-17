@@ -65,6 +65,22 @@
  *         awake has its own bucket, so it is never counted as headroom;
  *       - only this core's own registers are read, at EL2, in the same counter domain as
  *         hv_guest_timer_counter(); no other core's registers are touched.
+ * 12. A node's power gate can be a virtual PMGR device with no power word of its own: on the
+ *     J815 all of dcp, dcpext0, dcpext1 and gfx-asc list one.  Refusing those left the four
+ *     entries unresolved, so the query could never clear.  The word that tells whether such a
+ *     coprocessor is down is its first real ancestor's (DISP_CPU, DISPEXT0_CPU, DISPEXT1_CPU,
+ *     GFX, the ones the Linux T8142 table reads).  hv_soc_sleep_gate_words() follows parents
+ *     through virtual devices only, and its own risks are:
+ *       - a virtual device with no parent, or a parent not in the PMGR table, has no word:
+ *         the entry stays unresolved, never "off";
+ *       - a real device without a power word is not skipped: unresolved;
+ *       - a cycle among virtual devices, or a chain past HV_SOC_SLEEP_GATE_DEPTH, stops the
+ *         walk: unresolved;
+ *       - two branches reaching the same real device count it once;
+ *       - more words than HV_SOC_SLEEP_MAX_GATES: unresolved, not truncated;
+ *       - the walk stops at the first real device on each branch: a real device's own parents
+ *         (DISP_FE, DISP_SYS, fabric) are not required off, as in the Linux table;
+ *       - parents are looked up on the entry's own die.
  *
  * Kept free of other aura headers so the host tests can compile it alone.
  */
@@ -121,6 +137,64 @@ enum hv_soc_sleep_coproc {
 static inline int hv_soc_sleep_ps_off(unsigned int ps_word)
 {
     return ((ps_word >> HV_SOC_SLEEP_PS_ACTUAL_SHIFT) & HV_SOC_SLEEP_PS_ACTUAL_MASK) == 0;
+}
+
+/* Failure mode 12: how many virtual devices a gate may pass through to a real one. */
+#define HV_SOC_SLEEP_GATE_DEPTH 4
+
+/* One PMGR device, as hv_soc_sleep.c's lookup reports it from the ADT. */
+struct hv_soc_sleep_gate_view {
+    int found;                /* the id is a device of the PMGR table */
+    int virt;                 /* virtual: no power word of its own */
+    unsigned long long psreg; /* its power word, 0 if none */
+    unsigned short parent[2]; /* parent device ids, 0 for none */
+};
+
+typedef int (*hv_soc_sleep_gate_lookup)(void *ctx, unsigned int die, unsigned int id,
+                                        struct hv_soc_sleep_gate_view *out);
+
+static inline int hv_soc_sleep_gate_add(unsigned long long *words, unsigned int *n,
+                                        unsigned long long word)
+{
+    for (unsigned int i = 0; i < *n; i++)
+        if (words[i] == word)
+            return 0;
+    if (*n >= HV_SOC_SLEEP_MAX_GATES)
+        return -1;
+    words[(*n)++] = word;
+    return 0;
+}
+
+static inline int hv_soc_sleep_gate_walk(hv_soc_sleep_gate_lookup lookup, void *ctx,
+                                         unsigned int die, unsigned int id, unsigned int depth,
+                                         unsigned long long *words, unsigned int *n)
+{
+    struct hv_soc_sleep_gate_view v = {0};
+    int parents = 0;
+
+    if (!id || depth > HV_SOC_SLEEP_GATE_DEPTH || lookup(ctx, die, id, &v) < 0 || !v.found)
+        return -1;
+    if (!v.virt)
+        return v.psreg ? hv_soc_sleep_gate_add(words, n, v.psreg) : -1;
+    for (int i = 0; i < 2; i++) {
+        if (!v.parent[i])
+            continue;
+        parents++;
+        if (hv_soc_sleep_gate_walk(lookup, ctx, die, v.parent[i], depth + 1, words, n) < 0)
+            return -1;
+    }
+    return parents ? 0 : -1;
+}
+
+/*
+ * The power words one ADT gate entry (die, device id) stands for, added to words[0..*n) without
+ * duplicates.  0, or -1 when any part does not resolve; on -1 the entry must block.
+ */
+static inline int hv_soc_sleep_gate_words(hv_soc_sleep_gate_lookup lookup, void *ctx,
+                                          unsigned int die, unsigned int id,
+                                          unsigned long long *words, unsigned int *n)
+{
+    return hv_soc_sleep_gate_walk(lookup, ctx, die, id, 0, words, n);
 }
 
 /* Everything one answer is made from. */
