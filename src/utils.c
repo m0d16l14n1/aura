@@ -297,9 +297,13 @@ void flush_and_reboot(void)
         goto park;
     }
     /* A guest that drove ANS itself (T8142 winhib=1): its controller holds the cache, not aura. */
-    if (!hv_guest_nvme_reset_close() && !guest_restart_here()) {
-        printf("Guest NVMe controller shutdown not confirmed: not resetting. Parking. Holding "
-               "power to exit is a hard reset: the guest's last writes may be lost\n");
+    if (!hv_guest_nvme_reset_close()) {
+        if (guest_restart_here())
+            printf("Guest NVMe controller shutdown not confirmed: parking until the restart's "
+                   "backstop watchdog resets the Mac. The guest's last writes may be lost\n");
+        else
+            printf("Guest NVMe controller shutdown not confirmed: not resetting. Parking. Holding "
+                   "power to exit is a hard reset: the guest's last writes may be lost\n");
         goto park;
     }
 #if defined(ESP_STAGE2)

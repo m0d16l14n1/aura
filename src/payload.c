@@ -677,7 +677,7 @@ int payload_run(void)
          * where ANS does not start again once it is handed on. What follows goes to USB0.
          */
         u8 last_exit;
-        if (!pmu_read_win_note(&last_exit))
+        if (!pmu_take_win_note(&last_exit))
             printf("Payload: winmu: the last Windows session's exit reached step 0x%x\n",
                    last_exit);
         winmu_log_save_at_handoff();
