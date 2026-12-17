@@ -82,10 +82,10 @@
  * 18. The SMC.  Its sleep warning and the commit's notices go out on the guest's own session
  *     (hv_s2r_smc.h), which needs the session's buffer: the guest's SMC driver gives it with
  *     AURASTBY op 7 (HV_STANDBY_CTL_SOC_SMC_BUFFER), checked against a window from the ADT: the
- *     SMC nub's region-base and region-size: the SRAM, an absolute address, as aura's rtkit
- *     already takes it on T8152 (no node's reg has it; every M5 boot prints it and where it
- *     lies, since the public dumps zero it).  A window outside /arm-io's device ranges, or
- *     no mailbox, leaves winsleep=5 off; no buffer is a standing reason
+ *     SMC nub's region-base and region-size: the SRAM, taken as an absolute address as aura's
+ *     rtkit already takes it on T8152 (inferred: no node's reg has it; every M5 boot prints it
+ *     and where it lies, since the public dumps zero it).  A window outside /arm-io's device
+ *     ranges, or no mailbox, leaves winsleep=5 off; no buffer is a standing reason
  *     (HV_S2R_SOC_SMC_NO_BUFFER), a message in the mailbox one that backs off
  *     (HV_S2R_SOC_SMC_BUSY), both before anything is armed.  The warning goes out after every
  *     refusal and after the PMP, before the last watchdog, as the Linux driver's T8142 last stop
@@ -93,6 +93,14 @@
  *     the wake late.  The wake half runs right after woke(), under the watchdog, and op 7's
  *     answer then tells the guest what it left (a late answer, waka or pmVC not sent): that is
  *     the guest's to finish on its session, and not a failure of the sleep.
+ * 19. The SoC sleeps again before the guest finished the last wake's SMC steps.  aura keeps the
+ *     allowance across a sleep, and the guest's SMC driver reads op 7 only at its next command,
+ *     so a second sleep could send slpw and pmVC 0x101 to an SMC still waiting for waka or
+ *     0x100, or take a late answer meant for the guest: an order the Linux driver never uses.
+ *     A wake whose word owes anything (HV_S2R_SMC_WORD_OWED) holds every later sleep, a
+ *     standing reason (HV_S2R_SOC_SMC_OWED), until op 7 takes a buffer again.  The driver takes
+ *     the allowance back before that op (16), and gives it again only after its steps, so the
+ *     latch is never needed past it.  A buffer refused, or a 0 (the driver going), leaves it.
  *
  * Kept free of other aura headers so the host tests can compile it alone.
  */
@@ -122,6 +130,7 @@ enum hv_s2r_soc_verdict {
     HV_S2R_SOC_REFUSED,       /* the boot core's own registers cannot be saved */
     HV_S2R_SOC_SMC_NO_BUFFER, /* the guest's SMC driver gave no buffer (18) */
     HV_S2R_SOC_SMC_BUSY,      /* a message waits in the SMC's mailbox (18) */
+    HV_S2R_SOC_SMC_OWED,      /* the guest has not taken the last wake's SMC steps (19) */
     HV_S2R_SOC_VERDICTS,
 };
 
@@ -153,6 +162,7 @@ struct hv_s2r_soc_state {
     unsigned long long not_before; /* the back-off's end, same counter (7) */
     int pcie_ready;                /* hv_s2r_t8142_pcie_ready() (7) */
     int smc_buffer;                /* the guest gave the SMC's session buffer (18) */
+    int smc_owed;                  /* the last wake left the guest SMC steps (19) */
 };
 
 /* The query's x0 with nothing in the way: HV_SOC_SLEEP_VALID alone (hv_soc_sleep.h). */
@@ -170,6 +180,8 @@ static inline enum hv_s2r_soc_verdict hv_s2r_soc_decide(const struct hv_s2r_soc_
         return HV_S2R_SOC_NOT_ALLOWED;
     if (!s->smc_buffer)
         return HV_S2R_SOC_SMC_NO_BUFFER;
+    if (s->smc_owed)
+        return HV_S2R_SOC_SMC_OWED;
     if (s->reasons != HV_S2R_SOC_QUERY_CLEAR)
         return HV_S2R_SOC_BLOCKED;
     if (!s->alarm)

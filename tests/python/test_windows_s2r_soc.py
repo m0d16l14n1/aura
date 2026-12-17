@@ -50,10 +50,20 @@ static void gates(void)
     s = clear(); s.not_before = 1001; assert(hv_s2r_soc_decide(&s) == HV_S2R_SOC_BACKOFF);
     s = clear(); s.pcie_ready = 0;   assert(hv_s2r_soc_decide(&s) == HV_S2R_SOC_PCIE);
     s = clear(); s.smc_buffer = 0;   assert(hv_s2r_soc_decide(&s) == HV_S2R_SOC_SMC_NO_BUFFER);
+    s = clear(); s.smc_owed = 1;     assert(hv_s2r_soc_decide(&s) == HV_S2R_SOC_SMC_OWED);
 
     /* 18: no buffer is a standing reason, below the guest's own allowance */
     s = clear(); s.smc_buffer = 0; s.allowed = 0;
     assert(hv_s2r_soc_decide(&s) == HV_S2R_SOC_NOT_ALLOWED);
+
+    /* 19: the guest's SMC steps are a standing reason too, below its allowance; with no buffer
+     * at all, that is the reason given */
+    s = clear(); s.smc_owed = 1; s.allowed = 0;
+    assert(hv_s2r_soc_decide(&s) == HV_S2R_SOC_NOT_ALLOWED);
+    s = clear(); s.smc_owed = 1; s.smc_buffer = 0;
+    assert(hv_s2r_soc_decide(&s) == HV_S2R_SOC_SMC_NO_BUFFER);
+    s = clear(); s.smc_owed = 1; s.reasons = 0;
+    assert(hv_s2r_soc_decide(&s) == HV_S2R_SOC_SMC_OWED);
 
     /* 3: any reason at all, or an answer without VALID (a firmware without the query) */
     for (int bit = 0; bit < 63; bit++) {
@@ -397,7 +407,35 @@ def test_smc_refusals_back_off_and_numbers_stay():
         "HV_S2R_SOC_PENDING", "HV_S2R_SOC_BACKOFF", "HV_S2R_SOC_PCIE", "HV_S2R_SOC_PMU_BUSY",
         "HV_S2R_SOC_NO_PMU", "HV_S2R_SOC_AIC", "HV_S2R_SOC_REFUSED"]
     assert names[14:] == ["HV_S2R_SOC_SMC_NO_BUFFER", "HV_S2R_SOC_SMC_BUSY",
-                          "HV_S2R_SOC_VERDICTS"]
+                          "HV_S2R_SOC_SMC_OWED", "HV_S2R_SOC_VERDICTS"]
     soc = no_comments((WIN / "hv_s2r_soc.c").read_text())
     backs = body(soc, "static bool soc_backs_off(enum hv_s2r_soc_verdict v)")
     assert "HV_S2R_SOC_SMC_BUSY" in backs and "SMC_NO_BUFFER" not in backs
+    assert "SMC_OWED" not in backs
+
+
+def test_smc_steps_owed_hold_the_next_sleep():
+    """19: a wake whose op 7 word names steps the guest must finish (a late answer, waka or
+    pmVC 0x100 not sent) holds every later sleep until op 7 takes a buffer again.  The latch is
+    set in the way back, before any core runs the guest, and never cleared there; only an
+    accepted, non-zero buffer clears it, not a refused one and not a deregistration (0)."""
+    soc = no_comments((WIN / "hv_s2r_soc.c").read_text())
+    assert re.search(r"static bool soc_smc_owed;", soc)
+    up = body(soc, "static void s2r_soc_up(void *arg)")
+    set_ = re.search(r"if \(\w+ & HV_S2R_SMC_WORD_OWED\)\s*"
+                     r"__atomic_store_n\(&soc_smc_owed, true, __ATOMIC_RELEASE\);", up)
+    assert set_, "the wake sets the latch from the word"
+    assert up.count("soc_smc_owed") == 1
+    in_order(up, ["hv_s2r_smc_word(", "soc_smc_owed", "soc_smc_last", "hv_s2r_t8142_finish("])
+    buf = body(soc, "unsigned long long hv_s2r_soc_smc_buffer(unsigned long long pa)")
+    clear = re.search(r"if \(pa\)\s*__atomic_store_n\(&soc_smc_owed, false, __ATOMIC_RELEASE\);",
+                      buf)
+    assert clear and buf.count("soc_smc_owed") == 1
+    assert buf.index("hv_s2r_smc_buffer_ok(") < clear.start()
+    assert buf.index("soc_smc_owed") < buf.index("return __atomic_load_n(&soc_smc_last")
+    # nothing else clears it: not the epoch's end, not a revoke
+    assert soc.count("soc_smc_owed, false") == 1
+    try_ = body(soc, "int hv_s2r_soc_try(unsigned long long others, int proven)")
+    assert re.search(r"\.smc_owed = __atomic_load_n\(&soc_smc_owed, __ATOMIC_ACQUIRE\)", try_)
+    h = no_comments((WIN / "hv_s2r_soc.h").read_text())
+    assert "int smc_owed;" in body(h, "struct hv_s2r_soc_state")

@@ -428,6 +428,7 @@ static void dead(int step, int recovers)
     assert(s.waka_sent && s.pmvc_back_sent == s.pmvc_sent);
     word = hv_s2r_smc_word(&s, 1);
     assert(!(word & (HV_S2R_SMC_WORD_LATE | HV_S2R_SMC_WORD_WARNED | HV_S2R_SMC_WORD_PMVC)));
+    assert(!(word & HV_S2R_SMC_WORD_OWED));
     assert((word >> HV_S2R_SMC_WORD_STOP_FAILED & 15) == (uint64_t)step + 1);
     assert((word >> HV_S2R_SMC_WORD_WAKE_FAILED & 15) == 0);
 }
@@ -470,6 +471,9 @@ static void pure(void)
     assert((w & HV_S2R_SMC_WORD_WAKES) == 0xffffffffu);
     assert(w & HV_S2R_SMC_WORD_ACCEPTED && w & HV_S2R_SMC_WORD_LATE);
     assert(w & HV_S2R_SMC_WORD_WARNED && w & HV_S2R_SMC_WORD_PMVC);
+    /* 10: what the guest owes, and only that: the soc module holds the next sleep on it */
+    assert(HV_S2R_SMC_WORD_OWED ==
+           (HV_S2R_SMC_WORD_LATE | HV_S2R_SMC_WORD_WARNED | HV_S2R_SMC_WORD_PMVC));
     assert((w >> HV_S2R_SMC_WORD_STOP_FAILED & 15) == HV_S2R_SMC_STEP_IDLE);
     assert((w >> HV_S2R_SMC_WORD_WAKE_FAILED & 15) == HV_S2R_SMC_STEP_PMVC_BACK);
     assert((w >> HV_S2R_SMC_WORD_NEXT_ID & 15) == 0xf);
