@@ -29,7 +29,10 @@
  *     off and its own interrupts masked, where no guest code can run until it is done.
  *  5. A guest timer falls due in the sleep and Windows misses it.  The alarm is set for the
  *     nearest one, on the early side (hv_s2r_t8142_alarm_seconds()); with less than its minimum
- *     to go, there is no sleep.  With no timer at all it wakes hourly to look.
+ *     to go, there is no sleep.  With no timer at all it wakes hourly to look.  Such a timer
+ *     may be a driver's poll: the epoch's end prints how many tries were too soon and how far
+ *     the nearest and the farthest of those timers were (hv_s2r_soc_soon_note()), so a poll
+ *     shows as its period.
  *  6. An interrupt is pending for the boot core.  The last WFI would end at once with nothing to
  *     wake it later.  No sleep with ISR_EL1 non-zero.
  *  7. The PCIe block is half on, the PMU's bus has another user, or the AIC is not laid out as
@@ -193,6 +196,22 @@ static inline enum hv_s2r_soc_verdict hv_s2r_soc_decide(const struct hv_s2r_soc_
     if (!s->pcie_ready)
         return HV_S2R_SOC_PCIE;
     return HV_S2R_SOC_OK;
+}
+
+/* 5: the tries of an epoch a guest timer turned down, and how far that timer was. */
+struct hv_s2r_soc_soon {
+    unsigned int tries;
+    unsigned long long near_ms, far_ms;
+};
+
+static inline void hv_s2r_soc_soon_note(struct hv_s2r_soc_soon *n, unsigned long long ms)
+{
+    if (!n->tries || ms < n->near_ms)
+        n->near_ms = ms;
+    if (!n->tries || ms > n->far_ms)
+        n->far_ms = ms;
+    if (n->tries != ~0u)
+        n->tries++;
 }
 
 /* Milliseconds from @now to @deadline in a counter of @freq; 0 if it is due, and

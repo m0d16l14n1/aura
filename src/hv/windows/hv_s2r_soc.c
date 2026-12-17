@@ -71,6 +71,7 @@ static u32 soc_sleeps, soc_verdict, soc_failure;
 static u64 soc_generation; /* 16 */
 static u64 soc_boot_tag;   /* 17 */
 static u32 soc_tries[HV_S2R_SOC_VERDICTS];
+static struct hv_s2r_soc_soon soc_soon; /* 5 */
 
 /* 18: the SMC's mailbox and SRAM window from the ADT, the guest's session buffer from op 7 */
 static asc_dev_t *soc_smc_asc;
@@ -558,20 +559,23 @@ int hv_s2r_soc_try(unsigned long long others, int proven)
         .smc_buffer = __atomic_load_n(&soc_smc_shmem, __ATOMIC_ACQUIRE) != 0,
         .smc_owed = __atomic_load_n(&soc_smc_owed, __ATOMIC_ACQUIRE),
     };
+    u64 ms = HV_S2R_SOC_NO_DEADLINE;
 
     /* 4: read here, with every other core off and this one's interrupts masked */
     if (st.ready && !st.stopped && st.proven && st.allowed) {
         u64 deadline = hv_soc_sleep_nearest_deadline(others | BIT(boot_cpu_idx));
 
         st.reasons = hv_soc_sleep_query().reasons;
-        st.alarm =
-            hv_s2r_t8142_alarm_seconds(hv_s2r_soc_ms_left(deadline, st.now, mrs(CNTFRQ_EL0)));
+        ms = hv_s2r_soc_ms_left(deadline, st.now, mrs(CNTFRQ_EL0));
+        st.alarm = hv_s2r_t8142_alarm_seconds(ms);
         st.pending = mrs(ISR_EL1) != 0;
         st.pcie_ready = hv_s2r_t8142_pcie_ready(&soc_io);
     }
 
     enum hv_s2r_soc_verdict v = hv_s2r_soc_decide(&st);
 
+    if (v == HV_S2R_SOC_TOO_SOON)
+        hv_s2r_soc_soon_note(&soc_soon, ms);
     if (v != HV_S2R_SOC_OK)
         return soc_not(v, st.now);
 
@@ -626,7 +630,11 @@ void hv_s2r_soc_epoch_end(struct hv_s2r_report *r)
     if (soc_tries[HV_S2R_SOC_OK] || soc_verdict != HV_S2R_SOC_OK)
         printf("HV: s2r: soc: %u sleeps this epoch, last verdict %u, failure %u%s\n", soc_sleeps,
                soc_verdict, soc_failure, r->soc_stopped ? ", stopped" : "");
+    if (soc_soon.tries)
+        printf("HV: s2r: soc: too soon %u times this epoch, the nearest timer %lu to %lu ms away\n",
+               soc_soon.tries, (u64)soc_soon.near_ms, (u64)soc_soon.far_ms);
     soc_sleeps = 0;
     soc_verdict = HV_S2R_SOC_OK;
     memset(soc_tries, 0, sizeof(soc_tries));
+    memset(&soc_soon, 0, sizeof(soc_soon));
 }
