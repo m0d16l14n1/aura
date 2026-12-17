@@ -82,6 +82,8 @@
 
 #define MGMT_MSG_AP_PWR_STATE     0xb
 #define MGMT_MSG_AP_PWR_STATE_ACK 0xb
+/* Sent by some coprocessors once idle, argument 0; Linux only logs it. */
+#define MGMT_MSG_IDLE_NOTIFY 0xc
 
 #define MGMT_MSG_START_EP      5
 #define MGMT_MSG_START_EP_IDX  GENMASK(39, 32)
@@ -156,6 +158,7 @@ struct rtkit_dev {
     size_t pool_size, pool_used;
     struct rtkit_rejection rejection;
     struct rtkit_notification_counts notifications;
+    u32 ap_power_answers; /* AP power answers taken by the service (rtkit_get_ap_power()) */
 #endif
 };
 
@@ -750,12 +753,18 @@ static bool rtkit_windows_message(rtkit_dev_t *rtk, const struct asc_message *wi
     u32 type = FIELD_GET(MGMT_TYPE, msg.msg);
     switch (msg.ep) {
         case RTKIT_EP_MGMT:
-            if (type == MGMT_MSG_IOP_PWR_STATE_ACK)
+            if (type == MGMT_MSG_IOP_PWR_STATE_ACK) {
                 rtk->iop_power = FIELD_GET(MGMT_PWR_STATE, msg.msg);
-            else if (type == MGMT_MSG_AP_PWR_STATE_ACK)
+            } else if (type == MGMT_MSG_AP_PWR_STATE_ACK) {
                 rtk->ap_power = FIELD_GET(MGMT_PWR_STATE, msg.msg);
-            else
+                __atomic_add_fetch(&rtk->ap_power_answers, 1, __ATOMIC_RELEASE);
+            } else if (type == MGMT_MSG_IDLE_NOTIFY) {
+                /* After an AP idle (hv_s2r_mtp.h, 7): counted, never answered. */
+                if (rtk->notifications.idle_notify != UINT64_MAX)
+                    rtk->notifications.idle_notify++;
+            } else {
                 return false;
+            }
             return true;
         case RTKIT_EP_SYSLOG:
             if (type == MSG_BUFFER_REQUEST)
@@ -836,6 +845,19 @@ bool rtkit_send_quiet(rtkit_dev_t *rtk, u8 ep, u64 msg)
         return false;
     struct asc_message m = {.msg0 = msg, .msg1 = ep};
     return asc_send(rtk->asc, &m);
+}
+
+bool rtkit_send_ap_power_quiet(rtkit_dev_t *rtk, bool on)
+{
+    return rtkit_send_quiet(rtk, RTKIT_EP_MGMT,
+                            FIELD_PREP(MGMT_TYPE, MGMT_MSG_AP_PWR_STATE) |
+                                FIELD_PREP(MGMT_PWR_STATE, on ? RTKIT_POWER_ON : RTKIT_POWER_IDLE));
+}
+
+void rtkit_get_ap_power(const rtkit_dev_t *rtk, u32 *answers, u32 *state)
+{
+    *answers = __atomic_load_n(&rtk->ap_power_answers, __ATOMIC_ACQUIRE);
+    *state = rtk->ap_power;
 }
 
 static bool rtkit_windows_send(rtkit_dev_t *rtk, const struct asc_message *msg, u64 deadline)

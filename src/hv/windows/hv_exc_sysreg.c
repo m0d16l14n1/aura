@@ -1409,9 +1409,11 @@ bool hv_handle_aura_call(struct exc_info *ctx) {
     }
     if (ctx->regs[0] == HV_STANDBY_CTL_MAGIC) {
         ctx->regs[0] = hv_standby_ctl(ctx->regs[1]);
-        /* The one op that takes x2. */
+        /* The ops that take x2. */
         if (ctx->regs[1] == HV_STANDBY_CTL_SOC_SMC_BUFFER)
             ctx->regs[0] = hv_s2r_soc_smc_buffer(ctx->regs[2]);
+        if (ctx->regs[1] == HV_STANDBY_CTL_SOC_MTP_AP_POWER)
+            ctx->regs[0] = hv_windows_mtp_ap_power(ctx->regs[2]);
         /* The one op with more than x0 to say; the others leave x1 and x2 as they were. */
         if (ctx->regs[1] == HV_STANDBY_CTL_SOC_SLEEP_QUERY) {
             struct hv_soc_sleep_answer a = hv_soc_sleep_query();

@@ -11,5 +11,7 @@ void hv_windows_mtp_poll(void);
 void hv_windows_mtp_report(void);
 /* Whether aura itself services the MTP IOP (the guest's keyboard and trackpad). */
 bool hv_windows_mtp_active(void);
+/* AURASTBY op 8: the guest's wish for the MTP's AP power (hv_s2r_mtp.h); 0 when refused. */
+u64 hv_windows_mtp_ap_power(u64 want);
 
 #endif
