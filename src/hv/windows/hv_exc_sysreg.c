@@ -2,6 +2,7 @@
 
 #include "hv_exc_internal.h"
 #include "hv_psci_suspend.h"
+#include "hv_s2r.h"
 #include "hv_s2r_soc.h"
 #include "hv_soc_sleep.h"
 
