@@ -58,6 +58,7 @@ extern void aura_sha256(const void *data, size_t size, u8 digest[32]);
 #define SEP_SPI2_SIZE      0x4000UL
 
 #define J813_BOARD_ID 0x24
+#define J815_BOARD_ID 0x26
 
 /* Where each board's SEP and Mesa sensor are. The guest sees the J804 layout on all of them. */
 struct sep_hw {
@@ -99,6 +100,20 @@ static const struct sep_hw sep_hw_table[] = {
         .ps_spi_p = 0x380700390UL,
         .ps_spi2 = 0x380700440UL,
         .os_id_domain = "aurora-windows-j813-sep-os-id-v1",
+    },
+    {
+        /* J815 ADT: /arm-io/{sep,dart-sep,spi2/mesa,nub-gpio,gpio0,pmgr}; Linux t8142-j815.dts */
+        .chip = T8142,
+        .board = J815_BOARD_ID,
+        .name = "T8142",
+        .asc_mbox = 0x30A608000UL,
+        .t8110_dart = 0x308B80000UL,
+        .spi2 = 0x3A5108000UL,
+        .power_gpio = 0x3881F0090UL, /* NUB 0x3881F0000 + 36 * 4 */
+        .ready_gpio = 0x39A000320UL, /* AP 0x39A000000 + 200 * 4 */
+        .ps_spi_p = 0x380700390UL,
+        .ps_spi2 = 0x380700440UL,
+        .os_id_domain = "aurora-windows-j815-sep-os-id-v1",
     },
 };
 
