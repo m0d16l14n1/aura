@@ -42,9 +42,14 @@ enum hv_s2r_ans_check hv_s2r_ans_check(struct hv_s2r_ans *s, const struct hv_s2r
     if (io->faulted(io->ctx))
         return HV_S2R_ANS_FAULT;
 
+    hv_s2r_ans_arm(s);
+    return HV_S2R_ANS_OK;
+}
+
+void hv_s2r_ans_arm(struct hv_s2r_ans *s)
+{
     s->checked = true;
     s->stopped = false; /* 14: a new sleep; an earlier stop's mark must not skip this one's */
-    return HV_S2R_ANS_OK;
 }
 
 /* What the stop waits for, as the messages come in */
@@ -84,7 +89,9 @@ static void ans_pump(struct hv_s2r_ans *s, const struct hv_s2r_ans_io *io, struc
             w->iop_acked = true;
         } else if ((ep == HV_S2R_ANS_EP_SYSLOG && type == HV_S2R_ANS_SYSLOG_LOG) ||
                    (ep == HV_S2R_ANS_EP_IOREPORT &&
-                    (type == HV_S2R_ANS_IOREPORT_NOTE1 || type == HV_S2R_ANS_IOREPORT_NOTE2))) {
+                    (type == HV_S2R_ANS_IOREPORT_NOTE1 || type == HV_S2R_ANS_IOREPORT_NOTE2)) ||
+                   (io->oslog_echo && ep == HV_S2R_ANS_EP_OSLOG &&
+                    HV_S2R_ANS_OSLOG_TYPE(msg) == HV_S2R_ANS_OSLOG_LOG)) {
             ans_queue_echo(s, msg, ep);
         } else {
             s->other++; /* nobody's; an IOP state from before the request is not the answer */

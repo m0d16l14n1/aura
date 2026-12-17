@@ -139,7 +139,7 @@ static void m_recv_enable(void *ctx, bool on)
 static bool m_faulted(void *ctx) { (void)ctx; return fault_any; }
 static void m_delay(void *ctx, uint32_t us) { (void)ctx; now += us; }
 
-static const struct hv_s2r_ans_io io = {
+static struct hv_s2r_ans_io io = {
     .powered = m_powered,
     .nvme_r32 = m_nvme_r32,
     .cpu_r32 = m_cpu_r32,
@@ -159,6 +159,7 @@ static struct hv_s2r_ans s;
 static void reset(void)
 {
     memset(&s, 0, sizeof(s));
+    io.oslog_echo = false;
     cc = SHUT_CC;
     csts = SHUT_CSTS;
     control = RUNNING | 0x1;
@@ -351,7 +352,7 @@ int main(void)
     post(100, MSG(HV_S2R_ANS_SYSLOG_LOG, 0x42), HV_S2R_ANS_EP_SYSLOG);
     post(120, MSG(HV_S2R_ANS_IOREPORT_NOTE1, 0x1), HV_S2R_ANS_EP_IOREPORT);
     post(130, MSG(HV_S2R_ANS_IOREPORT_NOTE2, 0x2), HV_S2R_ANS_EP_IOREPORT);
-    post(140, 0x0200000000000123ull, 8);       /* OSLOG: no echo for ANS */
+    post(140, 0x0200000000000123ull, 8);       /* OSLOG counter: no echo unless asked */
     post(150, 0x1234ull, 0x20);                /* an app endpoint: nobody's */
     post(160, MSG(0x4, 0x3), HV_S2R_ANS_EP_IOREPORT); /* a sample: not a notification */
     hv_s2r_ans_stop(&s, &io);
@@ -362,6 +363,22 @@ int main(void)
         if (out[i].ep == HV_S2R_ANS_EP_SYSLOG)
             assert(out[i].m == MSG(HV_S2R_ANS_SYSLOG_LOG, 0x42)); /* echoed as it came */
     assert(s.echoed == 3 && s.other == 3 && s.seen == 8);
+    stopped_whole();
+
+    /* 7: with oslog_echo (Linux's T8142 default), an OSLOG counter is echoed as it came;
+     * a buffer request on the same endpoint is not a counter */
+    reset();
+    io.oslog_echo = true;
+    check_ok();
+    post(100, 0x0200000000000123ull, HV_S2R_ANS_EP_OSLOG);
+    post(110, 0x0100000000000456ull, HV_S2R_ANS_EP_OSLOG);
+    hv_s2r_ans_stop(&s, &io);
+    assert(s.stop_error == HV_S2R_ANS_STOP_OK);
+    assert(sent(HV_S2R_ANS_EP_OSLOG, 0) == 1);
+    for (int i = 0; i < out_n; i++)
+        if (out[i].ep == HV_S2R_ANS_EP_OSLOG)
+            assert(out[i].m == 0x0200000000000123ull && out[i].at < out[sent_at(HV_S2R_ANS_IOP_PWR)].at);
+    assert(s.echoed == 1 && s.other == 1);
     stopped_whole();
 
     /* 7, 8: an echo with no room waits its turn, in order, before the next request */

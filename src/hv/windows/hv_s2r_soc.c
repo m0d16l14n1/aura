@@ -280,6 +280,7 @@ static const struct hv_s2r_ans_io soc_ans_io = {
     .recv_enable = soc_ans_recv_enable,
     .faulted = soc_ans_faulted,
     .delay_us = soc_delay,
+    .oslog_echo = true, /* Linux's T8142 default (rtkit.c) */
 };
 
 /* 22: the windows hv_s2r_ans.c reads, from the ADT */

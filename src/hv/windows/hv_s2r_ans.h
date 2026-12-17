@@ -46,7 +46,9 @@
  *     go idle; the two power acknowledgments are read; anything else is counted (other) and
  *     dropped: with the controller shut down it is nobody's, and the guest's RTKit session does
  *     not survive the sleep (A3 in the survey: the driver starts again from a warm restart).
- *     The ANS driver in Linux turns no OSLOG echo on, so none is sent.
+ *     An OSLOG counter is echoed too where the caller asks (oslog_echo): Linux echoes them on
+ *     T8142 for every RTKit coprocessor but the GPU (rtkit.c, apple_rtkit_polled_rx()), since a
+ *     firmware with a counter left unechoed takes no AP power notice.
  *  8. No room to send, or no acknowledgment: every wait is bounded (HV_S2R_ANS_ROOM_US,
  *     HV_S2R_ANS_ACK_US, HV_S2R_ANS_DOWN_US), the first that runs out is noted (stop_error) and
  *     the rest still runs, as in Linux: from the first idle message only a real sleep brings it
@@ -100,6 +102,7 @@
 #define HV_S2R_ANS_EP_MGMT        0
 #define HV_S2R_ANS_EP_SYSLOG      2
 #define HV_S2R_ANS_EP_IOREPORT    4
+#define HV_S2R_ANS_EP_OSLOG        8
 #define HV_S2R_ANS_TYPE_SHIFT     52
 #define HV_S2R_ANS_TYPE(msg)      ((uint32_t)(((msg) >> HV_S2R_ANS_TYPE_SHIFT) & 0xff))
 #define HV_S2R_ANS_STATE(msg)     ((uint32_t)((msg) & 0xffff))
@@ -110,6 +113,8 @@
 #define HV_S2R_ANS_SYSLOG_LOG     5
 #define HV_S2R_ANS_IOREPORT_NOTE1 0x8
 #define HV_S2R_ANS_IOREPORT_NOTE2 0xc
+#define HV_S2R_ANS_OSLOG_TYPE(msg) ((uint32_t)((msg) >> 56))
+#define HV_S2R_ANS_OSLOG_LOG       2
 
 #define HV_S2R_ANS_POLL_US 10
 #define HV_S2R_ANS_ROOM_US 200000 /* Linux's 20000 polled steps of 10 us */
@@ -131,6 +136,7 @@ struct hv_s2r_ans_io {
     void (*recv_enable)(void *ctx, bool on);
     bool (*faulted)(void *ctx); /* an access since the caller began faulted */
     void (*delay_us)(void *ctx, uint32_t us);
+    bool oslog_echo; /* 7: echo OSLOG counters, as Linux does on T8142 */
 };
 
 enum hv_s2r_ans_check {
@@ -190,6 +196,11 @@ enum hv_s2r_ans_check hv_s2r_ans_check(struct hv_s2r_ans *s, const struct hv_s2r
                                        bool have);
 /* 7-13: after the last refusal, before the PCIe block goes down.  Never calls the sleep off. */
 void hv_s2r_ans_stop(struct hv_s2r_ans *s, const struct hv_s2r_ans_io *io);
+/*
+ * For a caller that checks its coprocessor itself (hv_s2r_pmp.c): marks the check as gone
+ * through, so the next stop runs (13), and clears an earlier stop's mark (14).
+ */
+void hv_s2r_ans_arm(struct hv_s2r_ans *s);
 /* 14: once the PCIe block and its domains are back, under the watchdog. */
 void hv_s2r_ans_woke(struct hv_s2r_ans *s, const struct hv_s2r_ans_io *io);
 
