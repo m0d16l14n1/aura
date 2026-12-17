@@ -36,7 +36,8 @@
  *     window is device memory, read and written a word at a time, hv_s2r_smc_sram_out() and
  *     _in()), or whose 8 bytes are not inside the SMC's SRAM window the caller took from the
  *     ADT (hv_s2r_smc_buffer_ok()).  The SRAM is in no node's reg: it is the SMC nub's
- *     region-base, an absolute address, as aura's rtkit takes it on T8152, and it is taken only
+ *     region-base, taken as an absolute address as aura's rtkit takes it on T8152 (inferred, not
+ *     read from a reg), and it is taken only
  *     where it lies inside /arm-io's device ranges (hv_s2r_smc_window()); a bus address, or
  *     anything else, leaves the SMC alone.
  *  3. A command of the guest's is under way at the freeze: its answer would be taken here.
@@ -262,6 +263,8 @@ static inline bool hv_s2r_smc_buffer_ok(uint64_t base, uint64_t size, uint64_t s
 #define HV_S2R_SMC_WORD_EVENTS      47           /* 8 bits, at most 255: events taken here (4) */
 #define HV_S2R_SMC_WORD_FOREIGN     55           /* 8 bits, at most 255 (5) */
 #define HV_S2R_SMC_WORD_ACCEPTED    (1ULL << 63)
+/* what the guest owes the SMC: the next sleep waits for it (hv_s2r_soc.h, 19) */
+#define HV_S2R_SMC_WORD_OWED (HV_S2R_SMC_WORD_LATE | HV_S2R_SMC_WORD_WARNED | HV_S2R_SMC_WORD_PMVC)
 
 static inline uint64_t hv_s2r_smc_word(const struct hv_s2r_smc *s, uint32_t wakes)
 {

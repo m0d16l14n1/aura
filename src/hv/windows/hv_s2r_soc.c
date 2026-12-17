@@ -78,6 +78,7 @@ static u64 soc_smc_base, soc_smc_size;
 static bool soc_smc_ready;
 static u64 soc_smc_shmem;
 static u64 soc_smc_last = HV_S2R_SMC_WORD_ACCEPTED;
+static bool soc_smc_owed; /* 19 */
 
 static u32 soc_r32(void *ctx, u64 pa)
 {
@@ -342,6 +343,8 @@ unsigned long long hv_s2r_soc_smc_buffer(unsigned long long pa)
         return 0;
     }
     __atomic_store_n(&soc_smc_shmem, pa, __ATOMIC_RELEASE);
+    if (pa)
+        __atomic_store_n(&soc_smc_owed, false, __ATOMIC_RELEASE); /* 19 */
     return __atomic_load_n(&soc_smc_last, __ATOMIC_ACQUIRE);
 }
 
@@ -503,8 +506,10 @@ static void s2r_soc_up(void *arg)
     hv_s2r_t8142_woke(&s->c, io);
     /* 18: under the watchdog; what it leaves is the guest's to finish, not a failure */
     hv_s2r_smc_wake(&s->smc, &soc_smc_io);
-    __atomic_store_n(&soc_smc_last, hv_s2r_smc_word(&s->smc, (u32)soc_generation),
-                     __ATOMIC_RELEASE);
+    u64 word = hv_s2r_smc_word(&s->smc, (u32)soc_generation);
+    if (word & HV_S2R_SMC_WORD_OWED)
+        __atomic_store_n(&soc_smc_owed, true, __ATOMIC_RELEASE); /* 19 */
+    __atomic_store_n(&soc_smc_last, word, __ATOMIC_RELEASE);
     hv_s2r_t8142_pcie_up(&s->p, io);
     if (s->p.fabric)
         a.fabric_ret = hv_windows_n1_after_sleep();
@@ -551,6 +556,7 @@ int hv_s2r_soc_try(unsigned long long others, int proven)
         .now = hv_host_counter(),
         .not_before = soc_not_before,
         .smc_buffer = __atomic_load_n(&soc_smc_shmem, __ATOMIC_ACQUIRE) != 0,
+        .smc_owed = __atomic_load_n(&soc_smc_owed, __ATOMIC_ACQUIRE),
     };
 
     /* 4: read here, with every other core off and this one's interrupts masked */
