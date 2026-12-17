@@ -143,8 +143,8 @@ static bool ans_wait_ack(struct hv_s2r_ans *s, const struct hv_s2r_ans_io *io, s
     }
 }
 
-static enum hv_s2r_ans_stop_error ans_idle(struct hv_s2r_ans *s, const struct hv_s2r_ans_io *io,
-                                           struct ans_wait *w)
+static enum hv_s2r_ans_stop_error ans_request(struct hv_s2r_ans *s, const struct hv_s2r_ans_io *io,
+                                              struct ans_wait *w)
 {
     if (!ans_wait_room(s, io, w))
         return HV_S2R_ANS_STOP_AP_ROOM;
@@ -174,16 +174,15 @@ static enum hv_s2r_ans_stop_error ans_idle(struct hv_s2r_ans *s, const struct hv
     }
 }
 
-void hv_s2r_ans_stop(struct hv_s2r_ans *s, const struct hv_s2r_ans_io *io)
+bool hv_s2r_ans_idle(struct hv_s2r_ans *s, const struct hv_s2r_ans_io *io)
 {
     struct ans_wait w = {0};
-    uint32_t control;
 
     if (s->stopped)
-        return; /* 13: twice; the first's report stays */
+        return false; /* 13: twice; the first's report stays */
     if (!s->checked) {
         s->stop_error = HV_S2R_ANS_STOP_NOT_CHECKED; /* 13 */
-        return;
+        return false;
     }
     s->checked = false;
     s->echoes = 0;
@@ -192,11 +191,21 @@ void hv_s2r_ans_stop(struct hv_s2r_ans *s, const struct hv_s2r_ans_io *io)
     s->faulted = false;
     s->woke_off = false;
 
-    s->stop_error = ans_idle(s, io, &w); /* 8: the first wait that ran out, the end still runs */
-    s->echoes_dropped += s->echoes;      /* 8: owed when the waiting ended */
+    s->stop_error = ans_request(s, io, &w); /* 8: the first wait that ran out */
+    s->echoes_dropped += s->echoes;         /* 8: owed when the waiting ended */
     s->echoes = 0;
+    s->stop_us = w.elapsed;
+    return true;
+}
 
-    /* 11: nothing more taken from it, then its CPU stopped */
+void hv_s2r_ans_stop(struct hv_s2r_ans *s, const struct hv_s2r_ans_io *io)
+{
+    uint32_t control;
+
+    if (!hv_s2r_ans_idle(s, io))
+        return;
+    /* 8: whatever it answered, the end still runs.  11: nothing more taken from it, then its CPU
+     * stopped */
     io->recv_enable(io->ctx, false);
     for (int i = 0; i < 2; i++) {
         control = io->cpu_r32(io->ctx, HV_S2R_ANS_CPU_CONTROL);
@@ -204,7 +213,6 @@ void hv_s2r_ans_stop(struct hv_s2r_ans *s, const struct hv_s2r_ans_io *io)
     }
     s->status = io->cpu_r32(io->ctx, HV_S2R_ANS_CPU_STATUS);
     s->faulted = io->faulted(io->ctx); /* 12 */
-    s->stop_us = w.elapsed;
     s->stopped = true;
 }
 

@@ -194,6 +194,12 @@ struct hv_s2r_ans {
  */
 enum hv_s2r_ans_check hv_s2r_ans_check(struct hv_s2r_ans *s, const struct hv_s2r_ans_io *io,
                                        bool have);
+/*
+ * 7-10, 13: the first half of the stop alone: the notifications answered and both idle requests
+ * made.  false when no check went through, or after a stop: nothing was sent.  For a caller with
+ * more than one coprocessor to idle before any of them stops (hv_s2r_t8142_gpu.c).
+ */
+bool hv_s2r_ans_idle(struct hv_s2r_ans *s, const struct hv_s2r_ans_io *io);
 /* 7-13: after the last refusal, before the PCIe block goes down.  Never calls the sleep off. */
 void hv_s2r_ans_stop(struct hv_s2r_ans *s, const struct hv_s2r_ans_io *io);
 /*

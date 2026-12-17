@@ -391,15 +391,17 @@ def test_query_reads_only_power_words():
     assert re.findall(r"\bread\w*\(", query) == ["read32("]
     assert "hv_soc_sleep_decide(" in query
     # 13: the PMP is passed from aura's own session state; 14: the two external display ports
-    # only under the guest's allowance and only for a port the commit lowers; nothing else
+    # only under the guest's allowance and only for a port the commit lowers; 15: the GPU
     assert re.findall(r"aura_stops \|= ([^;]*);", query) == [
         "BIT(HV_SOC_SLEEP_COPROC_PMP)", "BIT(HV_SOC_SLEEP_COPROC_DCPEXT0)",
-        "BIT(HV_SOC_SLEEP_COPROC_DCPEXT1)"]
+        "BIT(HV_SOC_SLEEP_COPROC_DCPEXT1)", "BIT(HV_SOC_SLEEP_COPROC_GPU)"]
     assert "if (hv_pmp_t8142_sleep_stops())" in query
     ports = query[query.index("if (s.guest_allowed) {"):]
     assert "hv_s2r_soc_dispext_ports()" in ports
     assert "if (ports & BIT(0))\n                s.aura_stops |= BIT(HV_SOC_SLEEP_COPROC_DCPEXT0)" in ports
     assert "if (ports & BIT(1))\n                s.aura_stops |= BIT(HV_SOC_SLEEP_COPROC_DCPEXT1)" in ports
+    # 15: the GPU under the same allowance, and only when the commit stops it
+    assert "if (hv_s2r_soc_gpu_stops())\n                s.aura_stops |= BIT(HV_SOC_SLEEP_COPROC_GPU)" in ports
     # the atomic loads of the other cores' state
     for need in ("__atomic_load_n(&hv_cpus_in_guest", "__atomic_load_n(&hv_cpus_idle_el2"):
         assert need in query

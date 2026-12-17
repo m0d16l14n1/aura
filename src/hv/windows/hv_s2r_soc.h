@@ -148,6 +148,15 @@
  *     is a domain that did not come back (HV_S2R_SOC_FAIL_DOMAIN).  A port whose ASC or CPU
  *     word is not where the ADT has it is not lowered, and the query keeps blocking on it
  *     (hv_soc_sleep.h 14); it does not keep winsleep=5 off.
+ * 25. The GPU, whose two coprocessors run the guest graphics driver's firmware
+ *     (hv_s2r_t8142_gpu.h).  The guest votes with nothing running and then leaves its registers
+ *     alone; the firmware runs on until the commit stops it, as the Linux driver does, first of
+ *     the coprocessors: after the SEP, the last step that can call the sleep off, because a GPU
+ *     told to idle cannot carry on.  It never refuses, and what did not answer is only
+ *     reported.  Nothing here brings its domain back: the guest's driver does, after it sees the
+ *     SoC generation move (16), and restarts the firmware.  A GPU that is not where the ADT has
+ *     it is not stopped, and the query keeps blocking on it (hv_soc_sleep.h 15); it does not
+ *     keep winsleep=5 off.
  *
  * Kept free of other aura headers so the host tests can compile it alone.
  */
@@ -342,6 +351,8 @@ int hv_s2r_soc_can_commit(void);
 unsigned long long hv_s2r_soc_allow(int allow);
 /* 24: the external display ports the commit lowers, bit n for dcpext<n>; 0 while it cannot. */
 unsigned int hv_s2r_soc_dispext_ports(void);
+/* 25: the commit stops the GPU; 0 while it cannot. */
+int hv_s2r_soc_gpu_stops(void);
 int hv_s2r_soc_allowed(void);
 /* 18: AURASTBY op 7, x2 = the buffer (0 takes it back); 0 refused, else hv_s2r_smc_word(). */
 unsigned long long hv_s2r_soc_smc_buffer(unsigned long long pa);

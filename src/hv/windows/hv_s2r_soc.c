@@ -21,6 +21,7 @@
 #include "hv_s2r_t8142.h"
 #include "hv_s2r_t8142_commit.h"
 #include "hv_s2r_t8142_dispext.h"
+#include "hv_s2r_t8142_gpu.h"
 #include "hv_s2r_t8142_pcie.h"
 #include "hv_sep_j804.h"
 #include "hv_soc_sleep.h"
@@ -69,6 +70,7 @@ struct s2r_soc {
     struct hv_s2r_pmp pmp; /* 23 */
     enum hv_s2r_pmp_check pmp_refused;
     struct hv_s2r_t8142_dispext x; /* 24 */
+    struct hv_s2r_t8142_gpu g;     /* 25 */
 } ALIGNED(128);
 
 static struct s2r_soc *soc;
@@ -370,6 +372,56 @@ static void soc_ans_stop(struct s2r_soc *s)
     exc_guard = saved;
 }
 
+/* 25: each role's CPU and mailbox, through the SSD's plain accessors above */
+static struct soc_ans_hw soc_gpu_hw[HV_S2R_T8142_GPU_ROLES];
+static bool soc_gpu_have;
+
+/* clang-format off */
+#define SOC_GPU_IO(n)                                                                              \
+    {                                                                                              \
+        .ctx = &soc_gpu_hw[n], .cpu_r32 = soc_ans_cpu_r32, .cpu_w32 = soc_ans_cpu_w32,             \
+        .can_send = soc_ans_can_send, .can_recv = soc_ans_can_recv, .send = soc_ans_send,          \
+        .recv = soc_ans_recv, .recv_enable = soc_ans_recv_enable, .faulted = soc_ans_faulted,      \
+        .delay_us = soc_delay, .oslog_echo = false, /* as Linux for the GPU */                     \
+    }
+/* clang-format on */
+static const struct hv_s2r_ans_io soc_gpu_io[HV_S2R_T8142_GPU_ROLES] = {SOC_GPU_IO(0),
+                                                                        SOC_GPU_IO(1)};
+
+/* 25: after every refusal; never calls the sleep off */
+static void soc_gpu_stop(struct s2r_soc *s)
+{
+    static const struct hv_s2r_ans_io *const asc[HV_S2R_T8142_GPU_ROLES] = {&soc_gpu_io[0],
+                                                                            &soc_gpu_io[1]};
+    enum exc_guard_t saved = exc_guard;
+
+    s->g.ran = false;
+    if (!soc_gpu_have)
+        return; /* the query found its power word off */
+    exc_guard = GUARD_MARK | GUARD_SILENT;
+    soc_ans_exc = exc_count;
+    hv_s2r_t8142_gpu_stop(&s->g, &soc_io, asc);
+    exc_guard = saved;
+}
+
+static void soc_gpu_report(const struct hv_s2r_t8142_gpu *g)
+{
+    if (!g->ran)
+        return;
+    printf("HV: s2r: soc: GPU word 0x%x%s, stopped 0x%x, now 0x%x%s\n", g->entry,
+           g->raise_late ? " did not come on" : "", g->stopped, g->lowered,
+           g->lower_late ? " did not go off" : "");
+    for (unsigned int i = 0; i < HV_S2R_T8142_GPU_ROLES; i++) {
+        const struct hv_s2r_ans *r = &g->role[i];
+
+        if (g->stopped & BIT(i))
+            printf("HV: s2r: soc: GPU %s stop %u (AP 0x%x IOP 0x%x CPU 0x%x, %u us; %u read, %u "
+                   "echoed, %u other%s)\n",
+                   i ? "GFX1" : "GFX", r->stop_error, r->ap_state, r->iop_state, r->status,
+                   r->stop_us, r->seen, r->echoed, r->other, r->faulted ? ", faulted" : "");
+    }
+}
+
 /* 22: under the watchdog, once the PCIe block is back */
 static void soc_ans_woke(struct s2r_soc *s)
 {
@@ -509,6 +561,44 @@ static void soc_dispext_init(void)
     printf("HV: s2r: soc: external display ports the commit lowers: 0x%x\n", soc_dispext_ports);
 }
 
+/*
+ * 25: the GPU is stopped only with both its ASCs where the ADT has them, a mailbox aura can drive,
+ * and its power word the only one the query reads for it (hv_soc_sleep.h 15).  Reads no register
+ * of the GPU.
+ */
+static void soc_gpu_init(void)
+{
+    unsigned long long word = 0, more = 0;
+
+    soc_gpu_have = false;
+    if (!soc_windows_ok(hv_s2r_t8142_gpu_windows, HV_S2R_T8142_GPU_ROLES, "gpu"))
+        return;
+    if (hv_soc_sleep_gate_word(HV_SOC_SLEEP_COPROC_GPU, 0, &word) || word != HV_S2R_T8142_GPU_PS ||
+        !hv_soc_sleep_gate_word(HV_SOC_SLEEP_COPROC_GPU, 1, &more)) {
+        printf("HV: s2r: soc: the GPU's power words are 0x%llx and 0x%llx, not 0x%llx alone; it is "
+               "not stopped\n",
+               word, more, HV_S2R_T8142_GPU_PS);
+        return;
+    }
+    for (unsigned int i = 0; i < HV_S2R_T8142_GPU_ROLES; i++) {
+        const struct hv_s2r_t8142_window *w = &hv_s2r_t8142_gpu_windows[i];
+
+        soc_gpu_hw[i].cpu = w->reg_base;
+        soc_gpu_hw[i].asc = asc_init(w->node);
+        if (!soc_gpu_hw[i].asc || asc_is_v8(soc_gpu_hw[i].asc)) {
+            printf("HV: s2r: soc: no %s mailbox aura can drive; the GPU is not stopped\n", w->node);
+            return;
+        }
+    }
+    soc_gpu_have = true;
+    printf("HV: s2r: soc: the commit stops the GPU\n");
+}
+
+int hv_s2r_soc_gpu_stops(void)
+{
+    return hv_s2r_soc_can_commit() && soc_gpu_have;
+}
+
 unsigned int hv_s2r_soc_dispext_ports(void)
 {
     return hv_s2r_soc_can_commit() ? soc_dispext_ports : 0;
@@ -527,6 +617,7 @@ void hv_s2r_soc_init(void)
         return;
     }
     soc_dispext_init(); /* 24: a port that is not this machine's is only left out */
+    soc_gpu_init();     /* 25: the same for the GPU */
     if (!soc_aic_layout()) {
         printf("HV: s2r: soc: the AIC is not laid out as the save expects; winsleep=5 stays off\n");
         return;
@@ -737,6 +828,8 @@ static u64 s2r_soc_down(void *arg)
             s->failure = HV_S2R_SOC_FAIL_SEP;
         return 0;
     }
+    /* 25: the GPU, first of the coprocessors, as the Linux driver registers it */
+    soc_gpu_stop(s);
     /* 23: the PMP's polled idle, before its domain goes down (the Linux driver stops it with
      * the coprocessors, before the ANS) */
     hv_pmp_t8142_sleep_stop(&s->pmp);
@@ -904,6 +997,7 @@ int hv_s2r_soc_try(unsigned long long others, int proven)
         case HV_S2R_CPU_BOOT_WHOLE:
             break;
     }
+    soc_gpu_report(&soc->g); /* 25 */
     soc_verdict = HV_S2R_SOC_OK;
     soc_tries[HV_S2R_SOC_OK]++;
     if (soc->failure != HV_S2R_SOC_WHOLE) {

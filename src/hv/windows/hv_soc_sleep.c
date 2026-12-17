@@ -179,6 +179,8 @@ struct hv_soc_sleep_answer hv_soc_sleep_query(void)
                 s.aura_stops |= BIT(HV_SOC_SLEEP_COPROC_DCPEXT0);
             if (ports & BIT(1))
                 s.aura_stops |= BIT(HV_SOC_SLEEP_COPROC_DCPEXT1);
+            if (hv_s2r_soc_gpu_stops())
+                s.aura_stops |= BIT(HV_SOC_SLEEP_COPROC_GPU); /* 15 */
         }
         for (int i = 0; i < HV_SOC_SLEEP_COPROC_FIRST_PROTOCOL; i++) {
             const struct hv_soc_sleep_coproc_entry *e = &hv_soc_sleep_table[i];

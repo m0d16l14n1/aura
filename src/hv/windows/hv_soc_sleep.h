@@ -105,6 +105,12 @@
  *         block as before;
  *       - the commit lowers the port with every other core stopped, and refuses if its CPU
  *         word stays on.
+ * 15. The GPU is the same: the guest's to idle, aura's to stop (hv_s2r_soc.h 25).  Its firmware
+ *     runs on while the guest's driver holds it, so its word reads on or partly on and would
+ *     block every sleep.  It is passed only with the guest's allowance, which counts the GPU's
+ *     vote wherever the ADT has the node, and only when the commit stops it
+ *     (hv_s2r_soc_gpu_stops()): its one power word the one that step lowers.  A GPU with a second
+ *     word, or whose registers are not where that step has them, blocks as before.
  *
  * Kept free of other aura headers so the host tests can compile it alone.
  */
