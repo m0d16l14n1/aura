@@ -589,11 +589,11 @@ def test_session_echoes_oslog_and_reuses_buffers():
     assert "pmp_buf_again(ep, msg)" in oslog and "pmp_buf_reply(ep, msg," in oslog
     ca = handle[handle.index("case RTKIT_EP_COREANALYTICS"):handle.index("case RTKIT_EP_CRASHLOG")]
     assert "pmp_buf_again(RTKIT_EP_COREANALYTICS, msg)" in ca
-    assert "type == MSG_BUF_REQ && !pmp_ready && !pmp_warm" in handle
+    assert "type == MSG_BUF_REQ && !pmp_service_active && !pmp_warm" in handle
     req = _body(drv, "static void pmp_buffer_request(u32 ep, u64 msg)")
     _in_order(req, ["pmp_buf_again(ep, msg)", "pmp_pool_alloc(", "pmp_buf_reply(ep, msg,"])
     again = _body(drv, "static bool pmp_buf_again(u32 ep, u64 msg)")
     _in_order(again, ["pmp_bufs[ep].req == msg", "pmp_send(ep, pmp_bufs[ep].reply)", "else",
                       "pmp_buf_refused++"])
     send = _body(drv, "static bool pmp_send(u32 ep, u64 msg0)")
-    assert "pmp_ready || pmp_warm ? 2000 : 500000" in send
+    assert "pmp_service_active || pmp_warm ? 2000 : 500000" in send
