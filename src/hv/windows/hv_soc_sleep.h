@@ -92,7 +92,7 @@
  *       - an entry the ADT did not resolve stays unresolved: the pass is for power words only;
  *       - the commit checks the session again with every other core stopped, and refuses
  *         rather than stop one that changed since (hv_s2r_pmp.h 1-6);
- *       - with winpmp off aura never touches the PMP, and its words decide as anyone's.
+ *       - a PMP aura never touched is not looked at, and its words decide as anyone's.
  * 14. The external display coprocessors (DISPEXT0/1) are the guest's to stop using, and aura's
  *     to stop: the guest's external display driver votes once it holds a port, and the commit
  *     stops the firmware and lowers the words (hv_s2r_soc.h 24).  Until then the words are on

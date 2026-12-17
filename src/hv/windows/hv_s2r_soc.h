@@ -135,7 +135,7 @@
  *     step lowers a stopped PMP.  The warm restart runs at the end of the way back, after the
  *     clock is judged, under one deadline; one that does not come back is given up until a
  *     reboot (the camera with it) and is not a failure of the sleep.  A PMP aura never
- *     touched (winpmp off) is not looked at: the query's power words decide.
+ *     touched is not looked at: the query's power words decide.
  * 24. The external display coprocessors, DISPEXT0/1, whose ports are the guest's external display
  *     driver's (hv_s2r_t8142_dispext.h).  The guest votes for a sleep only once it holds a
  *     port, so the commit stops the firmware and lowers the port's words, as the Linux driver

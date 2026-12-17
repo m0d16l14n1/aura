@@ -25,7 +25,7 @@
  *
  *  Before anything is armed, and again right before the SEP is told: each refuses
  *
- *  1. aura does not own a PMP it could stop: winpmp off, a start that failed half way, a crash,
+ *  1. aura does not own a PMP it could stop: not started, a start that failed half way, a crash,
  *     a DART aura did not find locked (its tables could not be trusted to come back), or a
  *     session not RUNNING.  No sleep (NOT_OWNED).  The query says the same: it passes the PMP's
  *     power words only for a session the commit will stop (hv_soc_sleep.h, 13).
