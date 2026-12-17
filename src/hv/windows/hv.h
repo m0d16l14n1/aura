@@ -344,6 +344,14 @@ u64 hv_standby_ctl(u64 op);
  * hv_s2r_soc.h, 18).  Not a consent to a sleep: that is SOC_ALLOW.
  */
 #define HV_STANDBY_CTL_SOC_SMC_BUFFER 7ULL
+/*
+ * SOC_MTP_AP_POWER: x2 = 0 status, 1 idle (inside a standby epoch with winsleep=5 only), 2 on.
+ * Records the wish; aura's MTP poller sends the AP power notice and takes its answer.  x0 = 0
+ * when refused (no MTP of aura's, or an idle outside an epoch), else hv_s2r_mtp_word()
+ * (hv_s2r_mtp.h): the guest votes once IDLE is set with the wish it gave, and sleeps not at all
+ * while PENDING is.  EXIT takes an idle back.
+ */
+#define HV_STANDBY_CTL_SOC_MTP_AP_POWER 8ULL
 
 /* Vendor HVC for guest deep-retention idle (WFI_MODE=3 with full GPR+SIMD save/restore). */
 #define HV_DEEP_WFI_MAGIC           0x4155524144574649ULL /* "AURADWFI" */

@@ -11,6 +11,10 @@
 #include "exception.h"
 #include "heapblock.h"
 #include "hv.h"
+#ifdef AURA_WINDOWS
+#include "hv_s2r_mtp.h"
+#include "hv_s2r_soc.h"
+#endif
 #include "iova.h"
 #include "memory.h"
 #include "pmgr.h"
@@ -131,6 +135,10 @@ static struct {
     bool attempted, owned, ready, failed, stopped;
     u32 busy;
     u64 next_poll;
+    /* AURASTBY op 8 (hv_s2r_mtp.h): the guest's wish, and the word the poller last left */
+    u32 ap_want;
+    u64 ap_word;
+    struct hv_s2r_mtp ap; /* the poller's only, under busy */
 } mtp;
 
 static const struct mtp_board_profile *select_board(const char *model, u32 model_len)
@@ -455,6 +463,68 @@ fail:
     return false;
 }
 
+static bool mtp_ap_send(void *ctx, bool on)
+{
+    (void)ctx;
+    return rtkit_send_ap_power_quiet(mtp.rtkit, on);
+}
+
+static void mtp_ap_answers(void *ctx, u32 *count, u32 *state)
+{
+    (void)ctx;
+    rtkit_get_ap_power(mtp.rtkit, count, state);
+}
+
+static u64 mtp_ap_now(void *ctx)
+{
+    u64 c = hv_host_counter(), f = mrs(CNTFRQ_EL0);
+
+    (void)ctx;
+    return (c / f) * 1000000 + (c % f) * 1000000 / f;
+}
+
+static const struct hv_s2r_mtp_io mtp_ap_io = {
+    .send = mtp_ap_send,
+    .answers = mtp_ap_answers,
+    .now_us = mtp_ap_now,
+};
+
+/* hv_s2r_mtp.h, 4: after the service, under busy, so the notice has the mailbox to itself. */
+static void mtp_ap_tick(void)
+{
+    u64 before = __atomic_load_n(&mtp.ap_word, __ATOMIC_RELAXED), w;
+    const u64 shown = HV_S2R_MTP_WORD_IDLE | HV_S2R_MTP_WORD_WAITING | HV_S2R_MTP_WORD_PENDING;
+
+    hv_s2r_mtp_tick(&mtp.ap, &mtp_ap_io, __atomic_load_n(&mtp.ap_want, __ATOMIC_ACQUIRE));
+    w = hv_s2r_mtp_word(&mtp.ap);
+    __atomic_store_n(&mtp.ap_word, w, __ATOMIC_RELEASE);
+    if ((w ^ before) & shown)
+        printf("mtp-handoff: AP power word %#lx (%s%s%s)\n", (unsigned long)w,
+               w & HV_S2R_MTP_WORD_IDLE ? "idle" : "on",
+               w & HV_S2R_MTP_WORD_WAITING ? ", waiting" : "",
+               w & HV_S2R_MTP_WORD_PENDING ? ", pending: no sleep" : "");
+}
+
+/*
+ * AURASTBY op 8 (HV_STANDBY_CTL_SOC_MTP_AP_POWER, hv.h): records the guest's wish and returns
+ * the word the poller last left; never touches the mailbox (hv_s2r_mtp.h, 4).  0: refused.
+ */
+u64 hv_windows_mtp_ap_power(u64 want)
+{
+    bool epoch = hv_standby_ctl(HV_STANDBY_CTL_QUERY) & 1;
+    u64 w;
+
+    if (!mtp.owned || !mtp.rtkit || !__atomic_load_n(&mtp.ready, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&mtp.failed, __ATOMIC_ACQUIRE))
+        return 0;
+    if (want > HV_S2R_MTP_WANT_ON || !hv_s2r_mtp_want_ok((u32)want, epoch, hv_s2r_soc_can_commit()))
+        return 0;
+    if (want != HV_S2R_MTP_WANT_STATUS)
+        __atomic_store_n(&mtp.ap_want, (u32)want, __ATOMIC_RELEASE);
+    w = __atomic_load_n(&mtp.ap_word, __ATOMIC_ACQUIRE);
+    return w ? w : HV_S2R_MTP_WORD_ACCEPTED; /* before the poller's first look */
+}
+
 void hv_windows_mtp_poll(void)
 {
     if (!__atomic_load_n(&mtp.ready, __ATOMIC_ACQUIRE) || !mtp.rtkit)
@@ -469,6 +539,8 @@ void hv_windows_mtp_poll(void)
         if (rtkit_service_quiet(mtp.rtkit, 4) < 0) {
             __atomic_store_n(&mtp.ready, false, __ATOMIC_RELEASE);
             __atomic_store_n(&mtp.failed, true, __ATOMIC_RELEASE);
+        } else {
+            mtp_ap_tick();
         }
     }
     __atomic_store_n(&mtp.busy, 0, __ATOMIC_RELEASE);
