@@ -100,7 +100,7 @@ static void ans_pump(struct hv_s2r_ans *s, const struct hv_s2r_ans_io *io, struc
         }
     }
 
-    while (s->echoes && io->can_send(io->ctx)) {
+    while (s->echoes && !io->faulted(io->ctx) && io->can_send(io->ctx)) {
         if (io->send(io->ctx, s->echo[0], s->echo_ep[0]))
             s->echoed++;
         else
@@ -124,6 +124,8 @@ static bool ans_wait_room(struct hv_s2r_ans *s, const struct hv_s2r_ans_io *io, 
 {
     for (uint32_t waited = 0;; waited += HV_S2R_ANS_POLL_US) {
         ans_pump(s, io, w);
+        if (io->faulted(io->ctx))
+            return false;
         if (!s->echoes && io->can_send(io->ctx))
             return true;
         if (waited >= HV_S2R_ANS_ROOM_US)
@@ -139,6 +141,8 @@ static bool ans_wait_ack(struct hv_s2r_ans *s, const struct hv_s2r_ans_io *io, s
         ans_pump(s, io, w);
         if (*acked)
             return true;
+        if (io->faulted(io->ctx))
+            return false;
         if (waited >= HV_S2R_ANS_ACK_US)
             return false;
         ans_delay(io, w);
@@ -168,6 +172,8 @@ static enum hv_s2r_ans_stop_error ans_request(struct hv_s2r_ans *s, const struct
     /* 10: the coprocessor reads stopped and idle */
     for (uint32_t waited = 0;; waited += HV_S2R_ANS_POLL_US) {
         s->status = io->cpu_r32(io->ctx, HV_S2R_ANS_CPU_STATUS);
+        if (io->faulted(io->ctx))
+            return HV_S2R_ANS_STOP_NOT_DOWN;
         if ((s->status & HV_S2R_ANS_CPU_STATUS_DOWN) == HV_S2R_ANS_CPU_STATUS_DOWN)
             return HV_S2R_ANS_STOP_OK;
         if (waited >= HV_S2R_ANS_DOWN_US)

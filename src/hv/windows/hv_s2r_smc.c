@@ -276,20 +276,27 @@ void hv_s2r_smc_wake(struct hv_s2r_smc *s, const struct hv_s2r_smc_io *io)
     if (!s->warned)
         goto out;
 
-    if (!command(s, io, &c, SMC_READ_KEY, KEY_MBSE, 4, 0, NULL) || (s->answer & 0xff) != 0) {
+    if (!command(s, io, &c, SMC_READ_KEY, KEY_MBSE, 4, 0, NULL)) {
         s->wake_failed = HV_S2R_SMC_STEP_MBSE;
         goto out;
     }
-    s->mbse = s->answer >> 32;
-    if (!command(s, io, &c, SMC_READ_KEY, KEY_MBSW, 8, 0, NULL) || (s->answer & 0xff) != 0) {
+    if ((s->answer & 0xff) == 0)
+        s->mbse = s->answer >> 32;
+    else
+        s->wake_failed = HV_S2R_SMC_STEP_MBSE;
+    if (!command(s, io, &c, SMC_READ_KEY, KEY_MBSW, 8, 0, NULL)) {
         s->wake_failed = HV_S2R_SMC_STEP_MBSW;
         goto out;
     }
-    io->sram_read(io->ctx, s->shmem, buf, sizeof(buf));
-    s->mbsw = 0;
-    for (int i = 7; i >= 0; i--)
-        s->mbsw = s->mbsw << 8 | buf[i];
-    s->mbsw_valid = true;
+    if ((s->answer & 0xff) == 0) {
+        io->sram_read(io->ctx, s->shmem, buf, sizeof(buf));
+        s->mbsw = 0;
+        for (int i = 7; i >= 0; i--)
+            s->mbsw = s->mbsw << 8 | buf[i];
+        s->mbsw_valid = true;
+    } else if (!s->wake_failed) {
+        s->wake_failed = HV_S2R_SMC_STEP_MBSW;
+    }
     if (!command(s, io, &c, SMC_WRITE_KEY, KEY_MBSE, 4, MBSE_WAKA, &s->waka_sent)) {
         s->wake_failed = HV_S2R_SMC_STEP_WAKA;
         goto out;

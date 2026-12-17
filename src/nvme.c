@@ -1462,27 +1462,33 @@ bool nvme_guest_controller_shutdown(void)
     }
 
     u32 cc = read32(base + NVME_CC), csts = read32(base + NVME_CSTS);
-    if (FIELD_GET(NVME_CSTS_SHST, csts) == NVME_CSTS_SHST_DONE) {
-        printf("nvme: guest controller shutdown: already shut down (CSTS 0x%x)\n", csts);
-        return true;
-    }
-    if (!(cc & NVME_CC_EN) || !(csts & NVME_CSTS_RDY)) {
-        printf("nvme: guest controller shutdown: controller not running (CC 0x%x, CSTS 0x%x)\n",
-               cc, csts);
+    bool shst_done = FIELD_GET(NVME_CSTS_SHST, csts) == NVME_CSTS_SHST_DONE;
+    if (!(cc & NVME_CC_EN) && !(csts & NVME_CSTS_RDY)) {
+        printf("nvme: guest controller shutdown: %s (CC 0x%x, CSTS 0x%x)\n",
+               shst_done ? "already shut down" : "controller not running", cc, csts);
         return true;
     }
 
-    u64 timeout = timeout_calculate(NVME_SHUTDOWN_TIMEOUT);
-    mask32(base + NVME_CC, NVME_CC_SHN, FIELD_PREP(NVME_CC_SHN, NVME_CC_SHN_NORMAL));
-    while (FIELD_GET(NVME_CSTS_SHST, read32(base + NVME_CSTS)) != NVME_CSTS_SHST_DONE &&
-           !timeout_expired(timeout))
-        ;
-    csts = read32(base + NVME_CSTS);
-    bool done = FIELD_GET(NVME_CSTS_SHST, csts) == NVME_CSTS_SHST_DONE;
+    u64 timeout;
+    bool done = shst_done;
+    if (!done && (csts & NVME_CSTS_RDY)) {
+        timeout = timeout_calculate(NVME_SHUTDOWN_TIMEOUT);
+        mask32(base + NVME_CC, NVME_CC_SHN, FIELD_PREP(NVME_CC_SHN, NVME_CC_SHN_NORMAL));
+        while (FIELD_GET(NVME_CSTS_SHST, read32(base + NVME_CSTS)) != NVME_CSTS_SHST_DONE &&
+               !timeout_expired(timeout))
+            ;
+        csts = read32(base + NVME_CSTS);
+        done = FIELD_GET(NVME_CSTS_SHST, csts) == NVME_CSTS_SHST_DONE;
+    } else if (!done) {
+        /* CC.EN is set while CSTS.RDY is 0 (mid-enable or mid-disable): clear EN and drain RDY. */
+        done = true;
+    }
     if (done) {
         /* Match Linux apple_nvme_panic_notify: clear CC.EN and wait for CSTS.RDY == 0 so ANS
-         * does not stay enabled across reset (which prevents the next boot stage from starting). */
-        clear32(base + NVME_CC, NVME_CC_EN);
+         * does not stay enabled across reset (which prevents the next boot stage from starting).
+         * Also run this when SHST was already DONE, so a prior RDY timeout cannot false-pass. */
+        if (read32(base + NVME_CC) & NVME_CC_EN)
+            clear32(base + NVME_CC, NVME_CC_EN);
         timeout = timeout_calculate(NVME_SHUTDOWN_TIMEOUT);
         while ((read32(base + NVME_CSTS) & NVME_CSTS_RDY) && !timeout_expired(timeout))
             ;

@@ -102,9 +102,10 @@ static struct s2r_cpu *s2r_cpu_alloc(void)
     }
     memset(c, 0, sizeof(*c));
     memset(stack, 0, S2R_CPU_WAKE_STACK);
+    mmu_map_uncached((u64)stack, S2R_CPU_WAKE_STACK);
+    mmu_flush_own_tlb();
     dc_civac_range(stack, S2R_CPU_WAKE_STACK);
     sysop("dsb sy");
-    mmu_map_uncached((u64)stack, S2R_CPU_WAKE_STACK);
     c->wake_stack = stack;
     return c;
 }

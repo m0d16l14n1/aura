@@ -1804,3 +1804,10 @@ void rtkit_stop(rtkit_dev_t *rtk)
     rtkit_drain(rtk);
     rtk->crashed = true;
 }
+
+void rtkit_clean(rtkit_dev_t *rtk)
+{
+    if (!rtk)
+        return;
+    dc_cvac_range(rtk, sizeof(*rtk));
+}

@@ -98,14 +98,18 @@ static const uint16_t wake_sources[] = {72, 74, 76, 78, 89, 108, 152, 168, 190};
 #define WD0_CTL         (WDT_BASE + 0xc)
 #define WD1_COUNT       (WDT_BASE + 0x10)
 #define WD2_COUNT       (WDT_BASE + 0x20)
+#define WD2_BITE        (WDT_BASE + 0x24)
 #define WD2_ALARM       (WDT_BASE + 0x28)
 #define WD2_CTL         (WDT_BASE + 0x2c)
+#define WD2_CTL_IRQ_STS BIT32(1)
 #define WDT_HZ          24000000U
 #define WDT_MAX_S       170U /* more does not fit the register */
 #define WDT_PREPARE_S   120
 #define WDT_LAST_S      5
 #define AON_AP_DEADLINE (AON_MISC + 0x8)
 #define AON_WDT         (AON_MISC + 0x2c)
+#define AON_WDT_MASK    (3U << 4)
+#define AON_WDT_WD2     BIT32(4)
 #define AON_WDT_SLEEP   BIT32(5)
 
 /* The PMU's SPMI controller: the second half of each bank is the controller's own events */
@@ -228,6 +232,8 @@ void hv_s2r_t8142_watchdog(const struct hv_s2r_t8142_io *io, uint32_t seconds)
     if (seconds > WDT_MAX_S)
         seconds = WDT_MAX_S;
     wr(io, WD2_CTL, 0);
+    /* While IRQ_EN is set the block ignores a new count: the disarm must land first. */
+    (void)rd(io, WD2_CTL);
     wr(io, WD2_COUNT, 0);
     wr(io, WD2_ALARM, seconds * WDT_HZ);
     wr(io, WD2_CTL, 1);
@@ -351,6 +357,11 @@ enum hv_s2r_t8142_refusal hv_s2r_t8142_prepare(struct hv_s2r_t8142_commit *c,
     c->wdt[0] = rd(io, WD0_CTL);
     c->wdt[1] = rd(io, WD2_ALARM);
     c->wdt[2] = rd(io, WD2_CTL);
+    /* ESP_STAGE2 leaves AON_WDT bits 5:4 = 00 (no apple_wdt runs under Windows); route WD2
+     * barks to reset (01) while prepare/commit/wake run, and restore on finish (aura#791). */
+    c->wdt_aon = rd(io, AON_WDT);
+    c->wdt_routed = 1;
+    wr(io, AON_WDT, (c->wdt_aon & ~AON_WDT_MASK) | AON_WDT_WD2);
     hv_s2r_t8142_watchdog(io, WDT_PREPARE_S);
 
     boot_auto(c, io);
@@ -367,8 +378,16 @@ void hv_s2r_t8142_arm(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t8142_i
     /*
      * Past the last refusal (SEP stop): write the PMU stage byte, clear ps_locks, and mask wakes.
      * Matches Linux's ordering so a refusal never leaves PMU_STAGE_SLEEP or cleared ps_locks.
+     * Retry once with a drain so a late SPMI reply does not corrupt later transactions.
      */
-    (void)pmu_write8(io, NOTIFY_SLEEP, PMU_STAGE, PMU_STAGE_SLEEP);
+    for (unsigned int tries = 0; tries < 2; tries++) {
+        if (tries) {
+            io->delay_us(io->ctx, SPMI_LATE_US);
+            spmi_drain(io);
+        }
+        if (pmu_write8(io, NOTIFY_SLEEP, PMU_STAGE, PMU_STAGE_SLEEP) == 0)
+            break;
+    }
 
     for (unsigned int i = 0; i < COUNT_OF(ps_locks); i++) {
         val = rd(io, PS_BASE + ps_locks[i].reg);
@@ -424,9 +443,10 @@ void hv_s2r_t8142_pmp_down(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t8
 
 void hv_s2r_t8142_last_watchdog(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t8142_io *io)
 {
-    c->wdt_aon = rd(io, AON_WDT);
+    if (!c->wdt_routed)
+        c->wdt_aon = rd(io, AON_WDT);
     c->wdt_marked = 1;
-    wr(io, AON_WDT, c->wdt_aon | AON_WDT_SLEEP);
+    wr(io, AON_WDT, (c->wdt_aon & ~AON_WDT_MASK) | AON_WDT_SLEEP);
     wr(io, WD0_CTL, 0);
     hv_s2r_t8142_watchdog(io, WDT_LAST_S);
     wr(io, AON_AP_DEADLINE, 0);
@@ -475,8 +495,12 @@ int hv_s2r_t8142_alarm(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t8142_
 
 static void wdt_unmark(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t8142_io *io)
 {
-    if (c->wdt_marked)
-        wr(io, AON_WDT, c->wdt_aon);
+    if (c->wdt_marked) {
+        if (c->wdt_routed)
+            wr(io, AON_WDT, (c->wdt_aon & ~AON_WDT_MASK) | AON_WDT_WD2);
+        else
+            wr(io, AON_WDT, c->wdt_aon);
+    }
     c->wdt_marked = 0;
 }
 
@@ -574,10 +598,21 @@ void hv_s2r_t8142_finish(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t814
             wr(io, WAKE_MASK(i), c->wake_mask[i]);
     }
 
-    wdt_unmark(c, io);
     wr(io, WD2_CTL, 0);
+    (void)rd(io, WD2_CTL);
+    if (c->wdt_routed) {
+        wr(io, AON_WDT, c->wdt_aon);
+        c->wdt_routed = 0;
+    } else {
+        wdt_unmark(c, io);
+    }
+    c->wdt_marked = 0;
     wr(io, WD2_COUNT, 0);
-    wr(io, WD2_ALARM, c->wdt[1]);
+    wr(io, WD2_ALARM, c->wdt[2] ? c->wdt[1] : 0xffffffffU);
+    if (!c->wdt[2]) {
+        wr(io, WD2_BITE, 0xffffffffU);
+        wr(io, WD2_CTL, WD2_CTL_IRQ_STS);
+    }
     wr(io, WD2_CTL, c->wdt[2]);
     wr(io, WD0_COUNT, 0);
     wr(io, WD0_CTL, c->wdt[0]);

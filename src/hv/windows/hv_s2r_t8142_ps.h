@@ -60,6 +60,10 @@ static inline void ps_lower(const struct hv_s2r_t8142_io *io, uint64_t pa)
     if (val & PS_AUTO_ENABLE) {
         val &= ~(PS_AUTO_ENABLE | PS_FLAGS);
         wr(io, pa, val);
+        /* Match Linux sleep_ps_lower: a non-AON domain idled under AUTO_ENABLE returns to
+         * TARGET once AUTO_ENABLE is cleared; wait before forcing TARGET = 0. */
+        if (pa < PS_AON_BASE && (val & PS_TARGET))
+            (void)wait_for(io, pa, PS_ACTUAL_MASK, (val & PS_TARGET) << 4, PS_TIMEOUT_US);
     }
     wr(io, pa, (val & ~PS_TARGET) | PS_FLAGS);
 }

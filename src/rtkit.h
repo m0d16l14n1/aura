@@ -146,6 +146,7 @@ void rtkit_get_ap_power(const rtkit_dev_t *rtk, u32 *answers, u32 *state);
 /* Sole owner, after service returns; copies metadata only, never reads MMIO. */
 bool rtkit_get_first_rejection(const rtkit_dev_t *rtk, struct rtkit_rejection *out);
 bool rtkit_get_notification_counts(const rtkit_dev_t *rtk, struct rtkit_notification_counts *out);
+void rtkit_clean(rtkit_dev_t *rtk);
 #endif
 
 #endif

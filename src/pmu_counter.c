@@ -121,6 +121,8 @@ int pmu_read_boot_record(u8 *counts, u8 *error_stage)
 #define PMU_SCRPAD_SHUTDOWN   0xf
 #define PMU_SHUTDOWN_FLAG     BIT(3)
 
+static DECLARE_SPINLOCK(pmu_note_lock);
+
 int pmu_prepare_shutdown(bool off)
 {
     char path[64];
@@ -130,9 +132,12 @@ int pmu_prepare_shutdown(bool off)
         scrpad > 0xffff - PMU_SCRPAD_SHUTDOWN)
         return -1;
 
+    spin_lock(&pmu_note_lock);
     spmi_dev_t *spmi = spmi_init(path);
-    if (!spmi)
+    if (!spmi) {
+        spin_unlock(&pmu_note_lock);
         return -1;
+    }
 
     u8 stage = 0, flags = 0;
     int ret = spmi_ext_write_long(spmi, addr, scrpad + PMU_SCRPAD_BOOT_STAGE, &stage, 1);
@@ -143,6 +148,7 @@ int pmu_prepare_shutdown(bool off)
         ret = spmi_ext_write_long(spmi, addr, scrpad + PMU_SCRPAD_SHUTDOWN, &flags, 1);
     }
     spmi_shutdown(spmi);
+    spin_unlock(&pmu_note_lock);
     if (ret) {
         printf("pmu: failed to write the shutdown flag at %s:%02x reg %x\n", path, addr,
                scrpad + PMU_SCRPAD_SHUTDOWN);
@@ -160,8 +166,6 @@ int pmu_prepare_shutdown(bool off)
  */
 #define PMU_WIN_NOTE     0x8308
 #define PMU_WIN_NOTE_TAG 0xb7
-
-static DECLARE_SPINLOCK(pmu_note_lock);
 
 static int pmu_win_note(u8 note[2], bool write)
 {

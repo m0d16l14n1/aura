@@ -154,8 +154,10 @@ enum hv_s2r_pmp_wake hv_s2r_pmp_woke(struct hv_s2r_pmp *s, const struct hv_s2r_p
         return s->wake;
     }
 
-    if (!io->dapf_replay(r->ctx))
+    if (!io->dapf_replay(r->ctx)) {
+        s->sigs = false;
         return pmp_give_up(s, io, HV_S2R_PMP_WAKE_DAPF, false); /* 10 */
+    }
     /* 11: reads only, before anything is started */
     bool dart_ok = s->sigs && io->dart_sig(r->ctx) == s->dart_sig;
     if (r->faulted(r->ctx)) {

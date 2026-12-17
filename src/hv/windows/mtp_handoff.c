@@ -627,8 +627,12 @@ bool hv_windows_mtp_soc_save(void)
         printf("mtp-handoff: no SoC sleep: the MTP is not as aura set it up (%u: enable %#x "
                "TCR %#x TTBR %#x)\n",
                r, mtp.kept.enable, mtp.kept.tcr, mtp.kept.ttbr);
-    if (r == HV_S2R_MTP_SAVE_OK && mtp.asc)
-        asc_clean(mtp.asc);
+    if (r == HV_S2R_MTP_SAVE_OK) {
+        if (mtp.asc)
+            asc_clean(mtp.asc);
+        if (mtp.rtkit)
+            rtkit_clean(mtp.rtkit);
+    }
     return r == HV_S2R_MTP_SAVE_OK;
 }
 

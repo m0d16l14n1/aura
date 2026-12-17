@@ -32,6 +32,7 @@
 #include "soc.h"
 #include "string.h"
 #include "utils.h"
+#include "wdt.h"
 #include "windows_compat.h"
 #include "windows_n1.h"
 
@@ -556,8 +557,9 @@ static void soc_dispext_init(void)
             continue;
         if (hv_soc_sleep_gate_word(coproc[j], 0, &word) || word != want ||
             !hv_soc_sleep_gate_word(coproc[j], 1, &more)) {
-            printf("HV: s2r: soc: dcpext%u's CPU word is 0x%llx, not 0x%lx; it is not lowered\n", j,
-                   word, want);
+            printf("HV: s2r: soc: dcpext%u's CPU words are 0x%llx and 0x%llx, not 0x%lx alone; it "
+                   "is not lowered\n",
+                   j, word, more, want);
             continue;
         }
         soc_dispext_ports |= BIT(j);
@@ -737,6 +739,10 @@ static void s2r_soc_clean(struct s2r_soc *s)
     dc_cvac_range(s, sizeof(*s));
     asc_clean(soc_smc_asc);    /* 18: the way back's mailbox */
     asc_clean(soc_ans_hw.asc); /* 22 */
+    if (soc_gpu_have) {
+        for (unsigned int i = 0; i < HV_S2R_T8142_GPU_ROLES; i++)
+            asc_clean(soc_gpu_hw[i].asc);
+    }
     sysop("dsb sy");
 }
 
@@ -853,11 +859,12 @@ static u64 s2r_soc_down(void *arg)
     /* 22: the Linux driver's ANS last stop, before the PCIe block's ANS domains go down */
     soc_ans_stop(s);
     hv_s2r_t8142_match(&s->c, io);
-    /* 18: SMC late notice after peer stops and before USB/PCIe/PMP domain power-down. */
-    hv_s2r_smc_stop(&s->smc, &soc_smc_io);
+    /* 18: PCIe quiesce/down before SMC late notice (matching Linux sleep.c and avoiding the
+     * 228 ms SMC delay between ANS stop and pcie_down while boot_auto is armed), then USB/PMP. */
     hv_s2r_t8142_extra_down(&s->c, io);
-    hv_s2r_t8142_usb_down(&s->s, io);
     hv_s2r_t8142_pcie_down(&s->p, io);
+    hv_s2r_smc_stop(&s->smc, &soc_smc_io);
+    hv_s2r_t8142_usb_down(&s->s, io);
     hv_s2r_t8142_pmp_down(&s->c, io);
     hv_s2r_t8142_last_watchdog(&s->c, io);
     hv_s2r_t8142_memory_down(&s->s, io);
@@ -926,7 +933,7 @@ static void s2r_soc_up(void *arg)
     __atomic_store_n(&soc_smc_last, word, __ATOMIC_RELEASE);
     hv_s2r_t8142_pcie_up(&s->p, io);
     soc_ans_woke(s); /* 22 */
-    if (s->p.fabric)
+    if (s->p.fabric && !s->p.late)
         a.fabric_ret = hv_windows_n1_after_sleep();
     /* 20: under the watchdog, as the Linux driver's devices come after the SoC's own steps */
     a.mtp_lost = !hv_windows_mtp_soc_woke();
@@ -941,11 +948,17 @@ static void s2r_soc_up(void *arg)
     hv_add_time(-(s64)s->k.virt_add);
     timer_windows_offset += s->k.ticks_add;
     /* 23: after the clock is judged, so its deadline is not counted as sleep; a PMP that does
-     * not come back is given up (the camera until a reboot), not a failure of the sleep */
-    hv_pmp_t8142_sleep_woke(&s->pmp);
+     * not come back is given up (the camera until a reboot), not a failure of the sleep.
+     * Keep WD2 armed across PMP wake since finish() already restored it. */
+    {
+        struct wdt_guard guard = {0};
+        (void)wdt_s2r_guard_enter(&guard, S2R_SOC_WATCHDOG_S);
+        hv_pmp_t8142_sleep_woke(&s->pmp);
+        wdt_s2r_guard_exit(&guard);
+    }
 
     a.cluster_late = s->s.cluster_late;
-    a.ps_late = s->s.ps_late + s->x.late; /* 24 */
+    a.ps_late = s->s.ps_late + s->x.late + s->c.late; /* 24 */
     a.cfg_lost = s->s.cfg_lost;
     a.pcie_late = s->p.late;
     a.rtc_ret = s->c.rtc_ret;

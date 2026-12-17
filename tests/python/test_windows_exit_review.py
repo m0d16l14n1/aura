@@ -45,7 +45,7 @@ def test_nvme_close_has_its_own_watchdog_budget():
     in_order(fn, ["wdt_arm_backstop(HV_WINDOWS_RESTART_BACKSTOP_S)",
                   "wdt_arm_backstop(HV_WINDOWS_RESTART_NVME_S)",
                   "hv_guest_nvme_reset_close()", "hv_ahci_nvme_reset_close()",
-                  "wdt_arm_backstop(own_nvme_down ?", "SMC_MBSE_PHRA"])
+                  "wdt_arm_backstop(nvme_down ?", "SMC_MBSE_PHRA"])
 
 
 def test_every_exit_step_has_its_own_note():

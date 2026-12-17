@@ -577,6 +577,8 @@ bool hv_windows_guest_entered(void)
 }
 
 static bool hv_windows_hib_requested;
+static bool hv_windows_hib_active;
+static int hv_windows_exit_once;
 
 bool hv_guest_nvme_reset_close(void)
 {
@@ -1683,8 +1685,9 @@ static void hv_t8103_prepare_board(bool standalone)
 /*
  * The watchdog that bounds a restart. Outside the NVMe close every step is short (2 s SMC waits).
  * The close of a session aura itself owns is not: 12 s for the controller lock, 30 s for the flush,
- * 2 s for the queues and up to 10 s of CC.SHN, then 5 s for a guest's own controller. A reset in
- * the middle of it would drop the writes it waits for, so it gets a budget of its own.
+ * 2 s for the queues and up to 10 s of CC.SHN, then up to 10 s for a guest's own controller
+ * (5 s CC.SHN + 5 s CSTS.RDY). A reset in the middle of it would drop the writes it waits for,
+ * so it gets a budget of its own.
  */
 #define HV_WINDOWS_RESTART_BACKSTOP_S 20
 #define HV_WINDOWS_RESTART_NVME_S     90
@@ -1694,11 +1697,12 @@ static void hv_windows_standalone_power_off(void)
     /* PSCI SYSTEM_OFF: power off like Linux macsmc-reboot (MBSE = offw, PMU shutdown flag,
      * then MBSE = off1). Fall back to clearing the PMU flag and rebooting if SMC declines. */
     wdt_arm_backstop(HV_WINDOWS_RESTART_NVME_S);
+    reboot_set_guest_restart();
     pmu_set_win_note(PMU_WIN_OFF);
     bool own_nvme_down = hv_ahci_nvme_reset_close();
     bool guest_nvme_down = hv_guest_nvme_reset_close();
     bool nvme_down = own_nvme_down && guest_nvme_down;
-    wdt_arm_backstop(HV_WINDOWS_RESTART_BACKSTOP_S);
+    wdt_arm_backstop(nvme_down ? HV_WINDOWS_RESTART_BACKSTOP_S : HV_WINDOWS_RESTART_NVME_S);
     if (!nvme_down) {
         pmu_set_win_note(PMU_WIN_OFF_NVME);
         printf("HV: standalone power-off skipped: NVMe close not confirmed\n");
@@ -1766,8 +1770,8 @@ static void hv_windows_standalone_restart(void)
     bool own_nvme_down = hv_ahci_nvme_reset_close();
     bool nvme_down = own_nvme_down && guest_nvme_down;
     pmu_set_win_note(nvme_down ? PMU_WIN_NVME_CLOSED : PMU_WIN_NVME_OPEN);
-    /* flush_and_reboot() tries a close of aura's own session that failed once more. */
-    wdt_arm_backstop(own_nvme_down ? HV_WINDOWS_RESTART_BACKSTOP_S : HV_WINDOWS_RESTART_NVME_S);
+    /* flush_and_reboot() retries a failed NVMe close once more. */
+    wdt_arm_backstop(nvme_down ? HV_WINDOWS_RESTART_BACKSTOP_S : HV_WINDOWS_RESTART_NVME_S);
 
     if (smc) {
         if (nvme_down) {
@@ -1841,8 +1845,10 @@ static void hv_standalone_serror_check(const char *after)
  *
  * Without winhib=1 none of this happens and the guest layout is unchanged.
  */
-#define HV_WINDOWS_HIBER_WRITE_PROPERTY "aura,windows-hiber-write-v1"
-#define HV_WINDOWS_HIB_GUEST_OFFSET     (512UL << 20)
+#define HV_WINDOWS_HIBER_WRITE_PROPERTY  "aura,windows-hiber-write-v1"
+#define HV_WINDOWS_HIBER_LAYOUT_PROPERTY "aura,windows-hiber-layout-v1"
+#define HV_WINDOWS_HIB_GUEST_OFFSET      (512UL << 20)
+#define HV_WINDOWS_HIB_DT_SLOT           (2UL << 20)
 
 void hv_windows_set_hib(bool on)
 {
@@ -2163,18 +2169,27 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
             guest_phys_base = mtp_stage + mtp_stage_size;
     }
     guest_phys_base = ALIGN_UP(guest_phys_base, 16UL << 20);
-    if (chip_id == T8142 && hv_windows_hib_requested) {
-        u64 hib_base = cur_boot_args.phys_base + HV_WINDOWS_HIB_GUEST_OFFSET;
-        if (guest_phys_base <= hib_base)
-            guest_phys_base = hib_base;
-        else
-            printf("HV: winhib: aura's heap reaches past RAM base + 0x%lx; guest RAM moves to "
-                   "0x%lx and a saved hibernation image will not resume\n",
-                   HV_WINDOWS_HIB_GUEST_OFFSET, guest_phys_base);
-        printf("HV: winhib: guest RAM [0x%lx, 0x%lx), RAM [0x%lx, +0x%lx)\n", guest_phys_base,
-               mem_top, cur_boot_args.phys_base, cur_boot_args.mem_size);
-    }
+    hv_windows_hib_active = false;
+    u64 hib_dt_base = 0;
     size_t adt_cap = ALIGN_UP(cur_boot_args.devtree_size + SZ_16K, SZ_16K);
+    if (chip_id == T8142 && hv_windows_hib_requested) {
+        u64 hib_base = ALIGN_UP(cur_boot_args.phys_base + HV_WINDOWS_HIB_GUEST_OFFSET, 32UL << 20);
+        u64 slot = hib_base - HV_WINDOWS_HIB_DT_SLOT;
+        if (guest_phys_base <= slot && cur_boot_args.devtree_size + SZ_16K <= HV_WINDOWS_HIB_DT_SLOT &&
+            hib_base < mem_top) {
+            guest_phys_base = hib_base;
+            hib_dt_base = slot;
+            /* Fixed 2 MiB ADT cap keeps mu_base/guest_ba/top_of_kernel_data invariant across boots. */
+            adt_cap = HV_WINDOWS_HIB_DT_SLOT;
+            hv_windows_hib_active = true;
+        } else {
+            printf("HV: winhib: withdrawn (heap 0x%lx, slot 0x%lx, adt 0x%x, mem_top 0x%lx)\n",
+                   guest_phys_base, slot, cur_boot_args.devtree_size, mem_top);
+        }
+        printf("HV: winhib: %s, guest RAM [0x%lx, 0x%lx), RAM [0x%lx, +0x%lx)\n",
+               hv_windows_hib_active ? "active" : "inactive", guest_phys_base, mem_top,
+               cur_boot_args.phys_base, cur_boot_args.mem_size);
+    }
     size_t guest_adt_size = cur_boot_args.devtree_size;
     u64 cursor = guest_phys_base + (16UL << 20);
     void *guest_adt = (void *)cursor;
@@ -2215,13 +2230,25 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
             else
                 printf("HV: standalone failed to insert /chosen/%s\n", HV_WINDOWS_S0IX_PROPERTY);
         }
-        if (hv_windows_hib_requested) {
+        if (hv_windows_hib_active) {
+            u64 layout[4] = {
+                guest_phys_base,
+                mem_top,
+                hib_dt_base,
+                guest_phys_base ^ (mem_top << 13) ^ (u64)mu_base ^
+                    ((u64)ALIGN_UP(cursor, SZ_16K) >> 7),
+            };
             if (hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
-                                             HV_WINDOWS_HIBER_WRITE_PROPERTY, &one, sizeof(one)))
-                printf("HV: Windows hibernation writes allowed (winhib=1)\n");
-            else
-                printf("HV: standalone failed to insert /chosen/%s\n",
-                       HV_WINDOWS_HIBER_WRITE_PROPERTY);
+                                             HV_WINDOWS_HIBER_LAYOUT_PROPERTY, layout,
+                                             sizeof(layout)) &&
+                hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
+                                             HV_WINDOWS_HIBER_WRITE_PROPERTY, &one, sizeof(one))) {
+                printf("HV: Windows hibernation writes allowed (winhib=1, dt_slot=0x%lx)\n",
+                       hib_dt_base);
+            } else {
+                hv_windows_hib_active = false;
+                printf("HV: winhib: failed to insert /chosen properties; withdrawn\n");
+            }
         }
         hv_s2r_soc_tag_init(); /* hv_s2r_soc.h 17: hibernation needs it, winsleep or not */
         hv_soc_sleep_init();
@@ -2290,6 +2317,12 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
         printf("HV: standalone failed to insert /chosen/aura,windows-cppc-v1; no _CPC\n");
 #endif
     memcpy(mu_base, mu_image, mu_size);
+    if (hv_windows_hib_active && hib_dt_base) {
+        /* Copy final patched ADT to the fixed slot outside guest RAM so winresume cannot clobber it. */
+        memset((void *)hib_dt_base, 0, HV_WINDOWS_HIB_DT_SLOT);
+        memcpy((void *)hib_dt_base, guest_adt, guest_adt_size);
+        dc_civac_range((void *)hib_dt_base, HV_WINDOWS_HIB_DT_SLOT);
+    }
 
     *guest_ba = cur_boot_args;
     guest_ba->phys_base = guest_phys_base;
@@ -2464,6 +2497,7 @@ static int hv_start_session(void *entry, u64 regs[4])
      * framebuffer before the guest sees it.
      */
     hv_windows_entered = true;
+    __atomic_store_n(&hv_windows_exit_once, 0, __ATOMIC_RELEASE);
     /* The host published aura,windows-cppc-v1 for this flag: Mu installs _CPC on the page. */
     bool cppc_ok = !(hv_windows_flags & HV_WINDOWS_CPPC) || hv_cppc_t8142_prepare() == 0;
     if (!cppc_ok)
@@ -3004,10 +3038,15 @@ void hv_windows_abort_guest(void)
  * the physical host remains in the proxy for an explicit subsequent boot. */
 void hv_windows_system_exit(bool reset)
 {
-    static int exit_once;
-
-    if (__atomic_exchange_n(&exit_once, 1, __ATOMIC_ACQ_REL) != 0)
-        return;
+    if (__atomic_exchange_n(&hv_windows_exit_once, 1, __ATOMIC_ACQ_REL) != 0) {
+        __atomic_and_fetch(&hv_cpus_in_guest, ~BIT(smp_id()), __ATOMIC_ACQ_REL);
+        if (standalone_mu_active && hv_windows_nested_el2_enabled()) {
+            sysop("msr daifset, #0xf");
+            while (1)
+                sysop("wfe");
+        }
+        hv_exit_guest();
+    }
     /* First of all: an exit that stops while the guest CPUs are collected is not a guest that
      * never asked for one. */
     if (standalone_mu_active)
@@ -3350,7 +3389,7 @@ u64 hv_standby_ctl(u64 op)
         return (u64)__atomic_load_n(&hv_standby_active, __ATOMIC_ACQUIRE) |
                ((u64)__atomic_load_n(&hv_standby_entries, __ATOMIC_RELAXED) << 32);
     if (op == HV_STANDBY_CTL_GET_CAPS)
-        return hv_s2r_caps_word(hv_windows_hib_requested);
+        return hv_s2r_caps_word(hv_windows_hib_active);
     if (op == HV_STANDBY_CTL_ENTER) {
         if (!hv_standby_wake_supported() || hv_s2r_standby_disabled())
             return 0;

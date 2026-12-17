@@ -34,11 +34,19 @@ static int gpu_raise(const struct hv_s2r_t8142_io *io, uint32_t entry)
 /* 8, 9 */
 static void gpu_cpu_off(struct hv_s2r_ans *r, const struct hv_s2r_ans_io *asc)
 {
+    if (asc->faulted(asc->ctx)) {
+        r->faulted = true;
+        return;
+    }
     r->status = asc->cpu_r32(asc->ctx, ASC_CPU_STATUS);
     asc->recv_enable(asc->ctx, false);
-    asc->cpu_w32(asc->ctx, ASC_CPU_CONTROL, asc->cpu_r32(asc->ctx, ASC_CPU_CONTROL) & ~ASC_RUN);
-    asc->cpu_w32(asc->ctx, ASC_CPU_CONTROL,
-                 asc->cpu_r32(asc->ctx, ASC_CPU_CONTROL) & ~ASC_STOP_SECOND);
+    if (!asc->faulted(asc->ctx)) {
+        uint32_t ctrl = asc->cpu_r32(asc->ctx, ASC_CPU_CONTROL);
+        asc->cpu_w32(asc->ctx, ASC_CPU_CONTROL, ctrl & ~ASC_RUN);
+        ctrl = asc->cpu_r32(asc->ctx, ASC_CPU_CONTROL);
+        asc->cpu_w32(asc->ctx, ASC_CPU_CONTROL, ctrl & ~ASC_STOP_SECOND);
+        (void)asc->cpu_r32(asc->ctx, ASC_CPU_CONTROL);
+    }
     r->faulted = asc->faulted(asc->ctx);
 }
 
@@ -56,8 +64,11 @@ void hv_s2r_t8142_gpu_stop(struct hv_s2r_t8142_gpu *g, const struct hv_s2r_t8142
     if (!g->raise_late) { /* 2 */
         /* 5, 6: both idle before either stops */
         for (unsigned int i = 0; i < HV_S2R_T8142_GPU_ROLES; i++) {
-            if (!(asc[i]->cpu_r32(asc[i]->ctx, ASC_CPU_CONTROL) & ASC_RUN))
+            uint32_t ctrl = asc[i]->cpu_r32(asc[i]->ctx, ASC_CPU_CONTROL);
+            if (asc[i]->faulted(asc[i]->ctx) || !(ctrl & ASC_RUN)) {
+                g->role[i].faulted = asc[i]->faulted(asc[i]->ctx);
                 continue;
+            }
             g->stopped |= BIT32(i);
             hv_s2r_ans_arm(&g->role[i]);
             hv_s2r_ans_idle(&g->role[i], asc[i]); /* 7: whatever it answers */
@@ -67,10 +78,13 @@ void hv_s2r_t8142_gpu_stop(struct hv_s2r_t8142_gpu *g, const struct hv_s2r_t8142
                 gpu_cpu_off(&g->role[i], asc[i]);
     }
 
-    /* 11, 12 */
-    val = rd(io, HV_S2R_T8142_GPU_PS);
-    wr(io, HV_S2R_T8142_GPU_PS,
-       (val & ~(PS_AUTO_ENABLE | GPU_PS_BUSY | PS_FLAGS | PS_ACTUAL_MASK | PS_TARGET)) | PS_FLAGS);
+    /* 11, 12: clear PS_AUTO_ENABLE first and read back before lowering PS_TARGET (Linux shim.c). */
+    val = rd(io, HV_S2R_T8142_GPU_PS) & ~(GPU_PS_BUSY | PS_ACTUAL_MASK);
+    if (val & PS_AUTO_ENABLE) {
+        wr(io, HV_S2R_T8142_GPU_PS, val & ~(PS_AUTO_ENABLE | PS_FLAGS));
+        val = rd(io, HV_S2R_T8142_GPU_PS) & ~(GPU_PS_BUSY | PS_ACTUAL_MASK);
+    }
+    wr(io, HV_S2R_T8142_GPU_PS, (val & ~(PS_AUTO_ENABLE | PS_FLAGS | PS_TARGET)) | PS_FLAGS);
     g->lower_late =
         wait_for(io, HV_S2R_T8142_GPU_PS, PS_ACTUAL_MASK | GPU_PS_BUSY, 0, GPU_PS_TIMEOUT_US) != 0;
     g->lowered = rd(io, HV_S2R_T8142_GPU_PS);

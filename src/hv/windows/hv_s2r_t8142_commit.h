@@ -89,6 +89,7 @@ struct hv_s2r_t8142_commit {
     uint32_t armed;
     uint32_t alarm_touched;
     uint32_t wake_armed;
+    uint32_t wdt_routed;
     uint32_t wdt_marked;
     uint32_t pmp_lowered;
     uint64_t off_lowered;

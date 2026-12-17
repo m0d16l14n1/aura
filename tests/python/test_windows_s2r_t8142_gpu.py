@@ -108,7 +108,8 @@ static void cpu_w32(void *ctx, uint32_t off, uint32_t val)
     assert(off == HV_S2R_ANS_CPU_CONTROL && g->writes < 8);
     /* 6: nobody stops before both were told to idle; 8: the receive side first */
     for (int i = 0; i < 2; i++)
-        assert(!(role[i].control & RUN) || role[i].idle_seq || role[i].ap_state == NEVER);
+        assert(!(role[i].control & RUN) || role[i].idle_seq || role[i].ap_state == NEVER ||
+               role[i].fault);
     assert(g->recv_off_seq);
     g->wrote[g->writes++] = val;
     g->control = val;
@@ -313,7 +314,7 @@ static void no_answer(void)
     fresh();
     role[1].fault = true;
     stop();
-    assert(g.role[1].faulted && !g.role[0].faulted && g.stopped == 3);
+    assert(g.role[1].faulted && !g.role[0].faulted && g.stopped == 1);
 }
 
 /* 7, 10 */
