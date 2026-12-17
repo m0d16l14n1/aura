@@ -18,6 +18,7 @@
 #include "hv_s2r_t8142.h"
 #include "hv_s2r_t8142_commit.h"
 #include "hv_s2r_t8142_pcie.h"
+#include "hv_sep_j804.h"
 #include "hv_soc_sleep.h"
 #include "malloc.h"
 #include "memory.h"
@@ -423,6 +424,11 @@ static u64 s2r_soc_down(void *arg)
         s->refused = HV_S2R_SOC_MTP;
         return 0;
     }
+    /* 21: reads only too */
+    if (!hv_sep_soc_save()) {
+        s->refused = HV_S2R_SOC_SEP;
+        return 0;
+    }
 
     /* 18: before anything is armed; the buffer is read once, here */
     enum hv_s2r_smc_refusal m =
@@ -453,6 +459,17 @@ static u64 s2r_soc_down(void *arg)
     if (hv_s2r_aic_save(&s->aic, io, &soc_aic, soc_cfg, soc_cfg_words) != HV_S2R_AIC_OK) {
         hv_s2r_t8142_finish(&s->c, io);
         s->refused = HV_S2R_SOC_AIC;
+        return 0;
+    }
+    /* 21: the last step that can call the sleep off */
+    bool sep_lost;
+
+    if (!hv_sep_soc_stop(&sep_lost)) {
+        hv_s2r_aic_restore(&s->aic, io);
+        hv_s2r_t8142_finish(&s->c, io);
+        s->refused = HV_S2R_SOC_SEP;
+        if (sep_lost)
+            s->failure = HV_S2R_SOC_FAIL_SEP;
         return 0;
     }
     hv_s2r_t8142_extra_down(&s->c, io);
@@ -524,6 +541,7 @@ static void s2r_soc_up(void *arg)
         a.fabric_ret = hv_windows_n1_after_sleep();
     /* 20: under the watchdog, as the Linux driver's devices come after the SoC's own steps */
     a.mtp_lost = !hv_windows_mtp_soc_woke();
+    a.sep_lost = !hv_sep_soc_woke(); /* 21 */
     hv_s2r_t8142_finish(&s->c, io);
     s->after = soc_mark();
 
@@ -545,7 +563,8 @@ static void s2r_soc_up(void *arg)
 static bool soc_backs_off(enum hv_s2r_soc_verdict v)
 {
     return v == HV_S2R_SOC_PCIE || v == HV_S2R_SOC_PMU_BUSY || v == HV_S2R_SOC_NO_PMU ||
-           v == HV_S2R_SOC_AIC || v == HV_S2R_SOC_SMC_BUSY || v == HV_S2R_SOC_MTP;
+           v == HV_S2R_SOC_AIC || v == HV_S2R_SOC_SMC_BUSY || v == HV_S2R_SOC_MTP ||
+           v == HV_S2R_SOC_SEP;
 }
 
 static int soc_not(enum hv_s2r_soc_verdict v, u64 now)
@@ -598,6 +617,7 @@ int hv_s2r_soc_try(unsigned long long others, int proven)
         case HV_S2R_CPU_BOOT_REFUSED:
             return soc_not(HV_S2R_SOC_REFUSED, st.now);
         case HV_S2R_CPU_BOOT_NOT_DOWN:
+            soc_fail(soc->failure); /* 21: nothing slept, but something was lost on the way */
             return soc_not(soc->refused, st.now);
         case HV_S2R_CPU_BOOT_DIFF:
             soc_fail(soc->failure != HV_S2R_SOC_WHOLE ? soc->failure : HV_S2R_SOC_FAIL_REGS);

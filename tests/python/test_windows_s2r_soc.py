@@ -136,6 +136,7 @@ static void judge(void)
     a.clock_flags = 8;     /* PHYS_SKEW */
     assert(hv_s2r_soc_judge(&a) == HV_S2R_SOC_FAIL_CLOCK);
     a.rtc_ret = -1;        assert(hv_s2r_soc_judge(&a) == HV_S2R_SOC_FAIL_ALARM);
+    a.sep_lost = 1;        assert(hv_s2r_soc_judge(&a) == HV_S2R_SOC_FAIL_SEP);
     a.mtp_lost = 1;        assert(hv_s2r_soc_judge(&a) == HV_S2R_SOC_FAIL_MTP);
     a.fabric_ret = -5;     assert(hv_s2r_soc_judge(&a) == HV_S2R_SOC_FAIL_FABRIC);
     a.pcie_late = 4;       assert(hv_s2r_soc_judge(&a) == HV_S2R_SOC_FAIL_PCIE);
@@ -250,8 +251,9 @@ def test_down_in_the_commit_modules_order():
     soc = no_comments((WIN / "hv_s2r_soc.c").read_text())
     down = body(soc, "static u64 s2r_soc_down(void *arg)")
     in_order(down, [
-        "hv_windows_mtp_soc_save(", "hv_s2r_smc_prepare(", "s2r_soc_clean(", "hv_s2r_cpu_boot_arm(", "hv_s2r_t8142_prepare(",
-        "hv_s2r_aic_save(", "hv_s2r_t8142_extra_down(", "hv_s2r_t8142_usb_down(",
+        "hv_windows_mtp_soc_save(", "hv_sep_soc_save(", "hv_s2r_smc_prepare(", "s2r_soc_clean(",
+        "hv_s2r_cpu_boot_arm(", "hv_s2r_t8142_prepare(", "hv_s2r_aic_save(", "hv_sep_soc_stop(",
+        "hv_s2r_t8142_extra_down(", "hv_s2r_t8142_usb_down(",
         "hv_s2r_t8142_pcie_down(", "hv_s2r_t8142_pmp_down(", "hv_s2r_smc_stop(",
         "hv_s2r_t8142_last_watchdog(", "hv_s2r_t8142_memory_down(",
         "hv_s2r_t8142_power_down(", "s2r_soc_clean_last(", "hv_s2r_t8142_go(",
@@ -293,7 +295,8 @@ def test_up_in_order_and_time_fixed_before_any_core_runs():
     in_order(up, [
         "hv_s2r_aic_restore(", "hv_s2r_t8142_up(", "hv_s2r_t8142_woke(", "hv_s2r_smc_wake(",
         "hv_s2r_smc_word(", "hv_s2r_t8142_pcie_up(",
-        "hv_windows_n1_after_sleep(", "hv_windows_mtp_soc_woke(", "hv_s2r_t8142_finish(", "hv_s2r_clock_judge(",
+        "hv_windows_n1_after_sleep(", "hv_windows_mtp_soc_woke(", "hv_sep_soc_woke(",
+        "hv_s2r_t8142_finish(", "hv_s2r_clock_judge(",
         "hv_s2r_cpu_shift_saved(", "hv_add_time(", "timer_windows_offset",
     ])
     cpu = no_comments((WIN / "hv_s2r_cpu.c").read_text())
@@ -429,11 +432,12 @@ def test_smc_refusals_back_off_and_numbers_stay():
         "HV_S2R_SOC_PENDING", "HV_S2R_SOC_BACKOFF", "HV_S2R_SOC_PCIE", "HV_S2R_SOC_PMU_BUSY",
         "HV_S2R_SOC_NO_PMU", "HV_S2R_SOC_AIC", "HV_S2R_SOC_REFUSED"]
     assert names[14:] == ["HV_S2R_SOC_SMC_NO_BUFFER", "HV_S2R_SOC_SMC_BUSY",
-                          "HV_S2R_SOC_SMC_OWED", "HV_S2R_SOC_MTP", "HV_S2R_SOC_VERDICTS"]
+                          "HV_S2R_SOC_SMC_OWED", "HV_S2R_SOC_MTP", "HV_S2R_SOC_SEP",
+                          "HV_S2R_SOC_VERDICTS"]
     fails = re.findall(r"(HV_S2R_SOC_[A-Z_]+)", body(h, "enum hv_s2r_soc_failure"))
     assert fails == ["HV_S2R_SOC_WHOLE"] + ["HV_S2R_SOC_FAIL_" + n for n in (
         "CLUSTER", "DOMAIN", "MEMORY", "PCIE", "FABRIC", "ALARM", "CLOCK", "REGS", "CPUS",
-        "MTP")] + ["HV_S2R_SOC_FAILURES"]
+        "MTP", "SEP")] + ["HV_S2R_SOC_FAILURES"]
     soc = no_comments((WIN / "hv_s2r_soc.c").read_text())
     backs = body(soc, "static bool soc_backs_off(enum hv_s2r_soc_verdict v)")
     assert "HV_S2R_SOC_SMC_BUSY" in backs and "SMC_NO_BUFFER" not in backs
@@ -451,6 +455,27 @@ def test_mtp_lost_is_a_failure_and_its_refusal_backs_off():
     up = body(soc, "static void s2r_soc_up(void *arg)")
     assert re.search(r"\n    a\.mtp_lost = !hv_windows_mtp_soc_woke\(\);", up)
     assert "HV_S2R_SOC_MTP" in body(soc, "static bool soc_backs_off(enum hv_s2r_soc_verdict v)")
+
+
+def test_sep_is_told_after_every_refusal():
+    """21: what refuses early has nothing to undo; the stop is the last that can call it off, and
+    gives the AIC and the PMU back.  A SEP lost there stops the sleeps though nothing slept."""
+    soc = no_comments((WIN / "hv_s2r_soc.c").read_text())
+    down = body(soc, "static u64 s2r_soc_down(void *arg)")
+    assert re.search(r"if \(!hv_sep_soc_save\(\)\) \{\s*s->refused = HV_S2R_SOC_SEP;"
+                     r"\s*return 0;\s*\}", down)
+    told = down.index("hv_sep_soc_stop(")
+    undo = body(down[told:], "hv_sep_soc_stop(")
+    in_order(undo, ["hv_s2r_aic_restore(", "hv_s2r_t8142_finish(", "HV_S2R_SOC_SEP",
+                    "if (sep_lost)", "s->failure = HV_S2R_SOC_FAIL_SEP", "return 0"])
+    after = down[told:].replace(undo, "", 1)
+    assert "return" not in after
+    up = body(soc, "static void s2r_soc_up(void *arg)")
+    assert re.search(r"\n    a\.sep_lost = !hv_sep_soc_woke\(\);", up)
+    assert "HV_S2R_SOC_SEP" in body(soc, "static bool soc_backs_off(enum hv_s2r_soc_verdict v)")
+    tried = body(soc, "int hv_s2r_soc_try(")
+    in_order(tried[tried.index("case HV_S2R_CPU_BOOT_NOT_DOWN"):],
+             ["soc_fail(soc->failure)", "return soc_not(soc->refused"])
 
 
 def test_smc_steps_owed_hold_the_next_sleep():
