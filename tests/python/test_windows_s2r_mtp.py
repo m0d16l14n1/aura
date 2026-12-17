@@ -430,6 +430,3 @@ def test_mtp_glue():
     stby = _body(hv, "u64 hv_standby_ctl(u64 op)")
     exit_ = _body(stby, "if (op == HV_STANDBY_CTL_EXIT)")
     assert "hv_windows_mtp_ap_power(HV_S2R_MTP_WANT_ON)" in exit_
-    # 9: aura's running MTP still refuses the SoC's sleep until the wake checks dart-mtp
-    sleep = (WIN / "hv_soc_sleep.c").read_text()
-    assert "s.el2_user = hv_windows_mtp_active() || hv_fb_shadow_running();" in sleep

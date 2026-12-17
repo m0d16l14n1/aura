@@ -13,6 +13,7 @@
 #include "hv.h"
 #ifdef AURA_WINDOWS
 #include "hv_s2r_mtp.h"
+#include "hv_s2r_mtp_dart.h"
 #include "hv_s2r_soc.h"
 #endif
 #include "iova.h"
@@ -139,6 +140,8 @@ static struct {
     u32 ap_want;
     u64 ap_word;
     struct hv_s2r_mtp ap; /* the poller's only, under busy */
+    struct hv_s2r_mtp_dart kept; /* a SoC sleep's, the boot core's only */
+    int kept_exc;                /* exc_count when its reads began */
 } mtp;
 
 static const struct mtp_board_profile *select_board(const char *model, u32 model_len)
@@ -544,6 +547,108 @@ void hv_windows_mtp_poll(void)
         }
     }
     __atomic_store_n(&mtp.busy, 0, __ATOMIC_RELEASE);
+}
+
+/* hv_s2r_mtp_dart.h: dart-mtp's window, the MTP's CPU and mailbox, across a sleep of the SoC */
+static u32 mtp_kept_r32(void *ctx, u32 offset)
+{
+    (void)ctx;
+    return read32(mtp.dart_base + offset);
+}
+
+static void mtp_kept_w32(void *ctx, u32 offset, u32 val)
+{
+    (void)ctx;
+    write32(mtp.dart_base + offset, val);
+}
+
+static bool mtp_kept_running(void *ctx)
+{
+    (void)ctx;
+    return asc_cpu_running(mtp.asc);
+}
+
+static bool mtp_kept_message(void *ctx)
+{
+    (void)ctx;
+    return asc_can_recv(mtp.asc);
+}
+
+static bool mtp_kept_faulted(void *ctx)
+{
+    (void)ctx;
+    sysop("dsb sy"); /* a write's fault too */
+    return exc_count != mtp.kept_exc;
+}
+
+static void mtp_kept_delay(void *ctx, u32 us)
+{
+    (void)ctx;
+    udelay(us);
+}
+
+static const struct hv_s2r_mtp_dart_io mtp_kept_io = {
+    .r32 = mtp_kept_r32,
+    .w32 = mtp_kept_w32,
+    .cpu_running = mtp_kept_running,
+    .message = mtp_kept_message,
+    .faulted = mtp_kept_faulted,
+    .delay_us = mtp_kept_delay,
+};
+
+/* hv_s2r_mtp_dart.h, 1: the guest's wish read now, the word from the last tick */
+static bool mtp_rests(void)
+{
+    u64 word = __atomic_load_n(&mtp.ap_word, __ATOMIC_ACQUIRE);
+
+    return hv_s2r_mtp_rests(word, __atomic_load_n(&mtp.ap_want, __ATOMIC_ACQUIRE));
+}
+
+bool hv_windows_mtp_holds_soc(void)
+{
+    return hv_windows_mtp_active() && !mtp_rests();
+}
+
+bool hv_windows_mtp_soc_save(void)
+{
+    if (!hv_windows_mtp_active() || !mtp.rtkit) {
+        mtp.kept.taken = false; /* 10 */
+        return true;
+    }
+
+    enum exc_guard_t saved = exc_guard;
+    exc_guard = GUARD_MARK | GUARD_SILENT;
+    mtp.kept_exc = exc_count;
+    enum hv_s2r_mtp_save r =
+        hv_s2r_mtp_dart_save(&mtp.kept, &mtp_kept_io, mtp.board->dart_sid, mtp_rests(),
+                             __atomic_load_n(&mtp.busy, __ATOMIC_ACQUIRE));
+    exc_guard = saved;
+    if (r > HV_S2R_MTP_SAVE_BUSY)
+        printf("mtp-handoff: no SoC sleep: the MTP is not as aura set it up (%u: enable %#x "
+               "TCR %#x TTBR %#x)\n",
+               r, mtp.kept.enable, mtp.kept.tcr, mtp.kept.ttbr);
+    return r == HV_S2R_MTP_SAVE_OK;
+}
+
+bool hv_windows_mtp_soc_woke(void)
+{
+    if (!mtp.kept.taken)
+        return true;
+    __atomic_store_n(&mtp.next_poll, 0, __ATOMIC_RELAXED); /* 11 */
+
+    enum exc_guard_t saved = exc_guard;
+    exc_guard = GUARD_MARK | GUARD_SILENT;
+    mtp.kept_exc = exc_count;
+    enum hv_s2r_mtp_woke r = hv_s2r_mtp_dart_woke(&mtp.kept, &mtp_kept_io);
+    exc_guard = saved;
+    if (r == HV_S2R_MTP_WOKE_KEPT)
+        return true;
+    /* 6: given up, not failed: hv_windows_mtp_report() would abort the guest for that */
+    __atomic_store_n(&mtp.ready, false, __ATOMIC_RELEASE);
+    printf("mtp-handoff: the MTP did not come through the SoC sleep (%u); no keyboard and "
+           "trackpad until a reboot\n",
+           r);
+    return false;
 }
 
 bool hv_windows_mtp_active(void)

@@ -104,6 +104,12 @@
  *     standing reason (HV_S2R_SOC_SMC_OWED), until op 7 takes a buffer again.  The driver takes
  *     the allowance back before that op (16), and gives it again only after its steps, so the
  *     latch is never needed past it.  A buffer refused, or a 0 (the driver going), leaves it.
+ * 20. The MTP, which runs on through the sleep, and whose session and DART are aura's.  Before
+ *     the commit it must be idle, its mailbox empty and its DART as aura set it up
+ *     (hv_s2r_mtp_dart.h): checked first on the way down, where a refusal has nothing to undo,
+ *     and backed off from (HV_S2R_SOC_MTP).  On the way back its DART is looked at under the
+ *     watchdog, before any core can run the poller; one that lost its state costs the keyboard
+ *     and the trackpad until a reboot, and stops the sleeps (HV_S2R_SOC_FAIL_MTP).
  *
  * Kept free of other aura headers so the host tests can compile it alone.
  */
@@ -134,6 +140,7 @@ enum hv_s2r_soc_verdict {
     HV_S2R_SOC_SMC_NO_BUFFER, /* the guest's SMC driver gave no buffer (18) */
     HV_S2R_SOC_SMC_BUSY,      /* a message waits in the SMC's mailbox (18) */
     HV_S2R_SOC_SMC_OWED,      /* the guest has not taken the last wake's SMC steps (19) */
+    HV_S2R_SOC_MTP,           /* the MTP or its DART is not ready to be left (20) */
     HV_S2R_SOC_VERDICTS,
 };
 
@@ -149,6 +156,7 @@ enum hv_s2r_soc_failure {
     HV_S2R_SOC_FAIL_CLOCK,   /* the guest's time could not be made right (13) */
     HV_S2R_SOC_FAIL_REGS,    /* the boot core's registers did not come back */
     HV_S2R_SOC_FAIL_CPUS,    /* another core did not come back whole */
+    HV_S2R_SOC_FAIL_MTP,     /* the MTP's DART lost its state: no keyboard, no trackpad (20) */
     HV_S2R_SOC_FAILURES,
 };
 
@@ -252,6 +260,7 @@ struct hv_s2r_soc_after {
     unsigned int cluster_late, ps_late, cfg_lost; /* struct hv_s2r_t8142 */
     unsigned int pcie_late;                       /* struct hv_s2r_t8142_pcie */
     int fabric_ret;                               /* hv_windows_n1_after_sleep(), 0 if not run */
+    int mtp_lost;                                 /* hv_windows_mtp_soc_woke() gave it up (20) */
     int rtc_ret;                                  /* struct hv_s2r_t8142_commit */
     unsigned int clock_flags;                     /* struct hv_s2r_clock */
 };
@@ -270,6 +279,8 @@ static inline enum hv_s2r_soc_failure hv_s2r_soc_judge(const struct hv_s2r_soc_a
         return HV_S2R_SOC_FAIL_PCIE;
     if (a->fabric_ret)
         return HV_S2R_SOC_FAIL_FABRIC;
+    if (a->mtp_lost)
+        return HV_S2R_SOC_FAIL_MTP;
     if (a->rtc_ret)
         return HV_S2R_SOC_FAIL_ALARM;
     if (a->clock_flags & HV_S2R_SOC_CLOCK_STOPS)

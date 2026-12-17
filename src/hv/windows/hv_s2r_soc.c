@@ -21,6 +21,7 @@
 #include "hv_soc_sleep.h"
 #include "malloc.h"
 #include "memory.h"
+#include "mtp_handoff.h"
 #include "soc.h"
 #include "string.h"
 #include "utils.h"
@@ -416,6 +417,13 @@ static u64 s2r_soc_down(void *arg)
 {
     struct s2r_soc *s = arg;
     const struct hv_s2r_t8142_io *io = &soc_io;
+
+    /* 20: reads only, before anything is armed */
+    if (!hv_windows_mtp_soc_save()) {
+        s->refused = HV_S2R_SOC_MTP;
+        return 0;
+    }
+
     /* 18: before anything is armed; the buffer is read once, here */
     enum hv_s2r_smc_refusal m =
         hv_s2r_smc_prepare(&s->smc, &soc_smc_io, soc_smc_base, soc_smc_size,
@@ -514,6 +522,8 @@ static void s2r_soc_up(void *arg)
     hv_s2r_t8142_pcie_up(&s->p, io);
     if (s->p.fabric)
         a.fabric_ret = hv_windows_n1_after_sleep();
+    /* 20: under the watchdog, as the Linux driver's devices come after the SoC's own steps */
+    a.mtp_lost = !hv_windows_mtp_soc_woke();
     hv_s2r_t8142_finish(&s->c, io);
     s->after = soc_mark();
 
@@ -535,7 +545,7 @@ static void s2r_soc_up(void *arg)
 static bool soc_backs_off(enum hv_s2r_soc_verdict v)
 {
     return v == HV_S2R_SOC_PCIE || v == HV_S2R_SOC_PMU_BUSY || v == HV_S2R_SOC_NO_PMU ||
-           v == HV_S2R_SOC_AIC || v == HV_S2R_SOC_SMC_BUSY;
+           v == HV_S2R_SOC_AIC || v == HV_S2R_SOC_SMC_BUSY || v == HV_S2R_SOC_MTP;
 }
 
 static int soc_not(enum hv_s2r_soc_verdict v, u64 now)
