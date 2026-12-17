@@ -9,9 +9,11 @@
 #include "aic.h"
 #include "asc.h"
 #include "cpu_regs.h"
+#include "exception.h"
 #include "hv.h"
 #include "hv_s2r.h"
 #include "hv_s2r_aic.h"
+#include "hv_s2r_ans.h"
 #include "hv_s2r_clock.h"
 #include "hv_s2r_cpu.h"
 #include "hv_s2r_smc.h"
@@ -23,6 +25,7 @@
 #include "malloc.h"
 #include "memory.h"
 #include "mtp_handoff.h"
+#include "pmgr.h"
 #include "soc.h"
 #include "string.h"
 #include "utils.h"
@@ -59,6 +62,8 @@ struct s2r_soc {
     struct hv_s2r_t8142_pcie p;
     struct hv_s2r_aic aic;
     struct hv_s2r_smc smc; /* 18 */
+    struct hv_s2r_ans ans; /* 22 */
+    enum hv_s2r_ans_check ans_refused;
 } ALIGNED(128);
 
 static struct s2r_soc *soc;
@@ -189,6 +194,178 @@ static struct hv_s2r_smc_io soc_smc_io = {
     .udelay = soc_smc_udelay,
 };
 
+/* 22: the SSD's NVMe registers (reg[9] of T8142's split BAR, as nvme.c reads them), its CPU's
+ * (reg[0]) and its mailbox; register faults are counted, as the SEP's are. */
+struct soc_ans_hw {
+    u64 nvme;
+    u64 cpu;
+    asc_dev_t *asc;
+};
+
+static struct soc_ans_hw soc_ans_hw;
+static bool soc_ans_have;
+static int soc_ans_exc;
+
+static bool soc_ans_powered(void *ctx)
+{
+    (void)ctx;
+    return pmgr_adt_is_powered("/arm-io/ans") == 1;
+}
+
+static uint32_t soc_ans_nvme_r32(void *ctx, uint32_t off)
+{
+    return read32(((struct soc_ans_hw *)ctx)->nvme + off);
+}
+
+static uint32_t soc_ans_cpu_r32(void *ctx, uint32_t off)
+{
+    return read32(((struct soc_ans_hw *)ctx)->cpu + off);
+}
+
+static void soc_ans_cpu_w32(void *ctx, uint32_t off, uint32_t val)
+{
+    write32(((struct soc_ans_hw *)ctx)->cpu + off, val);
+}
+
+static bool soc_ans_can_send(void *ctx)
+{
+    return asc_can_send(((struct soc_ans_hw *)ctx)->asc);
+}
+
+static bool soc_ans_can_recv(void *ctx)
+{
+    return asc_can_recv(((struct soc_ans_hw *)ctx)->asc);
+}
+
+static bool soc_ans_send(void *ctx, uint64_t msg0, uint32_t ep)
+{
+    struct asc_message m = {.msg0 = msg0, .msg1 = ep};
+
+    return asc_send(((struct soc_ans_hw *)ctx)->asc, &m);
+}
+
+static bool soc_ans_recv(void *ctx, uint64_t *msg0, uint32_t *ep)
+{
+    struct asc_message m;
+
+    if (!asc_recv(((struct soc_ans_hw *)ctx)->asc, &m))
+        return false;
+    *msg0 = m.msg0;
+    *ep = m.msg1 & 0xff;
+    return true;
+}
+
+static void soc_ans_recv_enable(void *ctx, bool on)
+{
+    asc_i2a_enable(((struct soc_ans_hw *)ctx)->asc, on);
+}
+
+static bool soc_ans_faulted(void *ctx)
+{
+    (void)ctx;
+    sysop("dsb sy"); /* a write's fault too */
+    return exc_count != soc_ans_exc;
+}
+
+static const struct hv_s2r_ans_io soc_ans_io = {
+    .ctx = &soc_ans_hw,
+    .powered = soc_ans_powered,
+    .nvme_r32 = soc_ans_nvme_r32,
+    .cpu_r32 = soc_ans_cpu_r32,
+    .cpu_w32 = soc_ans_cpu_w32,
+    .can_send = soc_ans_can_send,
+    .can_recv = soc_ans_can_recv,
+    .send = soc_ans_send,
+    .recv = soc_ans_recv,
+    .recv_enable = soc_ans_recv_enable,
+    .faulted = soc_ans_faulted,
+    .delay_us = soc_delay,
+};
+
+/* 22: the windows hv_s2r_ans.c reads, from the ADT */
+static bool soc_ans_init(void)
+{
+    int path[8];
+    int node = adt_path_offset_trace(adt, "/arm-io/ans", path);
+    u32 secure_len = 0;
+    u64 nvme = 0, nvme_size = 0, cpu = 0, cpu_size = 0;
+
+    if (node < 0 || !adt_getprop(adt, node, "nvme-secure-bar", &secure_len) || secure_len ||
+        !adt_is_compatible(adt, node, "iop,ascwrap-v6")) {
+        printf("HV: s2r: soc: ANS is not the split-BAR ascwrap-v6 one nvme.c knows\n");
+        return false;
+    }
+    if (adt_get_reg(adt, path, "reg", 9, &nvme, &nvme_size) < 0 || !nvme ||
+        nvme_size < HV_S2R_ANS_CSTS + sizeof(u32) ||
+        adt_get_reg(adt, path, "reg", 0, &cpu, &cpu_size) < 0 || !cpu ||
+        cpu_size < HV_S2R_ANS_CPU_STATUS + sizeof(u32)) {
+        printf("HV: s2r: soc: no ANS NVMe or CPU window in the ADT\n");
+        return false;
+    }
+    /* 2: the boot disk is on now; a power state that cannot be read would refuse every sleep */
+    int powered = pmgr_adt_is_powered("/arm-io/ans");
+    if (powered != 1) {
+        printf("HV: s2r: soc: the ANS power state reads %d, not on\n", powered);
+        return false;
+    }
+    soc_ans_hw.asc = asc_init("/arm-io/ans");
+    if (!soc_ans_hw.asc || asc_is_v8(soc_ans_hw.asc)) {
+        printf("HV: s2r: soc: no ANS mailbox aura can drive\n");
+        return false;
+    }
+    soc_ans_hw.nvme = nvme;
+    soc_ans_hw.cpu = cpu;
+    soc_ans_have = true;
+    return true;
+}
+
+/* 22: reads only.  An OK of the second call is what lets the stop run. */
+static bool hv_s2r_soc_ans_check(struct s2r_soc *s)
+{
+    enum exc_guard_t saved = exc_guard;
+
+    exc_guard = GUARD_MARK | GUARD_SILENT;
+    soc_ans_exc = exc_count;
+    enum hv_s2r_ans_check r = hv_s2r_ans_check(&s->ans, &soc_ans_io, soc_ans_have);
+    exc_guard = saved;
+    if (r == HV_S2R_ANS_OK)
+        return true;
+    s->refused = HV_S2R_SOC_ANS;
+    s->ans_refused = r;
+    printf("HV: s2r: soc: no sleep: the SSD is not shut down for one (%u: CC 0x%x CSTS 0x%x CPU "
+           "0x%x)\n",
+           r, s->ans.cc, s->ans.csts, s->ans.status);
+    return false;
+}
+
+/* 22: after every refusal; never calls the sleep off */
+static void soc_ans_stop(struct s2r_soc *s)
+{
+    enum exc_guard_t saved = exc_guard;
+
+    exc_guard = GUARD_MARK | GUARD_SILENT;
+    soc_ans_exc = exc_count;
+    hv_s2r_ans_stop(&s->ans, &soc_ans_io);
+    exc_guard = saved;
+}
+
+/* 22: under the watchdog, once the PCIe block is back */
+static void soc_ans_woke(struct s2r_soc *s)
+{
+    enum exc_guard_t saved = exc_guard;
+    struct hv_s2r_ans *a = &s->ans;
+
+    exc_guard = GUARD_MARK | GUARD_SILENT;
+    soc_ans_exc = exc_count;
+    hv_s2r_ans_woke(a, &soc_ans_io);
+    exc_guard = saved;
+    printf("HV: s2r: soc: ANS stop %u (AP 0x%x IOP 0x%x CPU 0x%x, %u us; %u read, %u echoed, %u "
+           "other, %u dropped%s)%s\n",
+           a->stop_error, a->ap_state, a->iop_state, a->status, a->stop_us, a->seen, a->echoed,
+           a->other, a->echoes_dropped, a->faulted ? ", faulted" : "",
+           a->woke_off ? "; its domain read off, its mailbox left as it was" : "");
+}
+
 /* 1 */
 static bool soc_windows_ok(const struct hv_s2r_t8142_window *w, size_t n, const char *what)
 {
@@ -303,6 +480,10 @@ void hv_s2r_soc_init(void)
         printf("HV: s2r: soc: the SMC cannot be told of the sleep; winsleep=5 stays off\n");
         return;
     }
+    if (!soc_ans_init()) {
+        printf("HV: s2r: soc: the SSD's coprocessor cannot be stopped; winsleep=5 stays off\n");
+        return;
+    }
     soc = memalign(__alignof__(*soc), sizeof(*soc));
     if (!soc || hv_s2r_cpu_boot_init()) {
         printf("HV: s2r: soc: no memory for the boot core's context; winsleep=5 stays off\n");
@@ -396,7 +577,8 @@ static void s2r_soc_clean(struct s2r_soc *s)
     dc_cvac_range((void *)_data_start, _bss_end - _data_start);
     dc_cvac_range(soc_cfg, soc_cfg_words * sizeof(*soc_cfg));
     dc_cvac_range(s, sizeof(*s));
-    asc_clean(soc_smc_asc); /* 18: the way back's mailbox */
+    asc_clean(soc_smc_asc);    /* 18: the way back's mailbox */
+    asc_clean(soc_ans_hw.asc); /* 22 */
     sysop("dsb sy");
 }
 
@@ -429,6 +611,9 @@ static u64 s2r_soc_down(void *arg)
         s->refused = HV_S2R_SOC_SEP;
         return 0;
     }
+    /* 22: reads only; the controller's word, whatever the guest's vote says */
+    if (!hv_s2r_soc_ans_check(s))
+        return 0;
 
     /* 18: before anything is armed; the buffer is read once, here */
     enum hv_s2r_smc_refusal m =
@@ -461,6 +646,13 @@ static u64 s2r_soc_down(void *arg)
         s->refused = HV_S2R_SOC_AIC;
         return 0;
     }
+    /* 22: the SSD again, after the AIC's mask: an I/O started since the first look calls it off */
+    if (!hv_s2r_soc_ans_check(s)) {
+        hv_s2r_aic_restore(&s->aic, io);
+        hv_s2r_t8142_finish(&s->c, io);
+        s->refused = HV_S2R_SOC_ANS;
+        return 0;
+    }
     /* 21: the last step that can call the sleep off */
     bool sep_lost;
 
@@ -472,6 +664,8 @@ static u64 s2r_soc_down(void *arg)
             s->failure = HV_S2R_SOC_FAIL_SEP;
         return 0;
     }
+    /* 22: the Linux driver's ANS last stop, before the PCIe block's ANS domains go down */
+    soc_ans_stop(s);
     hv_s2r_t8142_extra_down(&s->c, io);
     hv_s2r_t8142_usb_down(&s->s, io);
     hv_s2r_t8142_pcie_down(&s->p, io);
@@ -537,6 +731,7 @@ static void s2r_soc_up(void *arg)
         __atomic_store_n(&soc_smc_owed, true, __ATOMIC_RELEASE); /* 19 */
     __atomic_store_n(&soc_smc_last, word, __ATOMIC_RELEASE);
     hv_s2r_t8142_pcie_up(&s->p, io);
+    soc_ans_woke(s); /* 22 */
     if (s->p.fabric)
         a.fabric_ret = hv_windows_n1_after_sleep();
     /* 20: under the watchdog, as the Linux driver's devices come after the SoC's own steps */
@@ -564,7 +759,7 @@ static bool soc_backs_off(enum hv_s2r_soc_verdict v)
 {
     return v == HV_S2R_SOC_PCIE || v == HV_S2R_SOC_PMU_BUSY || v == HV_S2R_SOC_NO_PMU ||
            v == HV_S2R_SOC_AIC || v == HV_S2R_SOC_SMC_BUSY || v == HV_S2R_SOC_MTP ||
-           v == HV_S2R_SOC_SEP;
+           v == HV_S2R_SOC_SEP || v == HV_S2R_SOC_ANS;
 }
 
 static int soc_not(enum hv_s2r_soc_verdict v, u64 now)

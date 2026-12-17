@@ -118,6 +118,15 @@
  *     no sleep.  One that was told and did not go down is given up until a reboot, and so is
  *     one that does not wake: no Touch ID, no further sleep (HV_S2R_SOC_FAIL_SEP).  Windows
  *     runs on either way.
+ * 22. The SSD's coprocessor (ANS), whose controller, queues and RTKit session are the guest
+ *     storage driver's (hv_s2r_ans.h).  Its registers say whether the driver shut the
+ *     controller down for a sleep, whatever the guest's vote says: looked at with the MTP and
+ *     the SEP, where a refusal has nothing to undo, and again right before the SEP is told, where
+ *     the AIC and the PMU are given back; backed off from (HV_S2R_SOC_ANS).  No ANS window in the
+ *     ADT keeps winsleep=5 off: the PCIe block's domains would go down under a running SSD.  Its
+ *     last stop comes after the SEP's and before the PCIe block goes down; what it could not
+ *     finish is reported on the way back and is not a failure: the controller was already shut
+ *     down and the driver starts it again from a warm restart.
  *
  * Kept free of other aura headers so the host tests can compile it alone.
  */
@@ -150,6 +159,7 @@ enum hv_s2r_soc_verdict {
     HV_S2R_SOC_SMC_OWED,      /* the guest has not taken the last wake's SMC steps (19) */
     HV_S2R_SOC_MTP,           /* the MTP or its DART is not ready to be left (20) */
     HV_S2R_SOC_SEP,           /* the SEP cannot be told to sleep, or did not go down (21) */
+    HV_S2R_SOC_ANS,           /* the SSD's controller is not shut down for a sleep (22) */
     HV_S2R_SOC_VERDICTS,
 };
 
