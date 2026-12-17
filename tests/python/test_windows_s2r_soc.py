@@ -175,9 +175,30 @@ static void generation(void)
     assert(collisions == 0);
 }
 
+/* 5: an epoch's too-soon deadlines, for its report: a driver's poll shows as its period */
+static void soon(void)
+{
+    struct hv_s2r_soc_soon n = {0};
+
+    hv_s2r_soc_soon_note(&n, 1999);
+    assert(n.tries == 1 && n.near_ms == 1999 && n.far_ms == 1999);
+    hv_s2r_soc_soon_note(&n, 0);
+    hv_s2r_soc_soon_note(&n, 9999);
+    hv_s2r_soc_soon_note(&n, 500);
+    assert(n.tries == 4 && n.near_ms == 0 && n.far_ms == 9999);
+    /* the first note sets both ends, whatever a cleared one holds */
+    n = (struct hv_s2r_soc_soon){0};
+    hv_s2r_soc_soon_note(&n, 7000);
+    assert(n.near_ms == 7000 && n.far_ms == 7000);
+    n.tries = ~0u;
+    hv_s2r_soc_soon_note(&n, 3);
+    assert(n.tries == ~0u && n.near_ms == 3); /* saturates, keeps noting */
+}
+
 int main(void)
 {
     gates();
+    soon();
     generation();
     deadlines();
     shifts();
@@ -439,3 +460,21 @@ def test_smc_steps_owed_hold_the_next_sleep():
     assert re.search(r"\.smc_owed = __atomic_load_n\(&soc_smc_owed, __ATOMIC_ACQUIRE\)", try_)
     h = no_comments((WIN / "hv_s2r_soc.h").read_text())
     assert "int smc_owed;" in body(h, "struct hv_s2r_soc_state")
+
+
+def test_too_soon_deadlines_reported_at_the_epochs_end():
+    """5: every try the nearest guest timer turned down is noted with how far it was, and the
+    epoch's end prints the count and both ends, then starts again: TOO_SOON alone cannot say
+    whether a driver's poll or Windows' own timers keep the SoC up."""
+    soc = no_comments((WIN / "hv_s2r_soc.c").read_text())
+    assert re.search(r"static struct hv_s2r_soc_soon soc_soon;", soc)
+    try_ = body(soc, "int hv_s2r_soc_try(unsigned long long others, int proven)")
+    assert re.search(r"(\w+) = hv_s2r_soc_ms_left\(", try_)
+    ms = re.search(r"(\w+) = hv_s2r_soc_ms_left\(", try_).group(1)
+    assert f"hv_s2r_t8142_alarm_seconds({ms})" in try_
+    assert re.search(r"if \(v == HV_S2R_SOC_TOO_SOON\)\s*hv_s2r_soc_soon_note\(&soc_soon, "
+                     + ms + r"\);", try_)
+    in_order(try_, ["hv_s2r_soc_decide(", "hv_s2r_soc_soon_note(", "soc_not(v"])
+    end = body(soc, "void hv_s2r_soc_epoch_end(struct hv_s2r_report *r)")
+    assert re.search(r"if \(soc_soon\.tries\)\s*printf\(\"HV: s2r: soc: too soon", end)
+    in_order(end, ["soc_soon.far_ms", "memset(&soc_soon"])
