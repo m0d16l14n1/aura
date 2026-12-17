@@ -33,8 +33,12 @@
  *  2. The SMC reads a key's value from the buffer its session's INITIALIZE gave.  Sending another
  *     INITIALIZE here could move it under the guest's driver, so none is sent: the caller passes
  *     the guest's buffer, and prepare() refuses one that is 0, not on a 4-byte boundary (the
- *     window is device memory, read and written a word at a time), or whose 8 bytes are not
- *     inside the SMC's SRAM window the caller took from the ADT (hv_s2r_smc_buffer_ok()).
+ *     window is device memory, read and written a word at a time, hv_s2r_smc_sram_out() and
+ *     _in()), or whose 8 bytes are not inside the SMC's SRAM window the caller took from the
+ *     ADT (hv_s2r_smc_buffer_ok()).  The SRAM is in no node's reg: it is the SMC nub's
+ *     region-base, an absolute address, as aura's rtkit takes it on T8152, and it is taken only
+ *     where it lies inside /arm-io's device ranges (hv_s2r_smc_window()); a bus address, or
+ *     anything else, leaves the SMC alone.
  *  3. A command of the guest's is under way at the freeze: its answer would be taken here.
  *     prepare() refuses while a message waits in the outbox or the inbox cannot take one, and
  *     takes nothing from either.  The guest's driver votes only with nothing in flight.
@@ -171,6 +175,69 @@ struct hv_s2r_smc {
     uint32_t events, last_event, foreign, echoed;
     uint32_t stop_us, wake_us; /* the sum of the waits each half made */
 };
+
+/* 2: where a window lies against /arm-io's "ranges" (@bytes long; child, parent, size, two
+ * words each).  DEVICE: inside one parent span, which aura maps as device memory.  BUS: inside a
+ * child span only, a bus address. */
+enum hv_s2r_smc_window {
+    HV_S2R_SMC_WINDOW_NONE = 0,
+    HV_S2R_SMC_WINDOW_DEVICE,
+    HV_S2R_SMC_WINDOW_BUS,
+};
+
+static inline bool hv_s2r_smc_span_has(uint64_t start, uint64_t len, uint64_t base, uint64_t size)
+{
+    return base >= start && base - start < len && size <= len - (base - start);
+}
+
+static inline enum hv_s2r_smc_window hv_s2r_smc_window(const uint32_t *ranges, uint32_t bytes,
+                                                       uint64_t base, uint64_t size)
+{
+    enum hv_s2r_smc_window w = HV_S2R_SMC_WINDOW_NONE;
+
+    if (!ranges || !size || base + size < base)
+        return w;
+    for (uint32_t i = 0; i + 6 <= bytes / 4; i += 6) {
+        uint64_t child = ranges[i] | (uint64_t)ranges[i + 1] << 32;
+        uint64_t parent = ranges[i + 2] | (uint64_t)ranges[i + 3] << 32;
+        uint64_t len = ranges[i + 4] | (uint64_t)ranges[i + 5] << 32;
+
+        if (hv_s2r_smc_span_has(parent, len, base, size))
+            return HV_S2R_SMC_WINDOW_DEVICE;
+        if (hv_s2r_smc_span_has(child, len, base, size))
+            w = HV_S2R_SMC_WINDOW_BUS;
+    }
+    return w;
+}
+
+/* 2: @size bytes to and from the window at @pa (4-aligned), a 32-bit access at a time, little
+ * endian; a short tail reads its word first and keeps the bytes past @size. */
+static inline void hv_s2r_smc_sram_out(uint64_t pa, const void *buf, size_t size,
+                                       uint32_t (*r32)(uint64_t), void (*w32)(uint64_t, uint32_t))
+{
+    const uint8_t *b = buf;
+
+    for (size_t i = 0; i < size; i += 4) {
+        uint32_t w = size - i < 4 ? r32(pa + i) : 0;
+
+        for (size_t j = 0; j < 4 && i + j < size; j++)
+            w = (w & ~(0xffU << (8 * j))) | (uint32_t)b[i + j] << (8 * j);
+        w32(pa + i, w);
+    }
+}
+
+static inline void hv_s2r_smc_sram_in(uint64_t pa, void *buf, size_t size,
+                                      uint32_t (*r32)(uint64_t))
+{
+    uint8_t *b = buf;
+
+    for (size_t i = 0; i < size; i += 4) {
+        uint32_t w = r32(pa + i);
+
+        for (size_t j = 0; j < 4 && i + j < size; j++)
+            b[i + j] = (uint8_t)(w >> (8 * j));
+    }
+}
 
 /* 2: @shmem's 8 bytes inside the window @base, @size, on a 4-byte boundary. */
 static inline bool hv_s2r_smc_buffer_ok(uint64_t base, uint64_t size, uint64_t shmem)

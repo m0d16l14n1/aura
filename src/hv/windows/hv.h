@@ -343,9 +343,9 @@ u64 hv_standby_ctl(u64 op);
 /*
  * SOC_SMC_BUFFER: x2 = the physical address of the SMC session's buffer, as its INITIALIZE gave
  * it to the guest's driver; 0 takes it back.  Given again after each new session.  x0 = 0 when
- * refused (no winsleep=5, or not inside the SMC's SRAM window), else bit 63 and what the last
- * sleep's SMC halves left the guest (hv_s2r_smc_word(), hv_s2r_smc.h; hv_s2r_soc.h, 18).  Not a
- * consent to a sleep: that is SOC_ALLOW.
+ * refused (no winsleep=5, or not inside the SMC window aura took from the ADT), else bit 63 and
+ * what the last sleep's SMC halves left the guest (hv_s2r_smc_word(), hv_s2r_smc.h;
+ * hv_s2r_soc.h, 18).  Not a consent to a sleep: that is SOC_ALLOW.
  */
 #define HV_STANDBY_CTL_SOC_SMC_BUFFER 7ULL
 

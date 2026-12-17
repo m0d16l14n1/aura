@@ -485,6 +485,91 @@ static void pure(void)
     assert(HV_S2R_SMC_STEP_PMVC_BACK < 16);
 }
 
+/* /arm-io's ranges, laid out as the M5's ADT has them (child, parent, size); the first two are
+ * its own, the third one past the first's end. */
+static const uint32_t arm_io[] = {
+    0x00000000, 0x0, 0x10000000, 0x2, 0xf0000000, 0x3,
+    0x00000000, 0x4, 0x00000000, 0x4, 0x04074000, 0x0,
+    0x00000000, 0x7, 0x00000000, 0x7, 0x04074000, 0x0,
+};
+
+static void window(void)
+{
+    uint32_t n = sizeof(arm_io);
+
+    assert(hv_s2r_smc_window(arm_io, n, 0x38de00000ULL, 0x120000) == HV_S2R_SMC_WINDOW_DEVICE);
+    assert(hv_s2r_smc_window(arm_io, n, 0x210000000ULL, 0x3f0000000ULL) ==
+           HV_S2R_SMC_WINDOW_DEVICE);
+    assert(hv_s2r_smc_window(arm_io, n, 0x700000000ULL, 0x4074000) == HV_S2R_SMC_WINDOW_DEVICE);
+    /* the same window as the bus sees it: not where aura maps it */
+    assert(hv_s2r_smc_window(arm_io, n, 0x17de00000ULL, 0x120000) == HV_S2R_SMC_WINDOW_BUS);
+    /* across a range's end, in no range, empty, overflowing */
+    assert(hv_s2r_smc_window(arm_io, n, 0x5fffffff0ULL, 0x20) == HV_S2R_SMC_WINDOW_NONE);
+    assert(hv_s2r_smc_window(arm_io, n, 0x5fffffff0ULL, 0x10) == HV_S2R_SMC_WINDOW_DEVICE);
+    assert(hv_s2r_smc_window(arm_io, n, 0x700000000ULL, 0x4074001) == HV_S2R_SMC_WINDOW_NONE);
+    assert(hv_s2r_smc_window(arm_io, n, 0x800000000ULL, 0x1000) == HV_S2R_SMC_WINDOW_NONE);
+    assert(hv_s2r_smc_window(arm_io, n, 0x38de00000ULL, 0) == HV_S2R_SMC_WINDOW_NONE);
+    assert(hv_s2r_smc_window(arm_io, n, UINT64_MAX - 7, 16) == HV_S2R_SMC_WINDOW_NONE);
+    /* only whole entries count, however many there are */
+    assert(hv_s2r_smc_window(arm_io, 24, 0x700000000ULL, 0x1000) == HV_S2R_SMC_WINDOW_NONE);
+    assert(hv_s2r_smc_window(arm_io, 24 * 3 - 1, 0x700000000ULL, 0x1000) ==
+           HV_S2R_SMC_WINDOW_NONE);
+    assert(hv_s2r_smc_window(arm_io, 24 * 3, 0x700000000ULL, 0x1000) ==
+           HV_S2R_SMC_WINDOW_DEVICE);
+    assert(hv_s2r_smc_window(arm_io, 24 * 2 + 4, 0x400000000ULL, 0x1000) ==
+           HV_S2R_SMC_WINDOW_DEVICE);
+    assert(hv_s2r_smc_window(arm_io, 0, 0x38de00000ULL, 0x120000) == HV_S2R_SMC_WINDOW_NONE);
+    assert(hv_s2r_smc_window(NULL, 0, 0x38de00000ULL, 0x120000) == HV_S2R_SMC_WINDOW_NONE);
+    /* a range that wraps does not make a wrapping window fit */
+    static const uint32_t wraps[] = {0, 0, 0xfffffff0, 0xffffffff, 0x100, 0};
+    assert(hv_s2r_smc_window(wraps, sizeof(wraps), UINT64_MAX - 7, 16) == HV_S2R_SMC_WINDOW_NONE);
+    assert(hv_s2r_smc_window(wraps, sizeof(wraps), UINT64_MAX - 15, 8) == HV_S2R_SMC_WINDOW_DEVICE);
+}
+
+/* The SRAM is device memory: 32-bit accesses only, aligned, and a short tail keeps its word. */
+static uint8_t dev[16];
+static unsigned dev_reads, dev_writes, dev_bad;
+
+static uint32_t dev_r32(uint64_t pa)
+{
+    uint32_t w;
+
+    dev_reads++;
+    dev_bad += pa & 3 || pa + 4 > sizeof(dev);
+    memcpy(&w, &dev[pa & 15], 4);
+    return w;
+}
+
+static void dev_w32(uint64_t pa, uint32_t w)
+{
+    dev_writes++;
+    dev_bad += pa & 3 || pa + 4 > sizeof(dev);
+    memcpy(&dev[pa & 15], &w, 4);
+}
+
+static void sram_words(void)
+{
+    const uint8_t in[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+
+    for (size_t n = 1; n <= 8; n++) {
+        uint8_t out[8];
+
+        memset(dev, 0xa5, sizeof(dev));
+        dev_reads = dev_writes = dev_bad = 0;
+        hv_s2r_smc_sram_out(4, in, n, dev_r32, dev_w32);
+        assert(!dev_bad && dev_writes == (n + 3) / 4 && dev_reads == (n % 4 != 0));
+        for (size_t i = 0; i < sizeof(dev); i++)
+            assert(dev[i] == (i >= 4 && i < 4 + n ? in[i - 4] : 0xa5));
+
+        memset(out, 0x5a, sizeof(out));
+        dev_reads = dev_writes = dev_bad = 0;
+        hv_s2r_smc_sram_in(4, out, n, dev_r32);
+        assert(!dev_bad && !dev_writes && dev_reads == (n + 3) / 4);
+        for (size_t i = 0; i < sizeof(out); i++)
+            assert(out[i] == (i < n ? in[i] : 0x5a));
+    }
+}
+
 /* A result byte that is not 0: logged, and the sequence goes on (Linux does the same). */
 static void refused_key(void)
 {
@@ -530,6 +615,8 @@ static void slow_inbox(void)
 int main(void)
 {
     pure();
+    window();
+    sram_words();
     sleep_and_back();
     refusals();
     traffic();

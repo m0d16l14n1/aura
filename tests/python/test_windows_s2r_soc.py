@@ -354,12 +354,23 @@ def test_smc_role_from_the_adt_and_the_guest():
     smc_init = body(soc, "static bool soc_smc_init(void)")
     assert "soc_smc_init()" in init
     assert init.index("soc_smc_init()") < init.index("soc_ready, true")
-    for want in ('"/arm-io/smc/iop-smc-nub"', '"region-base"', '"region-size"',
-                 'asc_init("/arm-io/smc")', "soc_in_arm_io("):
-        assert want in smc_init, want
+    assert 'asc_init("/arm-io/smc")' in smc_init and "soc_smc_window(" in smc_init
+    # the window and its verdict, printed on every M5 boot (hv_s2r_soc_tag_init() runs whatever
+    # winsleep is), so the first log says what region-base holds
+    win = body(soc, "static enum hv_s2r_smc_window soc_smc_window(u64 *base, u64 *size)")
+    for want in ('"/arm-io/smc/iop-smc-nub"', '"region-base"', '"region-size"', '"ranges"',
+                 "hv_s2r_smc_window(", "printf("):
+        assert want in win, want
+    # the whole property, however many entries: adt_getprop_copy() wants its exact length
+    assert re.search(r"adt_getprop\(adt, \w+, \"ranges\", &", win)
+    assert "soc_smc_window(" in body(soc, "void hv_s2r_soc_tag_init(void)")
     assert not re.search(r"0x3[0-9a-f]{8}", soc)
     buf = body(soc, "unsigned long long hv_s2r_soc_smc_buffer(unsigned long long pa)")
-    assert "hv_s2r_smc_buffer_ok(" in buf and "soc_smc_ready" in buf
+    assert "hv_s2r_smc_buffer_ok(" in buf and "soc_smc_ready" in buf and "soc_ready" in buf
+    # the endpoint is the low byte, as the Linux RTKit library takes it
+    assert re.search(r"\*ep = m\.msg1 & 0xff;", body(soc, "static bool soc_smc_recv("))
+    assert "hv_s2r_smc_sram_out(" in body(soc, "static void soc_smc_sram_write(")
+    assert "hv_s2r_smc_sram_in(" in body(soc, "static void soc_smc_sram_read(")
     clean = body(soc, "static void s2r_soc_clean(struct s2r_soc *s)")
     assert "asc_clean(" in clean
     try_ = body(soc, "int hv_s2r_soc_try(unsigned long long others, int proven)")
