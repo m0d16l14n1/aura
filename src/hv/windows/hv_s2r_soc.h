@@ -345,6 +345,7 @@ static inline enum hv_s2r_soc_failure hv_s2r_soc_judge(const struct hv_s2r_soc_a
 
 /* hv_s2r_soc.c, at EL2 */
 void hv_s2r_soc_init(void);
+void hv_s2r_soc_disarm(void);
 /* winsleep=5 is set up and not stopped: the query may leave NO_COMMIT out. */
 int hv_s2r_soc_can_commit(void);
 /* HV_STANDBY_CTL_SOC_ALLOW and _REVOKE; the epoch's end revokes too. */

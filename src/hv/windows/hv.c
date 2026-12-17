@@ -1823,6 +1823,11 @@ void hv_windows_set_hib(bool on)
     hv_windows_hib_requested = on;
 }
 
+bool hv_windows_hib_enabled(void)
+{
+    return hv_windows_hib_requested;
+}
+
 int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
 {
     if (!mu_image || !mu_size) {
@@ -3299,8 +3304,10 @@ u64 hv_standby_ctl(u64 op)
     if (op == HV_STANDBY_CTL_QUERY)
         return (u64)__atomic_load_n(&hv_standby_active, __ATOMIC_ACQUIRE) |
                ((u64)__atomic_load_n(&hv_standby_entries, __ATOMIC_RELAXED) << 32);
+    if (op == HV_STANDBY_CTL_GET_CAPS)
+        return hv_s2r_caps_word(hv_windows_hib_requested);
     if (op == HV_STANDBY_CTL_ENTER) {
-        if (!hv_standby_wake_supported())
+        if (!hv_standby_wake_supported() || hv_s2r_standby_disabled())
             return 0;
         if (__atomic_exchange_n(&hv_standby_active, 1, __ATOMIC_ACQ_REL) == 0) {
             __atomic_add_fetch(&hv_standby_entries, 1, __ATOMIC_RELAXED);

@@ -144,6 +144,9 @@ static inline unsigned hv_s2r_report_word(const struct hv_s2r_report *r)
 /* hv_s2r.c, at EL2 */
 void hv_s2r_set_mode(enum hv_s2r_mode mode);
 int hv_s2r_standby_wanted(void);
+int hv_s2r_standby_disabled(void);
+unsigned long long hv_s2r_limit_mode(unsigned long long max_mode);
+unsigned long long hv_s2r_caps_word(int winhib);
 void hv_s2r_init(void);
 void hv_s2r_idle(void);
 void hv_s2r_epoch_end(void);

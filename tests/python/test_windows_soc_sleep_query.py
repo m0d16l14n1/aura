@@ -365,9 +365,9 @@ def test_dispatch_fills_x1_x2_only_for_the_query():
         assert f"{reg} = " in query
     assert "hv_soc_sleep_query(" in query
     rest = stby.replace(query, "")
-    # ops 7 and 8 read x2 (hv_s2r_soc.h, 18; hv_s2r_mtp.h); only the query writes x1 or x2
+    # ops 7, 8 and 9 read x2 (hv_s2r_soc.h, 18; hv_s2r_mtp.h; LIMIT_MODE); only the query writes x1 or x2
     assert not re.search(r"ctx->regs\[[12]\] = ", rest)
-    assert re.findall(r"regs\[2\]", rest) == ["regs[2]", "regs[2]"]
+    assert re.findall(r"regs\[2\]", rest) == ["regs[2]", "regs[2]", "regs[2]"]
     assert "hv_s2r_soc_smc_buffer(ctx->regs[2])" in rest
     assert "hv_windows_mtp_ap_power(ctx->regs[2])" in rest
     # hv_standby_ctl() itself must not act on op 3 (it answers 0 for unknown ops)

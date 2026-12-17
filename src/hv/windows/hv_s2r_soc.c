@@ -642,6 +642,12 @@ void hv_s2r_soc_init(void)
     printf("HV: s2r: soc: winsleep=5 ready: the SoC sleeps in standby once the guest allows it\n");
 }
 
+void hv_s2r_soc_disarm(void)
+{
+    __atomic_store_n(&soc_allowed, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&soc_ready, false, __ATOMIC_RELEASE);
+}
+
 int hv_s2r_soc_can_commit(void)
 {
     return __atomic_load_n(&soc_ready, __ATOMIC_ACQUIRE) &&

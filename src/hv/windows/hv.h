@@ -30,6 +30,7 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size);
 bool hv_standalone_mu_active(void);
 /* winhib=1 (payload.c): prepare a T8142 standalone Mu boot for Windows hibernation; see hv.c. */
 void hv_windows_set_hib(bool on);
+bool hv_windows_hib_enabled(void);
 int hv_windows_configure_ecpu(u64 state, u64 khz);
 bool hv_windows_guest_compat_enabled(void);
 /* The SoC has no architectural PMUv3 bank: EL1 accesses UNDEF (T8142, T8152). */
@@ -352,6 +353,18 @@ u64 hv_standby_ctl(u64 op);
  * while PENDING is.  EXIT takes an idle back.
  */
 #define HV_STANDBY_CTL_SOC_MTP_AP_POWER 8ULL
+/*
+ * LIMIT_MODE / GET_CAPS: UEFI Setup sleep-mode selector (before the first standby epoch).
+ * LIMIT_MODE monotonically clamps hv_s2r_mode down to x2 (0..5), never raising it above the
+ * payload's winsleep=.  Returns bit 63 | effective mode, or 0 if x2 is out of range or a
+ * standby epoch has already started.  GET_CAPS takes no x2 and returns:
+ *   bit 63     valid (1)
+ *   bits 0..7  effective hv_s2r_mode
+ *   bits 8..15 payload hv_s2r_mode (winsleep=)
+ *   bit 16     winhib=1 enabled
+ */
+#define HV_STANDBY_CTL_LIMIT_MODE       9ULL
+#define HV_STANDBY_CTL_GET_CAPS         10ULL
 
 /* Vendor HVC for guest deep-retention idle (WFI_MODE=3 with full GPR+SIMD save/restore). */
 #define HV_DEEP_WFI_MAGIC           0x4155524144574649ULL /* "AURADWFI" */
