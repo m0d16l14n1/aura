@@ -127,6 +127,15 @@
  *     last stop comes after the SEP's and before the PCIe block goes down; what it could not
  *     finish is reported on the way back and is not a failure: the controller was already shut
  *     down and the driver starts it again from a warm restart.
+ * 23. The PMP, the one must-stop coprocessor that is aura's (hv_pmp_t8142.c starts and services
+ *     it; hv_s2r_pmp.h).  A session aura could not stop and bring back refuses (HV_S2R_SOC_PMP,
+ *     backed off from): looked at with the SSD, where what waits in its mailbox is answered
+ *     first, and again right before the SEP is told, where the AIC and the PMU are given back.
+ *     Its polled idle comes after the SEP's stop and before the ANS's, so the commit's PS_PMP
+ *     step lowers a stopped PMP.  The warm restart runs at the end of the way back, after the
+ *     clock is judged, under one deadline; one that does not come back is given up until a
+ *     reboot (the camera with it) and is not a failure of the sleep.  A PMP aura never
+ *     touched (winpmp off) is not looked at: the query's power words decide.
  *
  * Kept free of other aura headers so the host tests can compile it alone.
  */
@@ -160,6 +169,7 @@ enum hv_s2r_soc_verdict {
     HV_S2R_SOC_MTP,           /* the MTP or its DART is not ready to be left (20) */
     HV_S2R_SOC_SEP,           /* the SEP cannot be told to sleep, or did not go down (21) */
     HV_S2R_SOC_ANS,           /* the SSD's controller is not shut down for a sleep (22) */
+    HV_S2R_SOC_PMP,           /* aura's PMP session cannot be stopped for one (23) */
     HV_S2R_SOC_VERDICTS,
 };
 

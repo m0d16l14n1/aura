@@ -37,6 +37,7 @@
 #include "dart.h"
 #include "exception.h"
 #include "hv.h"
+#include "hv_s2r_pmp.h"
 #include "malloc.h"
 #include "memory.h"
 #include "pmgr.h"
@@ -177,6 +178,26 @@ static u32 pmp_dart_bits;
 #define PMP_DART_3T_FAIL   BIT(2) /* unlocked: could not switch to three tables */
 #define PMP_DART_MAP_FAIL  BIT(3) /* pool map/translate check failed */
 static u32 pmp_report_reads, pmp_report_faults;
+/* winsleep=5 (hv_s2r_pmp.h): the dart-pmp stream the signature reads, and the session's state */
+static u64 pmp_dart_base, pmp_dart_size;
+static u32 pmp_sid;
+static bool pmp_given_up; /* a wake that did not bring it back: stopped until the next boot */
+static bool pmp_warm;     /* a warm restart runs: sends wait as briefly as in the session */
+static bool pmp_held;     /* the sleep's stop took the servicer lock */
+static bool pmp_dart_readable; /* the stream's registers read once the session ran */
+static u32 pmp_sig_failures;
+static int pmp_sleep_exc;
+/*
+ * What each endpoint's buffer request was answered with.  As Linux's rtkit.c does, an identical
+ * request is answered with the same buffer and a changed one is refused: the firmware may still
+ * use the first, and a warm restart asks again.
+ */
+struct pmp_buf {
+    u64 req;
+    u64 reply;
+};
+static struct pmp_buf pmp_bufs[16];
+static u32 pmp_buf_reused, pmp_buf_refused;
 
 void hv_pmp_t8142_set_enabled(bool on)
 {
@@ -211,7 +232,7 @@ enum {
 static bool pmp_send(u32 ep, u64 msg0)
 {
     struct asc_message m = {.msg0 = msg0, .msg1 = ep};
-    u64 deadline = timeout_calculate(pmp_ready ? 2000 : 500000);
+    u64 deadline = timeout_calculate(pmp_ready || pmp_warm ? 2000 : 500000);
     while (!asc_can_send(pmp_asc)) {
         if (timeout_expired(deadline)) {
             pmp_send_fail++;
@@ -427,6 +448,28 @@ static void pmp_syslog_line(u64 msg)
         pmp_started_seen = 1;
 }
 
+/* true: a request seen before, answered again (or refused); false: a new one */
+static bool pmp_buf_again(u32 ep, u64 msg)
+{
+    if (ep >= ARRAY_SIZE(pmp_bufs) || !pmp_bufs[ep].req)
+        return false;
+    if (pmp_bufs[ep].req == msg) {
+        pmp_buf_reused++;
+        pmp_send(ep, pmp_bufs[ep].reply);
+    } else {
+        pmp_buf_refused++;
+        PMP_LOG("HV: T8142 PMP: ep 0x%x buffer request 0x%016lx refused: 0x%016lx is live\n", ep,
+                msg, pmp_bufs[ep].req);
+    }
+    return true;
+}
+
+static void pmp_buf_reply(u32 ep, u64 msg, u64 reply)
+{
+    if (ep < ARRAY_SIZE(pmp_bufs) && pmp_send(ep, reply))
+        pmp_bufs[ep] = (struct pmp_buf){msg, reply};
+}
+
 static void pmp_buffer_request(u32 ep, u64 msg)
 {
     u64 n4k = FIELD_GET(MSG_BUF_REQ_SIZE, msg);
@@ -436,7 +479,7 @@ static void pmp_buffer_request(u32 ep, u64 msg)
         pmp_send(ep, msg);
         return;
     }
-    if (!n4k)
+    if (!n4k || pmp_buf_again(ep, msg))
         return;
     u64 dva = pmp_pool_alloc((u32)(n4k * 4096ULL), NULL);
     if (!dva)
@@ -445,8 +488,9 @@ static void pmp_buffer_request(u32 ep, u64 msg)
         pmp_syslog_dva = dva;
         pmp_syslog_size = (u32)(n4k * 4096ULL);
     }
-    pmp_send(ep, FIELD_PREP(MGMT_TYPE, MSG_BUF_REQ) | FIELD_PREP(MSG_BUF_REQ_SIZE, n4k) |
-                     FIELD_PREP(MSG_BUF_REQ_IOVA, dva));
+    pmp_buf_reply(ep, msg,
+                  FIELD_PREP(MGMT_TYPE, MSG_BUF_REQ) | FIELD_PREP(MSG_BUF_REQ_SIZE, n4k) |
+                      FIELD_PREP(MSG_BUF_REQ_IOVA, dva));
 }
 
 static void pmp_handle_mgmt(u64 msg)
@@ -515,14 +559,15 @@ static void pmp_handle_msg(u32 ep, u64 msg)
             if (ca_type == CA_BUFFER_REQUEST) {
                 u64 count = FIELD_GET(CA_COUNT, msg);
                 u64 unit = (msg & CA_UNIT_4K) ? 0x1000ULL : ((msg & CA_UNIT_1M) ? 0x100000ULL : 0);
-                if (!unit || !count || FIELD_GET(CA_IOVA, msg))
+                if (!unit || !count || FIELD_GET(CA_IOVA, msg) ||
+                    pmp_buf_again(RTKIT_EP_COREANALYTICS, msg))
                     return;
                 u64 dva = pmp_pool_alloc((u32)(count * unit), NULL);
                 if (dva)
-                    pmp_send(RTKIT_EP_COREANALYTICS,
-                             FIELD_PREP(CA_TYPE, CA_BUFFER_REPLY) | FIELD_PREP(CA_COUNT, count) |
-                                 FIELD_PREP(CA_IOVA, dva) |
-                                 (unit == 0x1000ULL ? CA_UNIT_4K : CA_UNIT_1M));
+                    pmp_buf_reply(RTKIT_EP_COREANALYTICS, msg,
+                                  FIELD_PREP(CA_TYPE, CA_BUFFER_REPLY) |
+                                      FIELD_PREP(CA_COUNT, count) | FIELD_PREP(CA_IOVA, dva) |
+                                      (unit == 0x1000ULL ? CA_UNIT_4K : CA_UNIT_1M));
             } else if (ca_type == CA_EVENT) {
                 pmp_send(RTKIT_EP_COREANALYTICS,
                          FIELD_PREP(CA_TYPE, CA_EVENT_ACK) | (msg & CA_EVENT_ID));
@@ -531,7 +576,7 @@ static void pmp_handle_msg(u32 ep, u64 msg)
         }
 
         case RTKIT_EP_CRASHLOG:
-            if (type == MSG_BUF_REQ && !pmp_ready) {
+            if (type == MSG_BUF_REQ && !pmp_ready && !pmp_warm) {
                 pmp_buffer_request(ep, msg);
             } else {
                 if (!pmp_crashed)
@@ -567,14 +612,21 @@ static void pmp_handle_msg(u32 ep, u64 msg)
 
         case RTKIT_EP_OSLOG: {
             u64 otype = FIELD_GET(GENMASK(63, 56), msg);
-            /* Buffer request only; T8142 log notifications take no ACK (Linux rtkit.c). */
             if (otype == 1ULL && !FIELD_GET(GENMASK(35, 0), msg)) {
                 u64 sz = FIELD_GET(GENMASK(55, 36), msg);
-                u64 dva = sz ? pmp_pool_alloc((u32)sz, NULL) : 0;
+                if (!sz || pmp_buf_again(ep, msg))
+                    return;
+                u64 dva = pmp_pool_alloc((u32)sz, NULL);
                 if (dva)
-                    pmp_send(ep, FIELD_PREP(GENMASK(63, 56), 1ULL) |
-                                     FIELD_PREP(GENMASK(55, 36), sz) |
-                                     FIELD_PREP(GENMASK(35, 0), dva >> 12));
+                    pmp_buf_reply(ep, msg,
+                                  FIELD_PREP(GENMASK(63, 56), 1ULL) |
+                                      FIELD_PREP(GENMASK(55, 36), sz) |
+                                      FIELD_PREP(GENMASK(35, 0), dva >> 12));
+            } else if (otype == 2ULL) {
+                /* A log counter: echoed, as Linux does on T8142 (rtkit.c oslog_echo).  The
+                 * firmware holds the next until the last is echoed, and with one outstanding
+                 * takes no AP power notice, so the sleep's idle would go unanswered. */
+                pmp_send(ep, msg);
             }
             return;
         }
@@ -688,10 +740,10 @@ void hv_pmp_t8142_report(void)
         return;
     next = timeout_calculate(60 * 1000000);
     printf("HV: T8142 PMP: rx=%u ioregs=%u (adt %u, missing %u) unk=%u sendfail=%u pool=%lu KiB "
-           "crashed=%d ctrl=0x%x\n",
+           "crashed=%d ctrl=0x%x buffers %u again %u refused\n",
            pmp_poll_rx, pmp_ioreg_count, pmp_ioreg_hits, pmp_ioreg_misses, pmp_unk_count,
-           pmp_send_fail, pmp_pool_off >> 10, pmp_crashed,
-           read32(pmp_asc_cpu + ASC_CPU_CONTROL));
+           pmp_send_fail, pmp_pool_off >> 10, pmp_crashed, read32(pmp_asc_cpu + ASC_CPU_CONTROL),
+           pmp_buf_reused, pmp_buf_refused);
 }
 
 static bool pmp_patch_bootargs(void)
@@ -802,6 +854,12 @@ static bool pmp_resources(u32 *sid, u64 *vm_base)
         printf("HV: T8142 PMP: iommu-parent does not name dart-pmp's mapper\n");
         return false;
     }
+    int dpath[8];
+    if (adt_path_offset_trace(adt, PMP_DART_PATH, dpath) < 0 ||
+        adt_get_reg(adt, dpath, "reg", 0, &pmp_dart_base, &pmp_dart_size) < 0) {
+        pmp_dart_base = pmp_dart_size = 0; /* no sleep signature; the session still starts */
+    }
+    pmp_sid = *sid;
     if (ADT_GETPROP(adt, dart, "vm-base", vm_base) < 0 || !*vm_base ||
         (*vm_base & (SZ_16K - 1)) || *vm_base > GENMASK(41, 0) - PMP_POOL_SZ) {
         printf("HV: T8142 PMP: dart-pmp vm-base unusable\n");
@@ -980,9 +1038,286 @@ int hv_pmp_t8142_prepare(void)
 
     pmp_ready = true;
     pmp_stage = PMP_STAGE_RUNNING;
+    /* winsleep=5 compares these across a sleep; a stream it cannot read is not one it stops */
+    u32 sregs[3];
+    pmp_dart_readable =
+        pmp_dart_base && dart_t8110_stream_regs(pmp_dart_base, pmp_dart_size, pmp_sid, sregs) == 0;
     printf("HV: T8142 PMP: running (rx=%u, %u ioregs / %u from the ADT / %u missing, epbm=0x%lx, "
-           "pool %lu KiB, ctrl=0x%x)\n",
+           "pool %lu KiB, ctrl=0x%x, buffers %u again %u refused, dart stream %s)\n",
            rx_cnt, pmp_ioreg_count, pmp_ioreg_hits, pmp_ioreg_misses, pmp_ep_bitmap,
-           pmp_pool_off >> 10, read32(pmp_asc_cpu + ASC_CPU_CONTROL));
+           pmp_pool_off >> 10, read32(pmp_asc_cpu + ASC_CPU_CONTROL), pmp_buf_reused,
+           pmp_buf_refused, pmp_dart_readable ? "read" : "unreadable: no winsleep=5 stop");
     return 0;
+}
+
+/*
+ * winsleep=5: the PMP across a sleep of the SoC (hv_s2r_pmp.h has the steps and the ways each
+ * can fail; this is the hardware side and the session's part).  All of it runs on the boot core
+ * in the sleep's down() and up(), every other core off and interrupts masked.
+ */
+static bool pmp_sleep_powered(void *ctx)
+{
+    (void)ctx;
+    return pmgr_adt_is_powered(PMP_PATH) == 1;
+}
+
+static uint32_t pmp_sleep_cpu_r32(void *ctx, uint32_t off)
+{
+    (void)ctx;
+    return read32(pmp_asc_cpu + off);
+}
+
+static void pmp_sleep_cpu_w32(void *ctx, uint32_t off, uint32_t val)
+{
+    (void)ctx;
+    write32(pmp_asc_cpu + off, val);
+}
+
+static uint32_t pmp_sleep_no_nvme(void *ctx, uint32_t off)
+{
+    (void)ctx;
+    (void)off;
+    return 0;
+}
+
+static bool pmp_sleep_can_send(void *ctx)
+{
+    (void)ctx;
+    return asc_can_send(pmp_asc);
+}
+
+static bool pmp_sleep_can_recv(void *ctx)
+{
+    (void)ctx;
+    return asc_can_recv(pmp_asc);
+}
+
+static bool pmp_sleep_send(void *ctx, uint64_t msg0, uint32_t ep)
+{
+    struct asc_message m = {.msg0 = msg0, .msg1 = ep};
+
+    (void)ctx;
+    return asc_send(pmp_asc, &m);
+}
+
+static bool pmp_sleep_recv(void *ctx, uint64_t *msg0, uint32_t *ep)
+{
+    u64 m = 0;
+    u32 e = 0;
+
+    (void)ctx;
+    if (!pmp_recv(&m, &e))
+        return false;
+    pmp_poll_rx++;
+    *msg0 = m;
+    *ep = e;
+    return true;
+}
+
+static void pmp_sleep_recv_enable(void *ctx, bool on)
+{
+    (void)ctx;
+    asc_i2a_enable(pmp_asc, on);
+}
+
+static bool pmp_sleep_faulted(void *ctx)
+{
+    (void)ctx;
+    sysop("dsb sy"); /* a write's fault too */
+    return exc_count != pmp_sleep_exc;
+}
+
+static void pmp_sleep_delay(void *ctx, uint32_t us)
+{
+    (void)ctx;
+    udelay(us);
+}
+
+static u64 pmp_fnv(u64 h, u64 v)
+{
+    for (int i = 0; i < 8; i++) {
+        h ^= (v >> (i * 8)) & 0xff;
+        h *= 0x100000001b3ULL;
+    }
+    return h;
+}
+
+/* 11: the stream's PROTECT, TCR and TTBR, and where the pool's first and last pages translate */
+static uint64_t pmp_sleep_dart_sig(void *ctx)
+{
+    u32 regs[3] = {0};
+    u64 h = 0xcbf29ce484222325ULL;
+
+    (void)ctx;
+    /* A read that fails never matches another: the wake then gives the PMP up (11). */
+    if (dart_t8110_stream_regs(pmp_dart_base, pmp_dart_size, pmp_sid, regs) < 0)
+        return ~(u64)++pmp_sig_failures;
+    for (int i = 0; i < 3; i++)
+        h = pmp_fnv(h, regs[i]);
+    h = pmp_fnv(h, (u64)dart_translate_silent(pmp_dart, pmp_dva_base));
+    h = pmp_fnv(h, (u64)dart_translate_silent(pmp_dart, pmp_dva_base + PMP_POOL_SZ - SZ_16K));
+    return h;
+}
+
+/* 11: the boot-argument record the firmware runs with (pmp_patch_bootargs) and its header */
+static uint64_t pmp_sleep_sram_sig(void *ctx)
+{
+    u32 off = read32(pmp_sram_base + PMP_BOOTARGS_OFF);
+    u32 sz = read32(pmp_sram_base + PMP_BOOTARGS_SIZE);
+    u64 h = pmp_fnv(pmp_fnv(0xcbf29ce484222325ULL, off), sz);
+
+    (void)ctx;
+    if (!sz || off > pmp_sram_size || sz > pmp_sram_size - off || sz > 4096)
+        return h;
+    for (u32 i = 0; i < sz; i++)
+        h = pmp_fnv(h, read8(pmp_sram_base + off + i));
+    return h;
+}
+
+/* 10: as at the start; the guard is the caller's */
+static bool pmp_sleep_dapf(void *ctx)
+{
+    (void)ctx;
+    return dapf_init(PMP_DART_PATH, 1) >= 0;
+}
+
+/* 14: as in the session; false on a crash report */
+static bool pmp_sleep_handle(void *ctx, uint64_t msg, uint32_t ep)
+{
+    (void)ctx;
+    pmp_handle_msg(ep, msg);
+    return !pmp_crashed;
+}
+
+static const struct hv_s2r_ans_io pmp_sleep_rtkit = {
+    .ctx = NULL,
+    .powered = pmp_sleep_powered,
+    .nvme_r32 = pmp_sleep_no_nvme,
+    .cpu_r32 = pmp_sleep_cpu_r32,
+    .cpu_w32 = pmp_sleep_cpu_w32,
+    .can_send = pmp_sleep_can_send,
+    .can_recv = pmp_sleep_can_recv,
+    .send = pmp_sleep_send,
+    .recv = pmp_sleep_recv,
+    .recv_enable = pmp_sleep_recv_enable,
+    .faulted = pmp_sleep_faulted,
+    .delay_us = pmp_sleep_delay,
+    .oslog_echo = true, /* Linux's T8142 default (rtkit.c) */
+};
+
+static const struct hv_s2r_pmp_io pmp_sleep_io = {
+    .rtkit = &pmp_sleep_rtkit,
+    .dart_sig = pmp_sleep_dart_sig,
+    .sram_sig = pmp_sleep_sram_sig,
+    .dapf_replay = pmp_sleep_dapf,
+    .handle = pmp_sleep_handle,
+};
+
+/* aura never touched the PMP (winpmp off, or not this SoC): it is not the sleep's to stop */
+static bool pmp_untouched(void)
+{
+    return pmp_stage == PMP_STAGE_NONE;
+}
+
+/* 1: a session the commit can stop and bring back */
+static bool pmp_sleep_owned(void)
+{
+    return pmp_stage == PMP_STAGE_RUNNING && pmp_ready && pmp_iop_ready && pmp_ap_ready &&
+           !pmp_crashed && (pmp_dart_bits & PMP_DART_LOCKED) && pmp_asc && pmp_dart &&
+           pmp_dart_readable && !pmp_given_up;
+}
+
+bool hv_pmp_t8142_sleep_stops(void)
+{
+    return pmp_sleep_owned() || pmp_given_up;
+}
+
+enum hv_s2r_pmp_check hv_pmp_t8142_sleep_check(struct hv_s2r_pmp *s, bool first)
+{
+    if (pmp_untouched())
+        return HV_S2R_PMP_OK; /* the query reads its power words as anything else's */
+
+    bool owned = pmp_sleep_owned();
+    if (first && owned) {
+        /* 5: answer what waits, before the check; one servicer (no other core runs now) */
+        if (__atomic_exchange_n(&pmp_busy, 1, __ATOMIC_ACQUIRE))
+            return HV_S2R_PMP_BUSY;
+        pmp_service(64);
+        __atomic_store_n(&pmp_busy, 0, __ATOMIC_RELEASE);
+        owned = pmp_sleep_owned(); /* a crash report in what waited */
+    }
+
+    enum exc_guard_t saved = exc_guard;
+    exc_guard = GUARD_MARK | GUARD_SILENT;
+    pmp_sleep_exc = exc_count;
+    enum hv_s2r_pmp_check r = hv_s2r_pmp_check(s, &pmp_sleep_io, owned, pmp_given_up, first);
+    exc_guard = saved;
+    return r;
+}
+
+/* 7: after the last refusal; the session's servicing stops first and stays stopped until 15 */
+void hv_pmp_t8142_sleep_stop(struct hv_s2r_pmp *s)
+{
+    if (pmp_untouched())
+        return;
+    __atomic_store_n(&pmp_ready, false, __ATOMIC_RELEASE);
+    (void)__atomic_exchange_n(&pmp_busy, 1, __ATOMIC_ACQUIRE);
+    pmp_quiet = true;
+    pmp_held = true;
+
+    enum exc_guard_t saved = exc_guard;
+    exc_guard = GUARD_MARK | GUARD_SILENT;
+    pmp_sleep_exc = exc_count;
+    hv_s2r_pmp_stop(s, &pmp_sleep_io);
+    exc_guard = saved;
+
+    /* Written after the sleep cleaned the data section: the caches are lost in the sleep. */
+    dc_civac_range(&pmp_ready, sizeof(pmp_ready));
+    dc_civac_range(&pmp_busy, sizeof(pmp_busy));
+    dc_civac_range(&pmp_quiet, sizeof(pmp_quiet));
+    dc_civac_range(&pmp_held, sizeof(pmp_held));
+    dc_civac_range(&pmp_poll_rx, sizeof(pmp_poll_rx));
+    if (pmp_asc)
+        asc_clean(pmp_asc);
+    sysop("dsb sy");
+}
+
+/* 8-15: at the end of the wake; a failure gives the PMP up for this boot, never the sleep */
+enum hv_s2r_pmp_wake hv_pmp_t8142_sleep_woke(struct hv_s2r_pmp *s)
+{
+    if (pmp_untouched() || !pmp_held)
+        return HV_S2R_PMP_WAKE_NOT_STOPPED;
+    bool was_given_up = pmp_given_up;
+
+    enum exc_guard_t saved = exc_guard;
+    exc_guard = GUARD_MARK | GUARD_SILENT;
+    pmp_sleep_exc = exc_count;
+    pmp_warm = true;
+    pmp_quiet = false;
+    /* As the start does, and as Linux's power domains come back before its sleep return; a
+     * domain that stays off is the module's 9.  Nothing for one given up (8). */
+    if (!was_given_up) {
+        pmp_power(PMP_DART_PATH);
+        pmp_power(PMP_PATH);
+    }
+    enum hv_s2r_pmp_wake w = hv_s2r_pmp_woke(s, &pmp_sleep_io);
+    pmp_warm = false;
+    exc_guard = saved;
+
+    if (w == HV_S2R_PMP_WOKE) {
+        pmp_held = false;
+        pmp_stage = PMP_STAGE_RUNNING;
+        __atomic_store_n(&pmp_next_idle_poll, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&pmp_busy, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&pmp_ready, true, __ATOMIC_RELEASE);
+    } else {
+        pmp_given_up = true; /* the servicing stays stopped: busy held, not ready */
+    }
+    if (!was_given_up)
+        printf("HV: T8142 PMP: sleep %s (wake %u: hello %d v%u, map %u parts, IOP 0x%x AP 0x%x, "
+               "%u us, %u read, %u handled; stop %u, %u echoed; buffers %u again, %u refused)\n",
+               w == HV_S2R_PMP_WOKE ? "returned" : "lost: given up until the next boot", w,
+               s->hello, s->version, s->epmap_parts, s->iop_state, s->ap_state, s->wake_us, s->seen,
+               s->handled, s->rtkit.stop_error, s->rtkit.echoed, pmp_buf_reused, pmp_buf_refused);
+    return w;
 }

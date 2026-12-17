@@ -3,6 +3,7 @@
 #ifndef HV_PMP_T8142_H
 #define HV_PMP_T8142_H
 
+#include "hv_s2r_pmp.h"
 #include "types.h"
 
 /*
@@ -56,5 +57,19 @@ bool hv_pmp_t8142_status_hvc(u64 regs[4]);
 #define HV_WINDOWS_PMP_DIAG_CALL 0x504D505354410002ULL /* "PMPSTA" 2 */
 
 bool hv_pmp_t8142_diag_hvc(u64 regs[4]);
+
+/*
+ * winsleep=5 (hv_s2r_pmp.h).  A PMP aura never touched is not the sleep's: the check passes, the
+ * stop and the wake do nothing, and the query reads its power words as anything else's.
+ *   _stops: the query may pass the PMP's power words (a session the commit stops, or one given up)
+ *   _check: 1-6; @first also answers what waits in the mailbox and keeps the signatures
+ *   _stop:  7, after the last refusal: the session's servicing stops until the wake
+ *   _woke:  8-15, at the end of the wake: WOKE resumes the servicing, anything else gives the PMP
+ *           up until the next boot (the status call then reads "not running")
+ */
+bool hv_pmp_t8142_sleep_stops(void);
+enum hv_s2r_pmp_check hv_pmp_t8142_sleep_check(struct hv_s2r_pmp *s, bool first);
+void hv_pmp_t8142_sleep_stop(struct hv_s2r_pmp *s);
+enum hv_s2r_pmp_wake hv_pmp_t8142_sleep_woke(struct hv_s2r_pmp *s);
 
 #endif

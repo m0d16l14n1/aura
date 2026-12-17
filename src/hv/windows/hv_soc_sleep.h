@@ -81,6 +81,18 @@
  *       - the walk stops at the first real device on each branch: a real device's own parents
  *         (DISP_FE, DISP_SYS, fabric) are not required off, as in the Linux table;
  *       - parents are looked up on the entry's own die.
+ * 13. The PMP is the one must-stop coprocessor aura owns under Windows: hv_pmp_t8142.c starts it
+ *     and services it, and the commit stops it itself (hv_s2r_pmp.h).  Its domain is on while
+ *     it runs, so its words would block every sleep.  They are passed (aura_stops) only for a
+ *     session the commit can stop, or one aura gave up after a wake and keeps stopped, as
+ *     hv_pmp_t8142_sleep_stops() says from aura's own state, never the PMP's registers.  Its
+ *     risks:
+ *       - a session the commit could not stop (a start that failed half way, a crash) is not
+ *         passed: its words still block;
+ *       - an entry the ADT did not resolve stays unresolved: the pass is for power words only;
+ *       - the commit checks the session again with every other core stopped, and refuses
+ *         rather than stop one that changed since (hv_s2r_pmp.h 1-6);
+ *       - with winpmp off aura never touches the PMP, and its words decide as anyone's.
  *
  * Kept free of other aura headers so the host tests can compile it alone.
  */
@@ -208,6 +220,7 @@ struct hv_soc_sleep_state {
     unsigned long long idle_at_el2;  /* cores waiting at EL2 for the guest */
     unsigned int self;               /* the asking core */
     int el2_user;                    /* aura's MTP is not idle, or its shadow framebuffer runs */
+    unsigned long long aura_stops;   /* 13: must-stop entries the commit stops itself */
     int can_commit;                  /* winsleep=5 is set up and not stopped (hv_s2r_soc.h) */
     int guest_allowed;               /* the guest gave its devices up: HV_STANDBY_CTL_SOC_ALLOW */
 };
@@ -238,10 +251,12 @@ static inline struct hv_soc_sleep_answer hv_soc_sleep_decide(const struct hv_soc
     if (a.vcpus)
         a.reasons |= HV_SOC_SLEEP_VCPU_AWAKE;
 
-    a.coprocs = s->unresolved | s->coproc_on;
+    unsigned long long on = s->coproc_on & ~s->aura_stops; /* 13 */
+
+    a.coprocs = s->unresolved | on;
     if (s->unresolved)
         a.reasons |= HV_SOC_SLEEP_GATE_MISSING;
-    if (s->coproc_on)
+    if (on)
         a.reasons |= HV_SOC_SLEEP_COPROC_ON;
     if (s->el2_user)
         a.reasons |= HV_SOC_SLEEP_EL2_USER;

@@ -11,6 +11,7 @@
 #include "cpu_regs.h"
 #include "exception.h"
 #include "hv.h"
+#include "hv_pmp_t8142.h"
 #include "hv_s2r.h"
 #include "hv_s2r_aic.h"
 #include "hv_s2r_ans.h"
@@ -64,6 +65,8 @@ struct s2r_soc {
     struct hv_s2r_smc smc; /* 18 */
     struct hv_s2r_ans ans; /* 22 */
     enum hv_s2r_ans_check ans_refused;
+    struct hv_s2r_pmp pmp; /* 23 */
+    enum hv_s2r_pmp_check pmp_refused;
 } ALIGNED(128);
 
 static struct s2r_soc *soc;
@@ -336,6 +339,20 @@ static bool hv_s2r_soc_ans_check(struct s2r_soc *s)
     printf("HV: s2r: soc: no sleep: the SSD is not shut down for one (%u: CC 0x%x CSTS 0x%x CPU "
            "0x%x)\n",
            r, s->ans.cc, s->ans.csts, s->ans.status);
+    return false;
+}
+
+/* 23: reads only, and @first answers what waits in the PMP's mailbox first */
+static bool soc_pmp_check(struct s2r_soc *s, bool first)
+{
+    enum hv_s2r_pmp_check r = hv_pmp_t8142_sleep_check(&s->pmp, first);
+
+    if (r == HV_S2R_PMP_OK || r == HV_S2R_PMP_GIVEN_UP)
+        return true;
+    s->refused = HV_S2R_SOC_PMP;
+    s->pmp_refused = r;
+    printf("HV: s2r: soc: no sleep: the PMP cannot be stopped for one (%u: CPU 0x%x)\n", r,
+           s->pmp.control);
     return false;
 }
 
@@ -615,6 +632,9 @@ static u64 s2r_soc_down(void *arg)
     /* 22: reads only; the controller's word, whatever the guest's vote says */
     if (!hv_s2r_soc_ans_check(s))
         return 0;
+    /* 23: aura's own PMP session; its waiting messages answered before anything is cleaned */
+    if (!soc_pmp_check(s, true))
+        return 0;
 
     /* 18: before anything is armed; the buffer is read once, here */
     enum hv_s2r_smc_refusal m =
@@ -654,6 +674,12 @@ static u64 s2r_soc_down(void *arg)
         s->refused = HV_S2R_SOC_ANS;
         return 0;
     }
+    /* 23: the PMP again: a message that came since the first look calls it off */
+    if (!soc_pmp_check(s, false)) {
+        hv_s2r_aic_restore(&s->aic, io);
+        hv_s2r_t8142_finish(&s->c, io);
+        return 0;
+    }
     /* 21: the last step that can call the sleep off */
     bool sep_lost;
 
@@ -665,6 +691,9 @@ static u64 s2r_soc_down(void *arg)
             s->failure = HV_S2R_SOC_FAIL_SEP;
         return 0;
     }
+    /* 23: the PMP's polled idle, before its domain goes down (the Linux driver stops it with
+     * the coprocessors, before the ANS) */
+    hv_pmp_t8142_sleep_stop(&s->pmp);
     /* 22: the Linux driver's ANS last stop, before the PCIe block's ANS domains go down */
     soc_ans_stop(s);
     hv_s2r_t8142_extra_down(&s->c, io);
@@ -746,6 +775,9 @@ static void s2r_soc_up(void *arg)
     hv_s2r_cpu_shift_saved(s->others, s->k.virt_add);
     hv_add_time(-(s64)s->k.virt_add);
     timer_windows_offset += s->k.ticks_add;
+    /* 23: after the clock is judged, so its deadline is not counted as sleep; a PMP that does
+     * not come back is given up (the camera until a reboot), not a failure of the sleep */
+    hv_pmp_t8142_sleep_woke(&s->pmp);
 
     a.cluster_late = s->s.cluster_late;
     a.ps_late = s->s.ps_late;
@@ -760,7 +792,7 @@ static bool soc_backs_off(enum hv_s2r_soc_verdict v)
 {
     return v == HV_S2R_SOC_PCIE || v == HV_S2R_SOC_PMU_BUSY || v == HV_S2R_SOC_NO_PMU ||
            v == HV_S2R_SOC_AIC || v == HV_S2R_SOC_SMC_BUSY || v == HV_S2R_SOC_MTP ||
-           v == HV_S2R_SOC_SEP || v == HV_S2R_SOC_ANS;
+           v == HV_S2R_SOC_SEP || v == HV_S2R_SOC_ANS || v == HV_S2R_SOC_PMP;
 }
 
 static int soc_not(enum hv_s2r_soc_verdict v, u64 now)

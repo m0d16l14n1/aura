@@ -213,6 +213,22 @@ int main(void)
     assert(hv_soc_sleep_decide(&s).reasons == HV_SOC_SLEEP_VALID);
     s.coproc_on = 1ULL << HV_SOC_SLEEP_COPROC_DCP;
     assert(hv_soc_sleep_decide(&s).reasons == (HV_SOC_SLEEP_VALID | HV_SOC_SLEEP_COPROC_ON));
+
+    /* 13: a must-stop entry the commit stops itself is passed; only its own bit, only power */
+    s.coproc_on = 1ULL << HV_SOC_SLEEP_COPROC_PMP;
+    s.aura_stops = 1ULL << HV_SOC_SLEEP_COPROC_PMP;
+    a = hv_soc_sleep_decide(&s);
+    assert(a.reasons == HV_SOC_SLEEP_VALID && a.coprocs == 0);
+    s.coproc_on |= 1ULL << HV_SOC_SLEEP_COPROC_GPU;
+    a = hv_soc_sleep_decide(&s);
+    assert(a.reasons == (HV_SOC_SLEEP_VALID | HV_SOC_SLEEP_COPROC_ON) &&
+           a.coprocs == 1ULL << HV_SOC_SLEEP_COPROC_GPU);
+    s.coproc_on = 0;
+    s.unresolved = 1ULL << HV_SOC_SLEEP_COPROC_PMP;
+    a = hv_soc_sleep_decide(&s);
+    assert((a.reasons & HV_SOC_SLEEP_GATE_MISSING) && a.coprocs == 1ULL << HV_SOC_SLEEP_COPROC_PMP);
+    s.unresolved = 0;
+    s.aura_stops = 0;
     s = quiet();
     s.qualified = 0;
     s.can_commit = s.guest_allowed = 1;
@@ -374,6 +390,9 @@ def test_query_reads_only_power_words():
         assert bad not in c, bad
     assert re.findall(r"\bread\w*\(", query) == ["read32("]
     assert "hv_soc_sleep_decide(" in query
+    # 13: the PMP is passed from aura's own session state, and only the PMP
+    assert re.findall(r"aura_stops \|= ([^;]*);", query) == ["BIT(HV_SOC_SLEEP_COPROC_PMP)"]
+    assert "if (hv_pmp_t8142_sleep_stops())" in query
     # the atomic loads of the other cores' state
     for need in ("__atomic_load_n(&hv_cpus_in_guest", "__atomic_load_n(&hv_cpus_idle_el2"):
         assert need in query
