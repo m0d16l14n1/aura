@@ -253,14 +253,14 @@ def test_down_in_the_commit_modules_order():
     in_order(down, [
         "hv_windows_mtp_soc_save(", "hv_sep_soc_save(", "hv_s2r_smc_prepare(", "s2r_soc_clean(",
         "hv_s2r_cpu_boot_arm(", "hv_s2r_t8142_prepare(", "hv_s2r_aic_save(", "hv_sep_soc_stop(",
+        "hv_s2r_t8142_arm(", "hv_s2r_t8142_match(", "hv_s2r_smc_stop(",
         "hv_s2r_t8142_extra_down(", "hv_s2r_t8142_usb_down(",
-        "hv_s2r_t8142_pcie_down(", "hv_s2r_t8142_pmp_down(", "hv_s2r_smc_stop(",
+        "hv_s2r_t8142_pcie_down(", "hv_s2r_t8142_pmp_down(",
         "hv_s2r_t8142_last_watchdog(", "hv_s2r_t8142_memory_down(",
         "hv_s2r_t8142_power_down(", "s2r_soc_clean_last(", "hv_s2r_t8142_go(",
-        "hv_s2r_t8142_alarm(", "SYS_IMP_APL_PMCR0", "SYS_IMP_APL_UPMCR0", "DEEP_SLEEP_ENABLE",
-        "cpu_wfi_stateless()", "hv_s2r_aic_take(",
+        "hv_s2r_t8142_alarm(", "C1_6_POWER_DOWN", "SYS_IMP_APL_PMCR0", "SYS_IMP_APL_UPMCR0",
+        "DEEP_SLEEP_ENABLE", "cpu_wfi_stateless()", "hv_s2r_aic_take(",
     ])
-    assert "C1_6_POWER_DOWN" not in down
     # 7: a refusal by prepare() has nothing to undo; one by the AIC has prepare's to undo
     refuse = down[down.index("hv_s2r_t8142_prepare("):down.index("hv_s2r_t8142_extra_down(")]
     assert "hv_s2r_t8142_finish(" in refuse

@@ -2057,3 +2057,10 @@ int dart_t8110_use_three_tables(dart_dev_t *dart)
     dart->params->tlb_invalidate(dart);
     return dart->failed ? -1 : 0;
 }
+
+void dart_clean(dart_dev_t *dart)
+{
+    if (!dart)
+        return;
+    dc_cvac_range(dart, sizeof(*dart));
+}

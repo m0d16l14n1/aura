@@ -58,14 +58,16 @@ void hv_s2r_pmp_stop(struct hv_s2r_pmp *s, const struct hv_s2r_pmp_io *io)
 
 /* 12: the end of a stop again, for a firmware that may be half up */
 static enum hv_s2r_pmp_wake pmp_give_up(struct hv_s2r_pmp *s, const struct hv_s2r_pmp_io *io,
-                                        enum hv_s2r_pmp_wake why)
+                                        enum hv_s2r_pmp_wake why, bool started)
 {
-    const struct hv_s2r_ans_io *r = io->rtkit;
+    if (started) {
+        const struct hv_s2r_ans_io *r = io->rtkit;
 
-    r->recv_enable(r->ctx, false);
-    for (int i = 0; i < 2; i++) {
-        uint32_t control = r->cpu_r32(r->ctx, HV_S2R_ANS_CPU_CONTROL);
-        r->cpu_w32(r->ctx, HV_S2R_ANS_CPU_CONTROL, control & ~HV_S2R_ANS_CPU_CONTROL_RUN);
+        r->recv_enable(r->ctx, false);
+        for (int i = 0; i < 2; i++) {
+            uint32_t control = r->cpu_r32(r->ctx, HV_S2R_ANS_CPU_CONTROL);
+            r->cpu_w32(r->ctx, HV_S2R_ANS_CPU_CONTROL, control & ~HV_S2R_ANS_CPU_CONTROL_RUN);
+        }
     }
     s->wake = why;
     return why;
@@ -82,6 +84,8 @@ static enum hv_s2r_pmp_wake pmp_send(struct hv_s2r_pmp *s, const struct hv_s2r_a
                                      uint64_t msg)
 {
     while (!r->can_send(r->ctx)) {
+        if (r->faulted(r->ctx))
+            return HV_S2R_PMP_WAKE_FAULT;
         if (s->wake_us >= HV_S2R_PMP_WAKE_US)
             return HV_S2R_PMP_WAKE_ROOM;
         pmp_tick(s, r);
@@ -120,7 +124,8 @@ static enum hv_s2r_pmp_wake pmp_mgmt(struct hv_s2r_pmp *s, const struct hv_s2r_a
     }
     if (type == HV_S2R_ANS_IOP_PWR_ACK) {
         s->iop_state = HV_S2R_ANS_STATE(msg); /* 13: kept until the map is done */
-        s->iop_acked = true;
+        if ((s->iop_state & 0xff) == HV_S2R_PMP_PWR_ON)
+            s->iop_acked = true;
     } else if (type == HV_S2R_ANS_AP_PWR && s->ap_sent) {
         s->ap_state = HV_S2R_ANS_STATE(msg); /* 13: one from before the request is not the answer */
     }
@@ -150,18 +155,22 @@ enum hv_s2r_pmp_wake hv_s2r_pmp_woke(struct hv_s2r_pmp *s, const struct hv_s2r_p
     }
 
     if (!io->dapf_replay(r->ctx))
-        return pmp_give_up(s, io, HV_S2R_PMP_WAKE_DAPF); /* 10 */
+        return pmp_give_up(s, io, HV_S2R_PMP_WAKE_DAPF, false); /* 10 */
     /* 11: reads only, before anything is started */
     bool dart_ok = s->sigs && io->dart_sig(r->ctx) == s->dart_sig;
-    bool sram_ok = s->sigs && io->sram_sig(r->ctx) == s->sram_sig;
+    if (r->faulted(r->ctx)) {
+        s->sigs = false;
+        return pmp_give_up(s, io, HV_S2R_PMP_WAKE_FAULT, false);
+    }
+    bool sram_ok = dart_ok && io->sram_sig(r->ctx) == s->sram_sig;
 
     s->sigs = false; /* this try's; the next sleep takes its own */
     if (r->faulted(r->ctx))
-        return pmp_give_up(s, io, HV_S2R_PMP_WAKE_FAULT);
+        return pmp_give_up(s, io, HV_S2R_PMP_WAKE_FAULT, false);
     if (!dart_ok)
-        return pmp_give_up(s, io, HV_S2R_PMP_WAKE_DART);
+        return pmp_give_up(s, io, HV_S2R_PMP_WAKE_DART, false);
     if (!sram_ok)
-        return pmp_give_up(s, io, HV_S2R_PMP_WAKE_SRAM);
+        return pmp_give_up(s, io, HV_S2R_PMP_WAKE_SRAM, false);
 
     /* Linux's apple_rtkit_warm_restart(): receive on, then RUN */
     r->recv_enable(r->ctx, true);
@@ -169,7 +178,9 @@ enum hv_s2r_pmp_wake hv_s2r_pmp_woke(struct hv_s2r_pmp *s, const struct hv_s2r_p
     r->cpu_w32(r->ctx, HV_S2R_ANS_CPU_CONTROL, control | HV_S2R_ANS_CPU_CONTROL_RUN);
 
     for (;;) {
-        while (r->can_recv(r->ctx) && r->recv(r->ctx, &msg, &ep)) {
+        for (unsigned int i = 0; i < 64 && r->can_recv(r->ctx) && r->recv(r->ctx, &msg, &ep); i++) {
+            if (r->faulted(r->ctx))
+                return pmp_give_up(s, io, HV_S2R_PMP_WAKE_FAULT, true);
             s->seen++;
             if (ep == HV_S2R_ANS_EP_MGMT) {
                 e = pmp_mgmt(s, r, msg);
@@ -178,23 +189,23 @@ enum hv_s2r_pmp_wake hv_s2r_pmp_woke(struct hv_s2r_pmp *s, const struct hv_s2r_p
                 e = io->handle(r->ctx, msg, ep) ? HV_S2R_PMP_WOKE : HV_S2R_PMP_WAKE_CRASHED;
             }
             if (e != HV_S2R_PMP_WOKE)
-                return pmp_give_up(s, io, e);
+                return pmp_give_up(s, io, e, true);
             if (s->ap_sent && s->ap_state == HV_S2R_PMP_PWR_ON) {
                 s->wake = HV_S2R_PMP_WOKE; /* 15 */
                 return s->wake;
             }
         }
         if (r->faulted(r->ctx))
-            return pmp_give_up(s, io, HV_S2R_PMP_WAKE_FAULT);
+            return pmp_give_up(s, io, HV_S2R_PMP_WAKE_FAULT, true);
         /* 13: Linux's apple_rtkit_boot(): the map, then the IOP's acknowledgment, then AP ON */
         if (s->epmap_done && s->iop_acked && !s->ap_sent) {
             e = pmp_send(s, r, PMP_MSG(HV_S2R_ANS_AP_PWR, HV_S2R_PMP_PWR_ON));
             if (e != HV_S2R_PMP_WOKE)
-                return pmp_give_up(s, io, e);
+                return pmp_give_up(s, io, e, true);
             s->ap_sent = true;
         }
         if (s->wake_us >= HV_S2R_PMP_WAKE_US)
-            return pmp_give_up(s, io, HV_S2R_PMP_WAKE_TIMEOUT); /* 12 */
+            return pmp_give_up(s, io, HV_S2R_PMP_WAKE_TIMEOUT, true); /* 12 */
         pmp_tick(s, r);
     }
 }

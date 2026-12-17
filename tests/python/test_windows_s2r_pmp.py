@@ -253,6 +253,13 @@ static void gave_up(enum hv_s2r_pmp_wake why)
     assert(!s.rtkit.stopped);
 }
 
+static void gave_up_before_start(enum hv_s2r_pmp_wake why)
+{
+    assert(hv_s2r_pmp_woke(&s, &io) == why && s.wake == why);
+    assert(run_sets == 0 && run_clears == 0 && recv_ons == 0 && recv_offs == 0);
+    assert(!s.rtkit.stopped);
+}
+
 int main(void)
 {
     /* 1 */
@@ -365,28 +372,24 @@ int main(void)
     checked_twice();
     stopped();
     dapf_ok = false;
-    gave_up(HV_S2R_PMP_WAKE_DAPF);
-    assert(run_sets == 0);
+    gave_up_before_start(HV_S2R_PMP_WAKE_DAPF);
 
     /* 11: tables or record not as they were: not started */
     reset();
     checked_twice();
     stopped();
     dart_now = 0x9999;
-    gave_up(HV_S2R_PMP_WAKE_DART);
-    assert(run_sets == 0 && recv_ons == 0);
+    gave_up_before_start(HV_S2R_PMP_WAKE_DART);
     reset();
     checked_twice();
     stopped();
     sram_now = 0x9999;
-    gave_up(HV_S2R_PMP_WAKE_SRAM);
-    assert(run_sets == 0);
+    gave_up_before_start(HV_S2R_PMP_WAKE_SRAM);
     reset();
     checked_twice();
     stopped();
     fault_any = true;
-    gave_up(HV_S2R_PMP_WAKE_FAULT);
-    assert(run_sets == 0);
+    gave_up_before_start(HV_S2R_PMP_WAKE_FAULT);
 
     /* 12: no HELLO: bounded by the one deadline */
     reset();

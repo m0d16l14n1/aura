@@ -678,7 +678,7 @@ void hv_pmp_t8142_idle_poll(void)
 
 void hv_pmp_t8142_poll(void)
 {
-    if (!pmp_service_active)
+    if (!__atomic_load_n(&pmp_service_active, __ATOMIC_ACQUIRE))
         return;
     if (!__atomic_exchange_n(&pmp_busy, 1, __ATOMIC_ACQUIRE)) {
         pmp_service(16);
@@ -1335,8 +1335,10 @@ enum hv_s2r_pmp_check hv_pmp_t8142_sleep_check(struct hv_s2r_pmp *s, bool first)
     bool owned = pmp_sleep_owned();
     if (first && owned) {
         /* 5: answer what waits, before the check; one servicer (no other core runs now) */
-        if (__atomic_exchange_n(&pmp_busy, 1, __ATOMIC_ACQUIRE))
+        if (__atomic_exchange_n(&pmp_busy, 1, __ATOMIC_ACQUIRE)) {
+            s->rtkit.checked = false;
             return HV_S2R_PMP_BUSY;
+        }
         pmp_service(64);
         __atomic_store_n(&pmp_busy, 0, __ATOMIC_RELEASE);
         owned = pmp_sleep_owned(); /* a crash report in what waited */
@@ -1376,6 +1378,8 @@ void hv_pmp_t8142_sleep_stop(struct hv_s2r_pmp *s)
     dc_civac_range(&pmp_poll_rx, sizeof(pmp_poll_rx));
     if (pmp_asc)
         asc_clean(pmp_asc);
+    if (pmp_dart)
+        dart_clean(pmp_dart);
     sysop("dsb sy");
 }
 

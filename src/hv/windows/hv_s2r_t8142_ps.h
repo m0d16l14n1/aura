@@ -55,7 +55,7 @@ static inline int wait_for(const struct hv_s2r_t8142_io *io, uint64_t pa, uint32
 
 static inline void ps_lower(const struct hv_s2r_t8142_io *io, uint64_t pa)
 {
-    uint32_t val = rd(io, pa);
+    uint32_t val = rd(io, pa) & ~PS_PARENT_MISSING;
 
     if (val & PS_AUTO_ENABLE) {
         val &= ~(PS_AUTO_ENABLE | PS_FLAGS);

@@ -146,6 +146,14 @@ void hv_s2r_cpu_init(int freeze)
            s2r_freeze_others ? ", then together" : "");
 }
 
+void hv_s2r_cpu_limit(int cycle, int freeze)
+{
+    if (!freeze)
+        s2r_freeze_others = 0;
+    if (!cycle)
+        __atomic_store_n(&s2r_cpu_on, false, __ATOMIC_RELEASE);
+}
+
 /* ---- the core that goes down ---- */
 
 static void s2r_el2_save(struct s2r_el2 *r)
@@ -234,6 +242,9 @@ static u64 s2r_cpu_down(void *arg)
     write32(debug + ED_EDPRCR, 0);
     reg_set(SYS_IMP_APL_DEEP_SLEEP_EL1, DEEP_SLEEP_ENABLE);
     s2r_cpu_set(c, HV_S2R_CPU_DOWN);
+    /* Writing c->state dirties the cache line holding mair..sp; clean it again before power-off. */
+    dc_civac_range(c, sizeof(*c));
+    sysop("dsb sy");
 
     while (!__atomic_load_n(&c->cancel, __ATOMIC_ACQUIRE)) {
         cpu_wfi_stateless(); /* a WFI that does return can have lost the registers */
@@ -288,7 +299,12 @@ static void s2r_cpu_cycle(struct s2r_cpu *c)
     c->ttbr1 = mrs(TTBR1_EL1);
     c->sctlr = mrs(SCTLR_EL1);
 
-    bool was_off = hv_s2r_ctx_call(&c->sp, s2r_cpu_down, c);
+    bool was_off = false;
+
+    /* Keep this core marked idle in EL2 while saving, powered off, and held, so hv_soc_sleep_query()
+     * does not count frozen secondary cores as HV_SOC_SLEEP_VCPU_AWAKE. */
+    __atomic_or_fetch(&hv_cpus_idle_el2, BIT(smp_id()), __ATOMIC_RELEASE);
+    was_off = hv_s2r_ctx_call(&c->sp, s2r_cpu_down, c);
 
     if (was_off) {
         s2r_cpu_set(c, HV_S2R_CPU_MMU_ON);
@@ -306,6 +322,7 @@ static void s2r_cpu_cycle(struct s2r_cpu *c)
     s2r_cpu_set(c, was_off ? HV_S2R_CPU_AWAKE : HV_S2R_CPU_ABORTED);
     while (__atomic_load_n(&c->hold, __ATOMIC_ACQUIRE)) /* failure mode 13 */
         sysop("yield");
+    __atomic_and_fetch(&hv_cpus_idle_el2, ~BIT(smp_id()), __ATOMIC_RELEASE);
     smp_send_ipi(smp_id()); /* failure mode 8 */
 }
 

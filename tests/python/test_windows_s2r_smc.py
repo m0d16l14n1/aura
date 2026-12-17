@@ -221,7 +221,23 @@ static void prepared(struct hv_s2r_smc *s)
 {
     memset(s, 0x5a, sizeof(*s)); /* whatever a previous sleep left */
     assert(hv_s2r_smc_prepare(s, &io, SRAM_BASE, SRAM_SIZE, SHMEM) == HV_S2R_SMC_OK);
+    assert(!s->use_pmvc);
     assert(sends == 0);
+}
+
+static void sleep_and_back_t8142_no_pmvc(void)
+{
+    struct hv_s2r_smc s;
+
+    reset();
+    prepared(&s);
+    hv_s2r_smc_stop(&s, &io);
+    assert(s.stop_failed == HV_S2R_SMC_STEP_NONE && s.warned && !s.pmvc_sent && s.idle_sent);
+    assert(cmd_n == 2 && find(PMVC, 0, 0) < 0);
+    now_us += 60000000;
+    hv_s2r_smc_wake(&s, &io);
+    assert(s.wake_failed == HV_S2R_SMC_STEP_NONE && s.waka_sent && !s.pmvc_back_sent);
+    assert(cmd_n == 5 && find(PMVC, 0, 0) < 0);
 }
 
 /* 1, 2, 9, 10: the whole sequence, in Linux's order and gaps, on the guest's buffer. */
@@ -234,6 +250,7 @@ static void sleep_and_back(void)
 
     reset();
     prepared(&s);
+    s.use_pmvc = true;
     s.next_id = 14;
     t0 = now_us;
     hv_s2r_smc_stop(&s, &io);
@@ -372,6 +389,7 @@ static void dead(int step, int recovers)
 
     reset();
     prepared(&s);
+    s.use_pmvc = true;
     dead_from = 0;
     dead_until = NEVER;
     if (step == 1) { /* pmVC: let slpw through */
@@ -610,6 +628,7 @@ static void slow_inbox(void)
     reset();
     reply_us = HV_S2R_SMC_REPLY_US - 2 * HV_S2R_SMC_POLL_US;
     prepared(&s);
+    s.use_pmvc = true;
     inbox_busy_us = HV_S2R_SMC_REPLY_US - 2 * HV_S2R_SMC_POLL_US;
     hv_s2r_smc_stop(&s, &io);
     assert(s.stop_us <= HV_S2R_SMC_STOP_MAX_US);
@@ -621,6 +640,7 @@ int main(void)
     pure();
     window();
     sram_words();
+    sleep_and_back_t8142_no_pmvc();
     sleep_and_back();
     refusals();
     traffic();

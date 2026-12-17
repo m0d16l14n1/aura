@@ -302,8 +302,11 @@ static void fill(void)
 
 static void check_kept(void)
 {
-    for (size_t i = 0; i < sizeof(kept) / sizeof(kept[0]); i++)
-        assert(*at(PS + kept[i]) == was(PS + kept[i]));
+    for (size_t i = 0; i < sizeof(kept) / sizeof(kept[0]); i++) {
+        uint32_t v = *at(PS + kept[i]), o = was(PS + kept[i]);
+        /* sleep_boot_auto() may set AUTO_ENABLE on kept words, never lowering their target/actual */
+        assert((v & ~AUTO & ~0x300u) == (o & ~AUTO & ~0x300u));
+    }
 }
 
 static void down_to_commit(uint32_t seconds)
@@ -311,14 +314,18 @@ static void down_to_commit(uint32_t seconds)
     assert(hv_s2r_t8142_prepare(&c, &io, seconds) == HV_S2R_T8142_OK);
     assert(now_us < 20000);
     assert(*at(WDT + 0x2c) == 1 && *at(WDT + 0x28) == 120 * 24000000u);
+    assert(pmu[0xf801] != 0x50);
+    hv_s2r_t8142_arm(&c, &io);
+    hv_s2r_t8142_match(&c, &io);
     assert(pmu[0xf801] == 0x50);
     assert(!(*at(SPMI + 0x600) & 4) && (*at(SPMI + 0x600) & 1));
     assert(*at(SPMI + 0x420) == 0x2000001 && *at(A0) == 0x2000001);
     assert(*at(PS + 0x17fe0) == 0x00ffefff && *at(PS + 0x17fe8) == 0 &&
            *at(PS + 0x17ff8) == 0xfffdffff);
-    /* 72, 89, 108, 152, 168 and 190 let through, everything else not */
+    /* 72, 74, 76, 78, 89, 108, 152, 168 and 190 let through, everything else not */
     for (int n = 0; n < 9 * 32; n++) {
-        int open = n == 72 || n == 89 || n == 108 || n == 152 || n == 168 || n == 190 || n >= 268;
+        int open = n == 72 || n == 74 || n == 76 || n == 78 || n == 89 || n == 108 || n == 152 ||
+                   n == 168 || n == 190 || n >= 268;
 
         assert(((*at(WAKE + 8 + 4 * (n / 32)) >> (n % 32)) & 1) != (uint32_t)open);
     }
@@ -338,10 +345,12 @@ static void check_back(void)
         for (uint32_t k = 0; k < (w ? 0x10000 : 0x17000) / 4; k++) {
             uint32_t v = mem[w][k], o = before[w][k];
 
-            if (o & 0xf0)
-                assert((v & (AUTO | 0xff)) == (o & (AUTO | 0xff)));
-            else
+            if (o & 0xf0) {
+                assert((v & 0xff) == (o & 0xff));
+                assert(((v ^ o) & AUTO) == 0 || (c.armed && (v & AUTO)));
+            } else {
                 assert(v == o);
+            }
         }
     for (int i = 0; i < 9; i++)
         assert(*at(WAKE + 8 + 4 * i) == was(WAKE + 8 + 4 * i));
@@ -409,8 +418,15 @@ static void called_off(int steps)
 {
     fill();
     assert(hv_s2r_t8142_prepare(&c, &io, 10) == HV_S2R_T8142_OK);
-    if (steps > 0)
+    if (steps == 0) {
+        /* refused before arm(): PMU stage untouched, boot_auto undone by finish() */
+        assert(pmu[0xf801] == pmu_before[0xf801]);
+    }
+    if (steps > 0) {
+        hv_s2r_t8142_arm(&c, &io);
+        hv_s2r_t8142_match(&c, &io);
         hv_s2r_t8142_extra_down(&c, &io);
+    }
     if (steps > 1)
         hv_s2r_t8142_pmp_down(&c, &io);
     if (steps > 2)
@@ -445,7 +461,7 @@ static void refusals(void)
     assert(writes == 0 && fifo_n == 1);
     untouched();
 
-    for (int good = 0; good < 5; good++) { /* the bus dies at each exchange in turn */
+    for (int good = 0; good < 4; good++) { /* the bus dies at each rtc_read exchange in turn */
         fill();
         bus_dead = !good;
         bus_dead_after = good;
@@ -543,6 +559,8 @@ static void domains_in_trouble(void)
     fill();
     stuck_ps = 0x2d0;
     assert(hv_s2r_t8142_prepare(&c, &io, 40) == HV_S2R_T8142_OK);
+    hv_s2r_t8142_arm(&c, &io);
+    hv_s2r_t8142_match(&c, &io);
     assert(c.still_on == 1);
     hv_s2r_t8142_finish(&c, &io);
     check_back();
@@ -550,6 +568,8 @@ static void domains_in_trouble(void)
     /* none comes back: every wait ends inside the watchdog's time (see delay_us) */
     fill();
     assert(hv_s2r_t8142_prepare(&c, &io, 40) == HV_S2R_T8142_OK);
+    hv_s2r_t8142_arm(&c, &io);
+    hv_s2r_t8142_match(&c, &io);
     hv_s2r_t8142_extra_down(&c, &io);
     ps_dead = 1;
     hv_s2r_t8142_finish(&c, &io);
@@ -559,6 +579,8 @@ static void domains_in_trouble(void)
     /* a parent somebody else left off: its children are told of, not waited for */
     fill();
     assert(hv_s2r_t8142_prepare(&c, &io, 40) == HV_S2R_T8142_OK);
+    hv_s2r_t8142_arm(&c, &io);
+    hv_s2r_t8142_match(&c, &io);
     hv_s2r_t8142_extra_down(&c, &io);
     *at(PS + 0x2b0) = 0;
     now_us = 0;

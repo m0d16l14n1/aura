@@ -458,8 +458,15 @@ void hv_s2r_t8142_memory_down(struct hv_s2r_t8142 *s, const struct hv_s2r_t8142_
     cpm_on(io);
 }
 
+void hv_s2r_t8142_pwrgate_enable(const struct hv_s2r_t8142_io *io)
+{
+    for (unsigned int i = 0; i < COUNT_OF(pwrgate_wake); i++)
+        set_bits(io, PWRGATE_BASE + pwrgate_wake[i], PWRGATE_ON);
+}
+
 void hv_s2r_t8142_power_down(struct hv_s2r_t8142 *s, const struct hv_s2r_t8142_io *io)
 {
+    hv_s2r_t8142_pwrgate_enable(io);
     for (unsigned int i = 0; i < COUNT_OF(cluster_words); i++)
         wr(io, CLUSTER_BASE + cluster_words[i],
            rd(io, CLUSTER_BASE + cluster_words[i]) & ~CLUSTER_ON);

@@ -69,8 +69,22 @@ static const struct {
     {0x17fe0, 12}, {0x17fe8, 10}, {0x17ff8, 17}, {0x17ff0, 28},
 };
 
-/* USB-C port 0, keyboard and trackpad (two), the PMU's bus, the system controller (two) */
-static const uint16_t wake_sources[] = {72, 89, 108, 152, 168, 190};
+/* Words iBoot leaves ON without AUTO_ENABLE (Linux t8142_ps_boot_auto / t8142_ps_aon_boot_auto). */
+static const uint32_t boot_auto_words[HV_S2R_T8142_BOOT_AUTO] = {
+    0x118, 0x120, 0x138, 0x140, 0x170, 0x178, 0x180, 0x290, 0x2b8, 0x2c8,
+    0x2d0, 0x2f0, 0x300, 0x308, 0x328, 0x348, 0x350, 0x358, 0x360, 0x368,
+    0x390, 0x398, 0x3a0, 0x3a8, 0x410, 0x418, 0x430, 0x438, 0x440, 0x448,
+    0x450, 0x458, 0x460, 0x468, 0x470, 0x478, 0x480, 0x488, 0x578, 0x598,
+    0x5a0,
+};
+
+static const uint32_t aon_boot_auto_words[HV_S2R_T8142_AON_BOOT_AUTO] = {
+    0x58, 0x60, 0x68, 0x70, 0x78, 0x88, 0x98, 0xa0, 0xa8, 0xc8,
+    0xd0, 0xd8, 0xe0,
+};
+
+/* USB-C ports (72, 74, 76, 78), keyboard and trackpad (two), PMU bus, system controller (two). */
+static const uint16_t wake_sources[] = {72, 74, 76, 78, 89, 108, 152, 168, 190};
 /* clang-format on */
 
 #define PS_PMP 0x598
@@ -273,6 +287,42 @@ static void match(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t8142_io *i
             c->still_on++;
 }
 
+static uint64_t boot_auto_pa(unsigned int i)
+{
+    if (i < HV_S2R_T8142_BOOT_AUTO)
+        return PS_BASE + boot_auto_words[i];
+    return PS_AON_BASE + aon_boot_auto_words[i - HV_S2R_T8142_BOOT_AUTO];
+}
+
+static void boot_auto(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t8142_io *io)
+{
+    unsigned int n = HV_S2R_T8142_BOOT_AUTO + HV_S2R_T8142_AON_BOOT_AUTO;
+
+    c->boot_auto_set = 0;
+    for (unsigned int i = 0; i < n; i++) {
+        uint64_t pa = boot_auto_pa(i);
+        uint32_t v = rd(io, pa);
+
+        if ((v & PS_AUTO_ENABLE) || !(v & PS_TARGET) || !PS_ACTUAL(v))
+            continue;
+        c->boot_auto[i] = v;
+        c->boot_auto_set |= 1ULL << i;
+        wr(io, pa, v & ~PS_FLAGS);
+        (void)rd(io, pa);
+        wr(io, pa, (v & ~PS_FLAGS) | PS_AUTO_ENABLE);
+    }
+}
+
+static void boot_auto_undo(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t8142_io *io)
+{
+    unsigned int n = HV_S2R_T8142_BOOT_AUTO + HV_S2R_T8142_AON_BOOT_AUTO;
+
+    for (unsigned int i = 0; i < n; i++)
+        if (c->boot_auto_set & (1ULL << i))
+            wr(io, boot_auto_pa(i), c->boot_auto[i] & ~PS_FLAGS);
+    c->boot_auto_set = 0;
+}
+
 enum hv_s2r_t8142_refusal hv_s2r_t8142_prepare(struct hv_s2r_t8142_commit *c,
                                                const struct hv_s2r_t8142_io *io, uint32_t seconds)
 {
@@ -288,11 +338,7 @@ enum hv_s2r_t8142_refusal hv_s2r_t8142_prepare(struct hv_s2r_t8142_commit *c,
 
     c->notify[0] = rd(io, SPMI_NOTIFY);
     c->notify[1] = rd(io, SPMI_A0_NOTIFY);
-    /*
-     * The stage byte is for the boot loader, which finds it at the wake.  Nobody here ever gives
-     * the old one back, and neither does the reference.
-     */
-    if (rtc_read(c, io) || pmu_write8(io, NOTIFY_SLEEP, PMU_STAGE, PMU_STAGE_SLEEP)) {
+    if (rtc_read(c, io)) {
         /* A late reply would be taken for the next user's. */
         io->delay_us(io->ctx, SPMI_LATE_US);
         spmi_drain(io);
@@ -306,6 +352,23 @@ enum hv_s2r_t8142_refusal hv_s2r_t8142_prepare(struct hv_s2r_t8142_commit *c,
     c->wdt[1] = rd(io, WD2_ALARM);
     c->wdt[2] = rd(io, WD2_CTL);
     hv_s2r_t8142_watchdog(io, WDT_PREPARE_S);
+
+    boot_auto(c, io);
+    return HV_S2R_T8142_OK;
+}
+
+void hv_s2r_t8142_arm(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t8142_io *io)
+{
+    uint32_t val;
+
+    if (!c->prepared || c->armed)
+        return;
+
+    /*
+     * Past the last refusal (SEP stop): write the PMU stage byte, clear ps_locks, and mask wakes.
+     * Matches Linux's ordering so a refusal never leaves PMU_STAGE_SLEEP or cleared ps_locks.
+     */
+    (void)pmu_write8(io, NOTIFY_SLEEP, PMU_STAGE, PMU_STAGE_SLEEP);
 
     for (unsigned int i = 0; i < COUNT_OF(ps_locks); i++) {
         val = rd(io, PS_BASE + ps_locks[i].reg);
@@ -323,9 +386,14 @@ enum hv_s2r_t8142_refusal hv_s2r_t8142_prepare(struct hv_s2r_t8142_commit *c,
     src_ack(io);
     wr(io, SPMI_NOTIFY, NOTIFY_SLEEP);
     wr(io, SPMI_A0_NOTIFY, NOTIFY_SLEEP);
+    c->armed = 1;
+}
 
+void hv_s2r_t8142_match(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t8142_io *io)
+{
+    if (!c->prepared)
+        return;
     match(c, io);
-    return HV_S2R_T8142_OK;
 }
 
 void hv_s2r_t8142_extra_down(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t8142_io *io)
@@ -464,6 +532,8 @@ void hv_s2r_t8142_finish(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t814
     for (unsigned int i = COUNT_OF(off_words); i-- > 0;)
         if (c->off_lowered & (1ULL << i))
             back(c, io, PS_BASE + off_words[i], c->off[i]);
+    if (!c->armed)
+        boot_auto_undo(c, io);
 
     /* How long the sleep was, by the one clock that ran through it */
     c->clock_ret = -1;
@@ -499,8 +569,10 @@ void hv_s2r_t8142_finish(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t814
     wr(io, SPMI_A0_NOTIFY, c->notify[1]);
     wr(io, SPMI_EVENT, SPMI_DONE);
     wr(io, SPMI_NOTIFY, c->notify[0]);
-    for (unsigned int i = 0; i < HV_S2R_T8142_WAKE_WORDS; i++)
-        wr(io, WAKE_MASK(i), c->wake_mask[i]);
+    if (c->armed) {
+        for (unsigned int i = 0; i < HV_S2R_T8142_WAKE_WORDS; i++)
+            wr(io, WAKE_MASK(i), c->wake_mask[i]);
+    }
 
     wdt_unmark(c, io);
     wr(io, WD2_CTL, 0);

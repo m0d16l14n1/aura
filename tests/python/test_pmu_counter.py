@@ -190,6 +190,10 @@ UTILS = r'''
 extern u32 chip_id;
 int debug_printf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 #define printf(...) debug_printf(__VA_ARGS__)
+typedef int spinlock_t;
+#define DECLARE_SPINLOCK(n) spinlock_t n = 0
+static inline void spin_lock(spinlock_t *l) { (void)l; }
+static inline void spin_unlock(spinlock_t *l) { (void)l; }
 '''
 
 

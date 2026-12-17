@@ -6,12 +6,6 @@
 
 #include "hv_s2r_mtp.h"
 
-/* apple_rtkit_is_running(), for the AP half: the low byte says whether it is on. */
-static bool hv_s2r_mtp_running(uint32_t state)
-{
-    return (state & 0xff) == HV_S2R_MTP_STATE_ON;
-}
-
 static void hv_s2r_mtp_answered(struct hv_s2r_mtp *m, uint64_t now)
 {
     uint64_t d = now - m->sent_us;
@@ -52,19 +46,26 @@ void hv_s2r_mtp_tick(struct hv_s2r_mtp *m, const struct hv_s2r_mtp_io *io, uint3
         if (fresh) {
             m->on_waiting = false;
             hv_s2r_mtp_answered(m, now);
-            if (state != HV_S2R_MTP_STATE_ON)
+            if (state != HV_S2R_MTP_STATE_ON) {
                 m->wrong++;
+                /* Do not send another AP IDLE until an ON ack confirms the MTP is awake. */
+                m->pending = true;
+            }
         } else if (now - m->sent_us >= HV_S2R_MTP_ANSWER_US) {
             m->on_waiting = false; /* 5: sent once, as in Linux */
             m->unanswered++;
+            m->pending = true;
         }
-    }
-
-    /* 1: the unanswered idle landed after all */
-    if (m->pending && !hv_s2r_mtp_running(state)) {
-        m->pending = false;
-        m->idle = true;
-        m->late++;
+    } else if (m->pending && fresh) {
+        /* 1: a late answer landed after the previous notice timed out or was wrong */
+        if (state == HV_S2R_MTP_STATE_IDLE) {
+            m->pending = false;
+            m->idle = true;
+            m->late++;
+        } else if (state == HV_S2R_MTP_STATE_ON) {
+            m->pending = false;
+            m->idle = false;
+        }
     }
 
     if (m->idle_waiting || m->on_waiting || m->pending)

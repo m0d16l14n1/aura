@@ -95,7 +95,7 @@ static void drain(struct hv_s2r_smc *s, const struct hv_s2r_smc_io *io)
     uint32_t ep;
 
     pay(s, io);
-    while (io->recv(io->ctx, &msg, &ep)) {
+    for (unsigned int i = 0; i < 64 && io->recv(io->ctx, &msg, &ep); i++) {
         take(s, msg, ep);
         pay(s, io);
     }
@@ -229,12 +229,16 @@ void hv_s2r_smc_stop(struct hv_s2r_smc *s, const struct hv_s2r_smc_io *io)
         goto out;
     }
     /* As in Linux, each gap starts at the answer of the command before it. */
-    gap(s, io, &c, HV_S2R_SMC_PMVC_US);
-    if (!command(s, io, &c, SMC_WRITE_KEY, KEY_PMVC, 4, HV_S2R_SMC_PMVC_SLEEP, &s->pmvc_sent)) {
-        s->stop_failed = HV_S2R_SMC_STEP_PMVC;
-        goto out;
+    if (s->use_pmvc) {
+        gap(s, io, &c, HV_S2R_SMC_PMVC_US);
+        if (!command(s, io, &c, SMC_WRITE_KEY, KEY_PMVC, 4, HV_S2R_SMC_PMVC_SLEEP, &s->pmvc_sent)) {
+            s->stop_failed = HV_S2R_SMC_STEP_PMVC;
+            goto out;
+        }
+        gap(s, io, &c, HV_S2R_SMC_WARN_US - HV_S2R_SMC_PMVC_US);
+    } else {
+        gap(s, io, &c, HV_S2R_SMC_WARN_US);
     }
-    gap(s, io, &c, HV_S2R_SMC_WARN_US - HV_S2R_SMC_PMVC_US);
     if (!command(s, io, &c, SMC_WRITE_KEY, KEY_MBSE, 4, MBSE_SLPA, NULL)) {
         s->stop_failed = HV_S2R_SMC_STEP_SLPA;
         goto out;
@@ -272,12 +276,12 @@ void hv_s2r_smc_wake(struct hv_s2r_smc *s, const struct hv_s2r_smc_io *io)
     if (!s->warned)
         goto out;
 
-    if (!command(s, io, &c, SMC_READ_KEY, KEY_MBSE, 4, 0, NULL)) {
+    if (!command(s, io, &c, SMC_READ_KEY, KEY_MBSE, 4, 0, NULL) || (s->answer & 0xff) != 0) {
         s->wake_failed = HV_S2R_SMC_STEP_MBSE;
         goto out;
     }
     s->mbse = s->answer >> 32;
-    if (!command(s, io, &c, SMC_READ_KEY, KEY_MBSW, 8, 0, NULL)) {
+    if (!command(s, io, &c, SMC_READ_KEY, KEY_MBSW, 8, 0, NULL) || (s->answer & 0xff) != 0) {
         s->wake_failed = HV_S2R_SMC_STEP_MBSW;
         goto out;
     }

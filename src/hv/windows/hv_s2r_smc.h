@@ -84,14 +84,14 @@
 
 #define HV_S2R_SMC_ENDPOINT 0x20
 
-/* The T8142 gaps (apple_smc_t8142_hw), in microseconds. */
+/* Linux apple_smc_sleep_after_peers() gaps (macsmc.c), in microseconds. */
 #define HV_S2R_SMC_WARN_US      192000 /* slpw to slpa */
-#define HV_S2R_SMC_PMVC_US      40000  /* slpw to pmVC = 0x101, within the warning */
-#define HV_S2R_SMC_ARM_US       1000   /* slpa to the idle notice */
-#define HV_S2R_SMC_IDLE_US      1000   /* after the idle notice */
-#define HV_S2R_SMC_WAKE_PMVC_US 15000  /* waka to pmVC = 0x100 */
+#define HV_S2R_SMC_PMVC_US      40000  /* slpw to pmVC, when use_pmvc is set */
+#define HV_S2R_SMC_ARM_US       6000   /* slpa to the idle notice (SMC_SLEEP_ARM_MS) */
+#define HV_S2R_SMC_IDLE_US      30000  /* after the idle notice (SMC_SLEEP_IDLE_MS) */
+#define HV_S2R_SMC_WAKE_PMVC_US 15000  /* waka to pmVC */
 #define HV_S2R_SMC_PMVC_SLEEP   0x101
-#define HV_S2R_SMC_PMVC_WAKE    0x100
+#define HV_S2R_SMC_PMVC_WAKE    0 /* SMC_PMVC_AWAKE */
 
 /* Linux allows 5 s per command; one of those would outlast the commit's 5 s watchdog. */
 #define HV_S2R_SMC_REPLY_US 100000
@@ -166,6 +166,7 @@ struct hv_s2r_smc {
     uint32_t owed_n;
 
     /* results */
+    bool use_pmvc; /* false on T8142 (Linux macsmc.c has no apple,sleep-pmvc on T8142) */
     enum hv_s2r_smc_step stop_failed, wake_failed;
     uint8_t first_result; /* first nonzero SMC result byte */
     bool late;            /* an answer still owed when wake() returned */

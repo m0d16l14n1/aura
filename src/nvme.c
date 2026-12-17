@@ -1479,7 +1479,17 @@ bool nvme_guest_controller_shutdown(void)
         ;
     csts = read32(base + NVME_CSTS);
     bool done = FIELD_GET(NVME_CSTS_SHST, csts) == NVME_CSTS_SHST_DONE;
-    printf("nvme: guest controller shutdown: CC.SHN normal, SHST %s (CSTS 0x%x)\n",
+    if (done) {
+        /* Match Linux apple_nvme_panic_notify: clear CC.EN and wait for CSTS.RDY == 0 so ANS
+         * does not stay enabled across reset (which prevents the next boot stage from starting). */
+        clear32(base + NVME_CC, NVME_CC_EN);
+        timeout = timeout_calculate(NVME_SHUTDOWN_TIMEOUT);
+        while ((read32(base + NVME_CSTS) & NVME_CSTS_RDY) && !timeout_expired(timeout))
+            ;
+        csts = read32(base + NVME_CSTS);
+        done = !(csts & NVME_CSTS_RDY);
+    }
+    printf("nvme: guest controller shutdown: CC.SHN normal, %s (CSTS 0x%x)\n",
            done ? "done" : "NOT done", csts);
     return done;
 }

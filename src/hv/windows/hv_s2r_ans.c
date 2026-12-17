@@ -77,7 +77,9 @@ static void ans_pump(struct hv_s2r_ans *s, const struct hv_s2r_ans_io *io, struc
     uint64_t msg;
     uint32_t ep, type;
 
-    while (io->can_recv(io->ctx) && io->recv(io->ctx, &msg, &ep)) {
+    for (unsigned int i = 0; i < 64 && io->can_recv(io->ctx) && io->recv(io->ctx, &msg, &ep); i++) {
+        if (io->faulted(io->ctx))
+            return;
         s->seen++;
         type = HV_S2R_ANS_TYPE(msg);
         if (ep == HV_S2R_ANS_EP_MGMT && type == HV_S2R_ANS_AP_PWR) {

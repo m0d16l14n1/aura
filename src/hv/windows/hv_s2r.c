@@ -64,6 +64,8 @@ unsigned long long hv_s2r_limit_mode(unsigned long long max_mode)
         __atomic_store_n(&hv_s2r_mode, (enum hv_s2r_mode)max_mode, __ATOMIC_RELEASE);
         if (max_mode < HV_S2R_SOC)
             hv_s2r_soc_disarm();
+        if (max_mode < HV_S2R_FREEZE)
+            hv_s2r_cpu_limit(max_mode >= HV_S2R_CYCLE, 0);
         if (max_mode < HV_S2R_REHEARSE)
             __atomic_store_n(&hv_s2r_rehearsing, false, __ATOMIC_RELEASE);
         printf("HV: s2r: mode limited %d -> %d by firmware\n", (int)cur, (int)max_mode);

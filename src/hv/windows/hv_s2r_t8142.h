@@ -104,6 +104,9 @@ struct hv_s2r_t8142 {
     uint32_t cfg_lost;     /* bit per memory plane whose third setting came back different */
 };
 
+/* Enable the E and P cluster power-gate wake bits (Linux apple-cluster-pwrgate.c). */
+void hv_s2r_t8142_pwrgate_enable(const struct hv_s2r_t8142_io *io);
+
 /*
  * Down, in this order, with the caller's own steps between them.  Each wants its predecessor done.
  *   usb:    USB-C port 0's power, after the last use of the port.

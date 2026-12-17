@@ -42,6 +42,9 @@
 #define S2R_SOC_TAKE_MAX     64
 #define S2R_SOC_TIMER_MASKED BIT(1)
 #define S2R_SOC_UPMCR0_IMODE GENMASK(18, 16)
+#define S2R_SOC_ED_EDPRCR    0x310
+#define S2R_SOC_ED_EDLAR     0xfb0
+#define S2R_SOC_ED_KEY       0xc5acce55
 
 enum s2r_soc_stage {
     S2R_SOC_IDLE = 0,
@@ -546,12 +549,13 @@ static void soc_dispext_init(void)
 
     soc_dispext_ports = 0;
     for (unsigned int j = 0; j < HV_S2R_T8142_DISPEXT_PORTS; j++) {
-        unsigned long long word = 0;
+        unsigned long long word = 0, more = 0;
         u64 want = hv_s2r_t8142_dispext_cpu_word(j);
 
         if (!soc_windows_ok(&hv_s2r_t8142_dispext_windows[j], 1, "dispext"))
             continue;
-        if (hv_soc_sleep_gate_word(coproc[j], 0, &word) || word != want) {
+        if (hv_soc_sleep_gate_word(coproc[j], 0, &word) || word != want ||
+            !hv_soc_sleep_gate_word(coproc[j], 1, &more)) {
             printf("HV: s2r: soc: dcpext%u's CPU word is 0x%llx, not 0x%lx; it is not lowered\n", j,
                    word, want);
             continue;
@@ -638,6 +642,8 @@ void hv_s2r_soc_init(void)
         return;
     }
     memset(soc, 0, sizeof(*soc));
+    /* Enable E/P cluster power gates (iBoot leaves P-cluster bit 31 clear on T8142). */
+    hv_s2r_t8142_pwrgate_enable(&soc_io);
     __atomic_store_n(&soc_ready, true, __ATOMIC_RELEASE);
     printf("HV: s2r: soc: winsleep=5 ready: the SoC sleeps in standby once the guest allows it\n");
 }
@@ -739,8 +745,11 @@ static void s2r_soc_clean_last(struct s2r_soc *s)
 {
     s->magic = S2R_SOC_MAGIC;
     s->stage = S2R_SOC_COMMITTED;
+    dc_cvac_range((void *)_data_start, _bss_end - _data_start);
+    dc_cvac_range(soc_cfg, soc_cfg_words * sizeof(*soc_cfg));
     dc_civac_range(s, sizeof(*s));
     hv_s2r_cpu_boot_clean();
+    sysop("dsb sy");
 }
 
 /*
@@ -834,6 +843,8 @@ static u64 s2r_soc_down(void *arg)
             s->failure = HV_S2R_SOC_FAIL_SEP;
         return 0;
     }
+    /* Past the last refusal: clear ps_locks, mask wakes, write PMU stage. */
+    hv_s2r_t8142_arm(&s->c, io);
     /* 25: the GPU, first of the coprocessors, as the Linux driver registers it */
     soc_gpu_stop(s);
     /* 23: the PMP's polled idle, before its domain goes down (the Linux driver stops it with
@@ -841,30 +852,38 @@ static u64 s2r_soc_down(void *arg)
     hv_pmp_t8142_sleep_stop(&s->pmp);
     /* 22: the Linux driver's ANS last stop, before the PCIe block's ANS domains go down */
     soc_ans_stop(s);
+    hv_s2r_t8142_match(&s->c, io);
+    /* 18: SMC late notice after peer stops and before USB/PCIe/PMP domain power-down. */
+    hv_s2r_smc_stop(&s->smc, &soc_smc_io);
     hv_s2r_t8142_extra_down(&s->c, io);
     hv_s2r_t8142_usb_down(&s->s, io);
     hv_s2r_t8142_pcie_down(&s->p, io);
     hv_s2r_t8142_pmp_down(&s->c, io);
-    /* 18: the Linux driver's last stop, after every refusal; never calls the sleep off */
-    hv_s2r_smc_stop(&s->smc, &soc_smc_io);
     hv_s2r_t8142_last_watchdog(&s->c, io);
     hv_s2r_t8142_memory_down(&s->s, io);
     hv_s2r_t8142_power_down(&s->s, io);
     s2r_soc_clean_last(s);
     hv_s2r_t8142_go(io); /* no way to call it off from here */
     hv_s2r_t8142_alarm(&s->c, io);
+    dc_civac_range(&s->c, sizeof(s->c));
+    sysop("dsb sy");
     udelay(S2R_SOC_BOOT_WFI_US);
 
-    /* The Linux driver's sleep_quiet_cpu() and sleep_deep_wfi_arm(), on the boot core: no
-     * C1_6 power-down of its own, the SoC takes it. */
-    msr(CNTP_CTL_EL0, 0);
-    msr(CNTV_CTL_EL0, 0);
-    msr(SYS_CNTP_CTL_EL02, 0);
-    msr(SYS_CNTV_CTL_EL02, 0);
-    reg_clr(SYS_IMP_APL_PMCR0, PMCR0_IMODE_MASK);
-    reg_clr(SYS_IMP_APL_UPMCR0, S2R_SOC_UPMCR0_IMODE);
+    /* Linux's sleep_quiet_cpu() and t8142_deep_wfi_arm() on the boot core too: C1_6_POWER_DOWN
+     * and EDPRCR release are required on T8142 so P0/P-cluster power down in WFI. */
+    u64 debug = hv_s2r_cpu_debug_base(mrs(MPIDR_EL1));
+
     msr(CNTP_CTL_EL0, S2R_SOC_TIMER_MASKED);
     msr(CNTV_CTL_EL0, S2R_SOC_TIMER_MASKED);
+    reg_set(SYS_IMP_APL_C1_6_EL1, C1_6_POWER_DOWN);
+    msr(SYS_CNTP_CTL_EL02, S2R_SOC_TIMER_MASKED);
+    msr(SYS_CNTV_CTL_EL02, S2R_SOC_TIMER_MASKED);
+    msr(SYS_IMP_APL_PMCR0, 0);
+    reg_clr(SYS_IMP_APL_UPMCR0, S2R_SOC_UPMCR0_IMODE);
+    if (debug) {
+        write32(debug + S2R_SOC_ED_EDLAR, S2R_SOC_ED_KEY);
+        write32(debug + S2R_SOC_ED_EDPRCR, 0);
+    }
     reg_set(SYS_IMP_APL_DEEP_SLEEP_EL1, DEEP_SLEEP_ENABLE);
     sysop("isb");
     for (;;) {

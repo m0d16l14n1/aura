@@ -237,16 +237,16 @@ static void wrong_state(void)
     run(&m, HV_S2R_MTP_WANT_ON, 2);
     assert(!m.pending && m.late == 1 && ons_in == 1);
 
-    /* a state other than on also counts as the idle having landed, as in Linux */
+    /* an unexpected state (neither ON nor IDLE) stays pending; do not mark idle on the same tick */
     reset(&m);
-    answer_with = 0x10; /* quiesced */
+    answer_with = 0x10;
     run(&m, HV_S2R_MTP_WANT_IDLE, 2);
-    assert(m.wrong == 1);
+    assert(m.wrong == 1 && m.pending && !idle_word(&m) && m.late == 0);
     run(&m, HV_S2R_MTP_WANT_ON, 2);
-    assert(!m.pending && m.late == 1 && ons_in == 1 && !asserted);
+    assert(m.pending && ons_in == 0 && !asserted);
 }
 
-/* 5: the AP on is sent once and given up on after the bound; idle may go out again after it. */
+/* 5: an unanswered AP on keeps pending set so a second AP idle is not sent until ON lands. */
 static void on_unanswered(void)
 {
     struct hv_s2r_mtp m;
@@ -263,17 +263,22 @@ static void on_unanswered(void)
     run(&m, HV_S2R_MTP_WANT_IDLE, 20);
     assert(idles_in == 1 && m.unanswered == 0);
     run(&m, HV_S2R_MTP_WANT_ON, ticks_for(HV_S2R_MTP_ANSWER_US));
-    assert(m.unanswered == 1 && on_word(&m) && ons_in == 1);
+    assert(m.unanswered == 1 && m.pending && ons_in == 1);
     run(&m, HV_S2R_MTP_WANT_ON, 200);
     assert(ons_in == 1);
     delay_us = 3000;
     run(&m, HV_S2R_MTP_WANT_IDLE, 2);
-    assert(idles_in == 2 && idle_word(&m) && !asserted);
+    assert(idles_in == 1 && m.pending && !asserted);
+    /* once the ON ack arrives late, pending clears and a new idle may be sent */
+    due = now;
+    due_state = HV_S2R_MTP_STATE_ON;
+    run(&m, HV_S2R_MTP_WANT_IDLE, 2);
+    assert(!m.pending && idles_in == 2 && idle_word(&m) && !asserted);
 
-    /* an AP on answered with another state: counted */
+    /* an AP on answered with IDLE: counted and kept pending */
     answer_with = HV_S2R_MTP_STATE_IDLE;
     run(&m, HV_S2R_MTP_WANT_ON, 2);
-    assert(m.wrong == 1 && ons_in == 2 && on_word(&m));
+    assert(m.wrong == 1 && ons_in == 2 && m.pending);
 }
 
 /* 1, 3: a revoke while the idle is out: nothing goes out until it is answered, then AP on. */

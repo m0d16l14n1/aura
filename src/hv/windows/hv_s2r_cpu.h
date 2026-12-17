@@ -199,6 +199,7 @@ static inline unsigned long long hv_s2r_freeze_partial(unsigned long long others
 
 /* hv_s2r_cpu.c, at EL2 */
 void hv_s2r_cpu_init(int freeze);
+void hv_s2r_cpu_limit(int cycle, int freeze);
 /* From hv_s2r_idle().  `proven` has the cores whose registers passed the rehearsal. */
 void hv_s2r_cpu_idle(int standby, unsigned long long proven);
 struct hv_s2r_report;

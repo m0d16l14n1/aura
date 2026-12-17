@@ -269,6 +269,9 @@ int main(void)
     assert(hv_soc_sleep_timer_deadline(HV_SOC_SLEEP_TIMER_ENABLE, ~0ULL - 5, 10) ==
            HV_SOC_SLEEP_NO_DEADLINE);
     assert(hv_soc_sleep_timer_deadline(HV_SOC_SLEEP_TIMER_ENABLE, ~0ULL - 10, 9) == ~0ULL - 1);
+    /* negative two's-complement CNTVOFF_EL2 wraps physical counter below virtual counter */
+    assert(hv_soc_sleep_timer_deadline(HV_SOC_SLEEP_TIMER_ENABLE, 5000, (unsigned long long)-1000LL) == 4000);
+    assert(hv_soc_sleep_timer_deadline(HV_SOC_SLEEP_TIMER_ENABLE, 500, (unsigned long long)-1000LL) == 0);
 
     /* only the cores in the mask count; none in it is no deadline */
     {

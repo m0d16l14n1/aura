@@ -1693,8 +1693,12 @@ static void hv_windows_standalone_power_off(void)
 {
     /* PSCI SYSTEM_OFF: power off like Linux macsmc-reboot (MBSE = offw, PMU shutdown flag,
      * then MBSE = off1). Fall back to clearing the PMU flag and rebooting if SMC declines. */
+    wdt_arm_backstop(HV_WINDOWS_RESTART_NVME_S);
     pmu_set_win_note(PMU_WIN_OFF);
-    bool nvme_down = hv_ahci_nvme_reset_close() && hv_guest_nvme_reset_close();
+    bool own_nvme_down = hv_ahci_nvme_reset_close();
+    bool guest_nvme_down = hv_guest_nvme_reset_close();
+    bool nvme_down = own_nvme_down && guest_nvme_down;
+    wdt_arm_backstop(HV_WINDOWS_RESTART_BACKSTOP_S);
     if (!nvme_down) {
         pmu_set_win_note(PMU_WIN_OFF_NVME);
         printf("HV: standalone power-off skipped: NVMe close not confirmed\n");
@@ -1765,12 +1769,14 @@ static void hv_windows_standalone_restart(void)
     /* flush_and_reboot() tries a close of aura's own session that failed once more. */
     wdt_arm_backstop(own_nvme_down ? HV_WINDOWS_RESTART_BACKSTOP_S : HV_WINDOWS_RESTART_NVME_S);
 
-    if (smc && guest_nvme_down) {
-        pmu_set_win_note(PMU_WIN_PHRA);
-        if (smc_write_u32(smc, SMC_KEY_MBSE, SMC_MBSE_PHRA))
-            printf("HV: standalone restart: MBSE = phra failed\n");
-        else
-            mdelay(1000);
+    if (smc) {
+        if (nvme_down) {
+            pmu_set_win_note(PMU_WIN_PHRA);
+            if (smc_write_u32(smc, SMC_KEY_MBSE, SMC_MBSE_PHRA))
+                printf("HV: standalone restart: MBSE = phra failed\n");
+            else
+                mdelay(1000);
+        }
         smc_detach(smc);
     }
     pmu_set_win_note(PMU_WIN_WDT);
@@ -2998,6 +3004,10 @@ void hv_windows_abort_guest(void)
  * the physical host remains in the proxy for an explicit subsequent boot. */
 void hv_windows_system_exit(bool reset)
 {
+    static int exit_once;
+
+    if (__atomic_exchange_n(&exit_once, 1, __ATOMIC_ACQ_REL) != 0)
+        return;
     /* First of all: an exit that stops while the guest CPUs are collected is not a guest that
      * never asked for one. */
     if (standalone_mu_active)
@@ -3008,8 +3018,10 @@ void hv_windows_system_exit(bool reset)
      * stopped by now; restart or power off from here, as SYSTEM_OFF/RESET at the end of a
      * session would.
      */
-    if (standalone_mu_active && hv_windows_nested_el2_enabled())
+    if (standalone_mu_active && hv_windows_nested_el2_enabled()) {
+        hv_wdt_stop();
         hv_windows_standalone_end(reset ? 2 : 1);
+    }
     hv_windows_request_exit(reset ? 2 : 1);
     __atomic_and_fetch(&hv_cpus_in_guest, ~BIT(smp_id()), __ATOMIC_ACQUIRE);
 #ifdef ESP_STAGE2
@@ -3326,7 +3338,7 @@ void hv_arm_wfi_wake(void)
 bool hv_standby_wake_supported(void)
 {
     return hv_soc_caps_get()->supports_standby_wake && hv_fast_ipi() &&
-           !hv_windows_nested_el2_enabled();
+           !hv_windows_nested_el2_enabled() && !hv_s2r_standby_disabled();
 }
 
 /* HV_STANDBY_CTL_*: see hv.h.  Reached from hv_handle_aura_call() on the unlocked fast path. */

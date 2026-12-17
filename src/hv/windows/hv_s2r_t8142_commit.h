@@ -65,10 +65,12 @@
 extern const struct hv_s2r_t8142_window hv_s2r_t8142_commit_windows[];
 extern const size_t hv_s2r_t8142_commit_window_count;
 
-#define HV_S2R_T8142_WAKE_WORDS 9
-#define HV_S2R_T8142_OFF        45
-#define HV_S2R_T8142_AON_OFF    12
-#define HV_S2R_T8142_EXTRA      16
+#define HV_S2R_T8142_WAKE_WORDS    9
+#define HV_S2R_T8142_OFF           45
+#define HV_S2R_T8142_AON_OFF       12
+#define HV_S2R_T8142_EXTRA         16
+#define HV_S2R_T8142_BOOT_AUTO     41
+#define HV_S2R_T8142_AON_BOOT_AUTO 13
 
 #define HV_S2R_T8142_NO_DEADLINE UINT64_MAX
 #define HV_S2R_T8142_ALARM_MIN   10   /* seconds; less is not worth the way there and back */
@@ -84,6 +86,7 @@ enum hv_s2r_t8142_refusal {
 struct hv_s2r_t8142_commit {
     /* what finish() has to undo */
     uint32_t prepared;
+    uint32_t armed;
     uint32_t alarm_touched;
     uint32_t wake_armed;
     uint32_t wdt_marked;
@@ -91,12 +94,14 @@ struct hv_s2r_t8142_commit {
     uint64_t off_lowered;
     uint32_t aon_lowered;
     uint32_t extra_lowered;
+    uint64_t boot_auto_set;
 
     /* as the machine had it */
     uint32_t wake_mask[HV_S2R_T8142_WAKE_WORDS];
     uint32_t off[HV_S2R_T8142_OFF];
     uint32_t aon_off[HV_S2R_T8142_AON_OFF];
     uint32_t extra[HV_S2R_T8142_EXTRA];
+    uint32_t boot_auto[HV_S2R_T8142_BOOT_AUTO + HV_S2R_T8142_AON_BOOT_AUTO];
     uint32_t pmp;
     uint32_t wdt[3];
     uint32_t wdt_aon;
@@ -128,6 +133,10 @@ void hv_s2r_t8142_watchdog(const struct hv_s2r_t8142_io *io, uint32_t seconds);
 
 enum hv_s2r_t8142_refusal hv_s2r_t8142_prepare(struct hv_s2r_t8142_commit *c,
                                                const struct hv_s2r_t8142_io *io, uint32_t seconds);
+/* After the last refusal (SEP stop): clear ps_locks, mask wakes, write PMU stage. */
+void hv_s2r_t8142_arm(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t8142_io *io);
+/* After GPU/PMP/ANS stops: lower off_words and aon_off_words. */
+void hv_s2r_t8142_match(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t8142_io *io);
 void hv_s2r_t8142_extra_down(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t8142_io *io);
 void hv_s2r_t8142_pmp_down(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t8142_io *io);
 void hv_s2r_t8142_last_watchdog(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t8142_io *io);

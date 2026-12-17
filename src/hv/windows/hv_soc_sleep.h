@@ -313,6 +313,10 @@ static inline unsigned long long hv_soc_sleep_timer_deadline(unsigned long long 
         return 0;
     if (ctl & HV_SOC_SLEEP_TIMER_IMASK)
         return HV_SOC_SLEEP_NO_DEADLINE;
+    if ((long long)offset < 0) {
+        unsigned long long neg = 0ULL - offset;
+        return cval < neg ? 0 : cval - neg;
+    }
     if (cval >= HV_SOC_SLEEP_NO_DEADLINE - offset)
         return HV_SOC_SLEEP_NO_DEADLINE;
     return cval + offset;

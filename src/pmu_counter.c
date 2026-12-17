@@ -161,6 +161,8 @@ int pmu_prepare_shutdown(bool off)
 #define PMU_WIN_NOTE     0x8308
 #define PMU_WIN_NOTE_TAG 0xb7
 
+static DECLARE_SPINLOCK(pmu_note_lock);
+
 static int pmu_win_note(u8 note[2], bool write)
 {
     char path[64];
@@ -169,13 +171,17 @@ static int pmu_win_note(u8 note[2], bool write)
     if (pmu_find_scratchpad(path, sizeof(path), &addr, &scrpad))
         return -1;
 
+    spin_lock(&pmu_note_lock);
     spmi_dev_t *spmi = spmi_init(path);
-    if (!spmi)
+    if (!spmi) {
+        spin_unlock(&pmu_note_lock);
         return -1;
+    }
 
     int ret = write ? spmi_ext_write_long(spmi, addr, PMU_WIN_NOTE, note, 2)
                     : spmi_ext_read_long(spmi, addr, PMU_WIN_NOTE, note, 2);
     spmi_shutdown(spmi);
+    spin_unlock(&pmu_note_lock);
     return ret ? -1 : 0;
 }
 
