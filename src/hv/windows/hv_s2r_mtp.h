@@ -47,11 +47,8 @@
  *  8. No MTP of aura's (no handoff, a failed one, or another path): op 8 answers 0 and the tick
  *     never runs.  An idle wanted outside a standby epoch, or without winsleep=5, is refused (0)
  *     and changes nothing.
- *  9. Not handled here, so the SoC sleep still refuses while aura's MTP runs (EL2_USER,
- *     hv_soc_sleep.c): the MTP's power domain and dart-mtp across the commit.  Linux keeps
- *     dart-mtp powered and checks its bypass on wake; aura translates (TCR 1, its own TTBR), so
- *     the wake has to find both as they were, or stop the MTP closed.  Until that check exists an
- *     idle MTP does not make the SoC's sleep possible.
+ *  9. Not handled here: the MTP and dart-mtp across the commit, hv_s2r_mtp_dart.h.  The SoC
+ *     sleep refuses (EL2_USER, hv_soc_sleep.c) while aura's MTP is in any state but this idle.
  * 10. A key pressed while the MTP is in AP idle: what the firmware delivers is not known.  The
  *     guest's driver asks for ON on any input frame.
  */

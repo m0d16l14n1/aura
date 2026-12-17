@@ -133,7 +133,7 @@ struct hv_soc_sleep_state {
     unsigned long long in_guest;     /* cores running the guest, by CPU index */
     unsigned long long idle_at_el2;  /* cores waiting at EL2 for the guest */
     unsigned int self;               /* the asking core */
-    int el2_user;                    /* aura's MTP service or shadow framebuffer is running */
+    int el2_user;                    /* aura's MTP is not idle, or its shadow framebuffer runs */
     int can_commit;                  /* winsleep=5 is set up and not stopped (hv_s2r_soc.h) */
     int guest_allowed;               /* the guest gave its devices up: HV_STANDBY_CTL_SOC_ALLOW */
 };
