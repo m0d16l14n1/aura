@@ -15,11 +15,17 @@ under Clang + ASan/UBSan and verifies:
     ps_spi2 (RW) as 32-bit registers; all other offsets/widths are RAZ/WI.
   - J8XART HVC enforces read-only default, alignment/bounds, WINXART1 arming magic,
     and refuses writes when AHCI-NVMe is read-only.
+On the T8142 (J813, J815) the same FIFO is emulated over an ASC mailbox: messages aura kept from a
+sleep of the SoC come first, and a SEP that was lost there is never touched again.
 """
 
 from pathlib import Path
 import shutil
 import subprocess
+
+import pytest
+
+from host_compiler import host_cc
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -38,16 +44,23 @@ typedef uint8_t u8;
     "string.h": "#pragma once\n#include <string.h>\n",
     "malloc.h": """
 #pragma once
+#include <stdint.h>
 #include <stdlib.h>
 static inline void *memalign(size_t align, size_t size)
 {
-    void *p = NULL;
-    if (posix_memalign(&p, align < sizeof(void *) ? sizeof(void *) : align, size) != 0)
-        return NULL;
-    return p;
+    uintptr_t p = (uintptr_t)malloc(size + align);
+    return p ? (void *)((p + align - 1) & ~(uintptr_t)(align - 1)) : NULL;
 }
 """,
     "cpu_regs.h": "#pragma once\n",
+    "dart.h": """
+#pragma once
+#include "types.h"
+typedef struct dart_dev dart_dev_t;
+enum dart_type_t { DART_T8110 };
+dart_dev_t *dart_init(uintptr_t base, u8 device, bool keep_pts, enum dart_type_t type);
+int dart_map(dart_dev_t *dart, uintptr_t iova, void *bfr, size_t len);
+""",
     "memory.h": """
 #pragma once
 #include "types.h"
@@ -111,6 +124,10 @@ bool hv_ahci_nvme_xart_write(u64 lba, const void *buf);
 #include "types.h"
 void nvme_set_xart_fence(u32 nsid, u64 first, u64 last, bool writable);
 void nvme_xart_set_writable(bool writable);
+bool nvme_read_blocks(u32 nsid, u64 lba, void *buffer, u32 count);
+bool nvme_identify_ns(u32 nsid, void *buffer);
+bool nvme_xart_read_block(u64 lba, void *buffer);
+void nvme_clear_fence(void);
 """,
     "utils.h": """
 #pragma once
@@ -119,10 +136,14 @@ void nvme_xart_set_writable(bool writable);
 #define BIT(n) (1ULL << (n))
 #define SZ_4K  0x1000UL
 #define SZ_16K 0x4000UL
-#define ALIGN_UP(x, a) (((x) + ((a) - 1)) & ~((a) - 1))
+#define GENMASK(h, l) ((~0ULL >> (63 - (h))) & (~0ULL << (l)))
+#define ALIGN_UP(x, a) (((u64)(x) + ((a) - 1)) & ~((u64)(a) - 1)) /* UL is 32 bits on Windows */
+#define ALIGN_DOWN(x, a) ((u64)(x) & ~((u64)(a) - 1))
+#define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
 #define UNUSED(x) ((void)(x))
 extern u32 chip_id, board_id;
 static inline void sysop(const char *op) { (void)op; }
+void udelay(u32 us);
 u32 read32(u64 addr);
 u64 read64(u64 addr);
 void write32(u64 addr, u32 val);
@@ -137,8 +158,10 @@ SEP_HARNESS = r"""
 #include "adt.h"
 #include "exception.h"
 #include "hv.h"
+#include "dart.h"
 #include "hv_ahci_nvme.h"
 #include "hv_sep_j804.h"
+#include "malloc.h"
 #include "hv_t8152.h"
 #include "nvme.h"
 #include "soc.h"
@@ -150,7 +173,8 @@ volatile int exc_count = 0;
 void *adt = (void *)1;
 
 /* Fake DRAM holding lpol & ibot manifests + SEPFW range */
-static u8 fake_dram[0x20000] __attribute__((aligned(0x4000)));
+static u8 *fake_dram;
+#define FAKE_DRAM_SIZE 0x20000
 static const u8 fake_preboot_uuid[16] = {
     0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
     0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01,
@@ -160,6 +184,8 @@ static const u8 fake_preboot_uuid[16] = {
 struct regcell { u64 pa; u32 val; };
 static struct regcell regs[64];
 static unsigned regs_n;
+static u32 t8142_read(u64 pa);
+static bool t8142_write(u64 pa, u32 val);
 
 static u32 *find_reg(u64 pa, bool create)
 {
@@ -176,11 +202,15 @@ static u32 *find_reg(u64 pa, bool create)
 
 u32 read32(u64 addr)
 {
+    if (chip_id == T8142)
+        return t8142_read(addr);
     u32 *r = find_reg(addr, false);
     return r ? *r : 0;
 }
 void write32(u64 addr, u32 val)
 {
+    if (chip_id == T8142 && t8142_write(addr, val))
+        return;
     /* Model W1S on dart-sep ENABLE_STREAMS (0x288C80C00) */
     if (addr == 0x288C80C00UL) {
         *find_reg(addr, true) |= val;
@@ -247,7 +277,7 @@ int adt_getprop_copy(const void *a, int node, const char *name, void *out, u32 s
         u64 v = base; memcpy(out, &v, 8); return 8;
     }
     if (node == 1 && !strcmp(name, "dram-size") && size == 8) {
-        u64 v = sizeof(fake_dram); memcpy(out, &v, 8); return 8;
+        u64 v = FAKE_DRAM_SIZE; memcpy(out, &v, 8); return 8;
     }
     if (node == 2 && !strcmp(name, "SEPFW") && size == 16) {
         u64 v[2] = { base + 0x10000, 0x8000 }; memcpy(out, v, 16); return 16;
@@ -306,9 +336,183 @@ bool hv_ahci_nvme_xart_write(u64 lba, const void *buf) { (void)lba; (void)buf; r
 void nvme_set_xart_fence(u32 nsid, u64 first, u64 last, bool writable)
 { (void)nsid; (void)first; (void)last; (void)writable; }
 void nvme_xart_set_writable(bool writable) { (void)writable; }
+bool nvme_read_blocks(u32 nsid, u64 lba, void *buffer, u32 count)
+{ (void)nsid; (void)lba; (void)buffer; (void)count; return false; }
+bool nvme_identify_ns(u32 nsid, void *buffer) { (void)nsid; (void)buffer; return false; }
+bool nvme_xart_read_block(u64 lba, void *buffer) { (void)lba; (void)buffer; return false; }
+void nvme_clear_fence(void) {}
 
-int main(void)
+/* ---- T8142: dart-sep, the SEP's power word and its ASC mailbox ---- */
+#define SEP_DART 0x308B80000UL
+#define SEP_MBOX 0x30A608000UL
+#define SEP_PS   0x380700C00UL
+#define SEP_DIS  BIT(10)
+
+static unsigned now_us, gate_us, sep_touches;
+static bool t8142_silent;
+static u64 t8142_rx[8][2], t8142_tx[8][2];
+static unsigned t8142_rx_n, t8142_rx_at, t8142_tx_n;
+
+static void t8142_post(u64 lo, u64 hi)
 {
+    t8142_rx[t8142_rx_n][0] = lo;
+    t8142_rx[t8142_rx_n++][1] = hi;
+}
+
+static bool t8142_gated(void) { return *find_reg(SEP_PS, true) & SEP_DIS; }
+
+void udelay(u32 us)
+{
+    now_us += us;
+    if (gate_us && now_us >= gate_us) {
+        *find_reg(SEP_PS, true) |= SEP_DIS;
+        gate_us = 0;
+    }
+}
+
+static u32 t8142_read(u64 pa)
+{
+    if ((pa & ~0x3fffULL) == SEP_MBOX || (pa & ~0x3fffULL) == SEP_DART) {
+        assert(!t8142_gated()); /* it would hang */
+        sep_touches++;
+    }
+    bool empty = t8142_rx_at == t8142_rx_n;
+    switch (pa) {
+        case SEP_MBOX + 0x110: return BIT(17);
+        case SEP_MBOX + 0x114: return *find_reg(pa, true) | (empty ? BIT(17) : 0);
+        case SEP_MBOX + 0x830: case SEP_MBOX + 0x834:
+            assert(!empty);
+            return (u32)(t8142_rx[t8142_rx_at][0] >> (pa & 4 ? 32 : 0));
+        case SEP_MBOX + 0x838: return (u32)t8142_rx[t8142_rx_at][1];
+        case SEP_MBOX + 0x83c: return (u32)(t8142_rx[t8142_rx_at++][1] >> 32);
+        case SEP_DART + 0x80: return 0;
+    }
+    u32 *r = find_reg(pa, false);
+    return r ? *r : 0;
+}
+
+static bool t8142_write(u64 pa, u32 val)
+{
+    if ((pa & ~0x3fffULL) == SEP_MBOX || (pa & ~0x3fffULL) == SEP_DART) {
+        assert(!t8142_gated());
+        sep_touches++;
+    }
+    if (pa == SEP_DART + 0xc00) {
+        *find_reg(pa, true) |= val;
+        return true;
+    }
+    if (pa == SEP_MBOX + 0x114) {
+        *find_reg(pa, true) = val & BIT(0); /* the rest is the block's */
+        return true;
+    }
+    if (pa >= SEP_MBOX + 0x800 && pa < SEP_MBOX + 0x810) {
+        u64 *w = &t8142_tx[t8142_tx_n][(pa >> 3) & 1];
+        *w = pa & 4 ? *w | ((u64)val << 32) : val;
+        if ((pa & 15) == 12 && t8142_tx[t8142_tx_n++][0] == 0x020c0800 && !t8142_silent) {
+            t8142_post(0x5555000012ULL, 7); /* the guest's, before the answer */
+            t8142_post(0x00010800ULL, 0);
+            gate_us = now_us + 500;
+        } else if ((pa & 15) == 12 && t8142_tx[t8142_tx_n - 1][0] == 0xffffffffa4829303ULL) {
+            t8142_post(0x000d0000ULL, 0);
+            t8142_post(0x6666000012ULL, 8); /* the guest's, while it wakes */
+            t8142_post(0x00100000ULL, 0);
+        }
+        return true;
+    }
+    return false;
+}
+
+dart_dev_t *dart_init(uintptr_t base, u8 device, bool keep_pts, enum dart_type_t type)
+{
+    assert(base == SEP_DART && device == 0 && !keep_pts && type == DART_T8110);
+    write32(SEP_DART + 0x1400, 0x00777001);
+    write32(SEP_DART + 0x1000, 1);
+    write32(SEP_DART + 0xc00, 1);
+    return (dart_dev_t *)&now_us;
+}
+
+int dart_map(dart_dev_t *dart, uintptr_t iova, void *bfr, size_t len)
+{
+    assert(dart && iova == 0x4000 && bfr && len == HV_MESA_ARENA_SIZE);
+    return 0;
+}
+
+static int t8142(u32 board)
+{
+    u64 val[2] = {0, 0};
+    bool lost = true;
+
+    chip_id = T8142;
+    board_id = board;
+    /* no handoff yet: the SEP is not looked at */
+    assert(!hv_sep_soc_save() && !sep_touches);
+
+    *find_reg(SEP_MBOX + 0x114, true) = 1;
+    *find_reg(SEP_PS, true) = 0x1000230f;
+    *find_reg(SEP_DART + 0xc00, true) = 6;
+    for (unsigned sid = 1; sid < 3; sid++) {
+        *find_reg(SEP_DART + 0x1000 + 4 * sid, true) = 1;
+        *find_reg(SEP_DART + 0x1400 + 4 * sid, true) = 0x00123001 + sid * 0x100;
+    }
+    assert(hv_sep_j804_prepare() == 0 && hv_sep_j804_ready());
+    hv_hook_t *mbox = NULL;
+    for (unsigned i = 0; i < hooks_n; i++)
+        if (hooks[i].base == HV_MESA_MBOX_ALIAS_BASE)
+            mbox = hooks[i].fn;
+    assert(mbox);
+    const u64 A = HV_MESA_MBOX_ALIAS_BASE;
+    assert(mbox(NULL, A + 0x20, val, false, 2) && val[0] == 0x100);
+
+    /* a message for the guest: no sleep, and it stays the guest's */
+    t8142_post(0x1111000034ULL, 5);
+    assert(!hv_sep_soc_save() && t8142_rx_at == 0 && t8142_tx_n == 0);
+    assert(mbox(NULL, A + 0x20, val, false, 2) && val[0] == 0x101);
+    assert(mbox(NULL, A + 0x00, val, false, 4) && val[0] == 0x1111000034ULL && val[1] == 5);
+
+    /* a whole sleep: the request, the domain, the wake message */
+    assert(hv_sep_soc_save() && hv_sep_soc_stop(&lost) && !lost);
+    assert(t8142_gated() && t8142_tx_n == 1 && t8142_tx[0][0] == 0x020c0800 && t8142_tx[0][1] == 0);
+    assert(*find_reg(SEP_MBOX + 0x114, true) == 0);
+    *find_reg(SEP_DART + 0x1400, true) = 0; /* the sleep took aura's table */
+    assert(hv_sep_soc_woke() && !t8142_gated() && t8142_tx_n == 2);
+    assert(t8142_tx[1][0] == 0xffffffffa4829303ULL && t8142_tx[1][1] == 0);
+    assert(*find_reg(SEP_MBOX + 0x114, true) == 1);
+    assert(*find_reg(SEP_DART + 0x1400, true) == 0x00777001);
+    assert(*find_reg(SEP_PS, true) == 0x1000230f);
+
+    /* what came in meanwhile is the guest's, oldest first, before what the mailbox has */
+    assert(mbox(NULL, A + 0x20, val, false, 2) && val[0] == 0x101);
+    t8142_post(0x7777000012ULL, 9);
+    const u64 want[3][2] = {{0x5555000012ULL, 7}, {0x6666000012ULL, 8}, {0x7777000012ULL, 9}};
+    for (unsigned i = 0; i < 3; i++) {
+        assert(mbox(NULL, A + 0x20, val, false, 2) && val[0] == 0x101);
+        assert(mbox(NULL, A + 0x00, val, false, 3) && val[0] == want[i][0]);
+        assert(mbox(NULL, A + 0x08, val, false, 3) && val[0] == want[i][1]);
+    }
+    assert(mbox(NULL, A + 0x20, val, false, 2) && val[0] == 0x100);
+
+    /* no answer: lost, and nothing the guest does touches it again */
+    t8142_silent = true;
+    assert(hv_sep_soc_save() && !hv_sep_soc_stop(&lost) && lost);
+    sep_touches = 0;
+    unsigned sent = t8142_tx_n;
+    assert(mbox(NULL, A + 0x20, val, false, 2) && val[0] == 0);
+    val[0] = val[1] = 9;
+    assert(mbox(NULL, A + 0x00, val, false, 4) && val[0] == 0 && val[1] == 0);
+    val[0] = 1; val[1] = 2;
+    assert(mbox(NULL, A + 0x10, val, true, 4) && t8142_tx_n == sent);
+    assert(!hv_sep_soc_save() && hv_sep_soc_woke() && !sep_touches);
+    puts("SEP T8142 HOST TEST OK");
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    fake_dram = memalign(0x4000, FAKE_DRAM_SIZE);
+    memset(fake_dram, 0, FAKE_DRAM_SIZE);
+    if (argc > 1)
+        return t8142((u32)strtoul(argv[1], NULL, 0));
+
     /* Seed fake dart-sep registers: SID 1 and SID 2 active, SID 0 unused. */
     *find_reg(0x288C80200UL, true) = 0x0;
     *find_reg(0x288C80C00UL, true) = 0x6; /* SID 1 & SID 2 enabled */
@@ -417,23 +621,46 @@ int main(void)
 """
 
 
-def test_hv_sep_j804_host(tmp_path):
-    cc = shutil.which("clang") or "/usr/bin/clang"
+def _sanitizers(tmp_path):
+    """ASan/UBSan where the host compiler has them."""
+    flags = ["-fsanitize=address,undefined", "-fno-sanitize-recover=all"]
+    (tmp_path / "probe.c").write_text("int main(void) { return 0; }\n")
+    probe = [*host_cc(), *flags, str(tmp_path / "probe.c"), "-o", str(tmp_path / "probe.exe")]
+    if subprocess.run(probe, capture_output=True, stdin=subprocess.DEVNULL).returncode:
+        return []
+    return flags if not subprocess.run([str(tmp_path / "probe.exe")], capture_output=True,
+                                       stdin=subprocess.DEVNULL).returncode else []
+
+
+@pytest.fixture(scope="module")
+def sep_host(tmp_path_factory):
+    tmp_path = tmp_path_factory.mktemp("sep")
     stubs = tmp_path / "stubs"
     stubs.mkdir()
     for name, text in SEP_STUBS.items():
         (stubs / name).write_text(text)
-    for name in ("hv_sep_j804.c", "hv_sep_j804.h"):
+    for name in ("hv_sep_j804.c", "hv_sep_j804.h", "hv_s2r_sep.c", "hv_s2r_sep.h"):
         shutil.copyfile(REPO / "src/hv/windows" / name, stubs / name)
     harness = tmp_path / "harness.c"
     harness.write_text(SEP_HARNESS)
-    exe = tmp_path / "sep-host"
+    exe = tmp_path / "sep-host.exe"
     subprocess.run(
-        [cc, "-std=gnu11", "-O1", "-g", "-Wall", "-Wextra", "-Werror", "-Wno-format",
-         "-DHV_SEP_J804_HOST_TEST",
-         "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
-         "-iquote", str(stubs), str(stubs / "hv_sep_j804.c"), str(harness), "-o", str(exe)],
-        check=True,
+        [*host_cc(), "-std=gnu11", "-O1", "-g", "-Wall", "-Wextra", "-Werror", "-Wno-format",
+         "-DHV_SEP_J804_HOST_TEST", *_sanitizers(tmp_path),
+         "-iquote", str(stubs), str(stubs / "hv_sep_j804.c"), str(stubs / "hv_s2r_sep.c"),
+         str(harness), "-o", str(exe)],
+        check=True, stdin=subprocess.DEVNULL,
     )
-    out = subprocess.run([str(exe)], check=True, capture_output=True, text=True)
-    assert "SEP J804 HOST TEST OK" in out.stdout
+    return exe
+
+
+J813, J815 = "0x24", "0x26"  # board ids
+
+
+@pytest.mark.parametrize("args, says", [([], "SEP J804 HOST TEST OK"),
+                                        ([J813], "SEP T8142 HOST TEST OK"),
+                                        ([J815], "SEP T8142 HOST TEST OK")])
+def test_hv_sep_host(sep_host, args, says):
+    out = subprocess.run([str(sep_host), *args], capture_output=True, text=True,
+                         stdin=subprocess.DEVNULL)
+    assert out.returncode == 0 and says in out.stdout, out.stdout + out.stderr
