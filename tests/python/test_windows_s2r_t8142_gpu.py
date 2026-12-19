@@ -396,7 +396,7 @@ def test_order_in_the_commit():
     assert down.count("soc_gpu_stop(s)") == 1
     stop = down.index("soc_gpu_stop(s)")
     assert down.rindex("return 0;") < stop
-    assert down.index("hv_sep_soc_stop(") < stop < down.index("hv_pmp_t8142_sleep_stop(")
+    assert down.index("hv_sep_soc_stop(") < stop < down.index("soc_pmp_stop(s)")
     # 13: nothing of aura's raises the domain after the sleep
     up = body[body.index("static void s2r_soc_up("):body.index("static bool soc_backs_off(")]
     assert not re.search(r"gpu", up)

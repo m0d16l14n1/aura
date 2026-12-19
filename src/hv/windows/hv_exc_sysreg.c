@@ -4,6 +4,7 @@
 #include "hv_psci_suspend.h"
 #include "hv_s2r.h"
 #include "hv_s2r_soc.h"
+#include "hv_sleep.h"
 #include "hv_soc_sleep.h"
 
 #ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
@@ -1326,86 +1327,13 @@ extern void _deep_wfi_helper(void);
  * preserve guest FP/SIMD (q0-q31, FPCR, FPSR) in case retention sleep drops
  * vector state.
  */
-static void hv_deep_wfi_guest(void)
-{
-    u64 cptr = mrs(SYS_CPTR_EL2);
-    bool enable_fp = (cptr & CPTR_E2H_FPEN) != CPTR_E2H_FPEN;
-    if (enable_fp) {
-        msr(SYS_CPTR_EL2, cptr | CPTR_E2H_FPEN);
-        sysop("isb");
-    }
-
-    u64 fpcr = mrs(FPCR);
-    u64 fpsr = mrs(FPSR);
-    __uint128_t qregs[32];
-    __asm__ volatile(
-        ".arch_extension fp\n\t"
-        "stp q0,  q1,  [%0, #(0*16)]\n\t"
-        "stp q2,  q3,  [%0, #(2*16)]\n\t"
-        "stp q4,  q5,  [%0, #(4*16)]\n\t"
-        "stp q6,  q7,  [%0, #(6*16)]\n\t"
-        "stp q8,  q9,  [%0, #(8*16)]\n\t"
-        "stp q10, q11, [%0, #(10*16)]\n\t"
-        "stp q12, q13, [%0, #(12*16)]\n\t"
-        "stp q14, q15, [%0, #(14*16)]\n\t"
-        "stp q16, q17, [%0, #(16*16)]\n\t"
-        "stp q18, q19, [%0, #(18*16)]\n\t"
-        "stp q20, q21, [%0, #(20*16)]\n\t"
-        "stp q22, q23, [%0, #(22*16)]\n\t"
-        "stp q24, q25, [%0, #(24*16)]\n\t"
-        "stp q26, q27, [%0, #(26*16)]\n\t"
-        "stp q28, q29, [%0, #(28*16)]\n\t"
-        "stp q30, q31, [%0, #(30*16)]\n\t"
-        :
-        : "r"(qregs)
-        : "memory");
-
-    u64 cyc = mrs(SYS_IMP_APL_CYC_OVRD);
-    u64 deep_cyc = (cyc & ~(CYC_OVRD_WFI_MODE_MASK | CYC_OVRD_DISABLE_WFI_RET)) |
-                   CYC_OVRD_WFI_MODE(3);
-    msr(SYS_IMP_APL_CYC_OVRD, deep_cyc);
-    sysop("dsb sy");
-    sysop("isb");
-
-    if (mrs(ISR_EL1) == 0 && __atomic_load_n(&hv_rendezvous_pending, __ATOMIC_ACQUIRE) == 0)
-        _deep_wfi_helper();
-
-    msr(SYS_IMP_APL_CYC_OVRD, cyc);
-    sysop("isb");
-
-    __asm__ volatile(
-        ".arch_extension fp\n\t"
-        "ldp q0,  q1,  [%0, #(0*16)]\n\t"
-        "ldp q2,  q3,  [%0, #(2*16)]\n\t"
-        "ldp q4,  q5,  [%0, #(4*16)]\n\t"
-        "ldp q6,  q7,  [%0, #(6*16)]\n\t"
-        "ldp q8,  q9,  [%0, #(8*16)]\n\t"
-        "ldp q10, q11, [%0, #(10*16)]\n\t"
-        "ldp q12, q13, [%0, #(12*16)]\n\t"
-        "ldp q14, q15, [%0, #(14*16)]\n\t"
-        "ldp q16, q17, [%0, #(16*16)]\n\t"
-        "ldp q18, q19, [%0, #(18*16)]\n\t"
-        "ldp q20, q21, [%0, #(20*16)]\n\t"
-        "ldp q22, q23, [%0, #(22*16)]\n\t"
-        "ldp q24, q25, [%0, #(24*16)]\n\t"
-        "ldp q26, q27, [%0, #(26*16)]\n\t"
-        "ldp q28, q29, [%0, #(28*16)]\n\t"
-        "ldp q30, q31, [%0, #(30*16)]\n\t"
-        :
-        : "r"(qregs)
-        : "memory");
-    msr(FPCR, fpcr);
-    msr(FPSR, fpsr);
-
-    if (enable_fp) {
-        msr(SYS_CPTR_EL2, cptr);
-        sysop("isb");
-    }
-}
-
 bool hv_handle_aura_call(struct exc_info *ctx) {
     if (ctx->regs[0] == HV_FB_SHADOW_CTL_MAGIC) {
         ctx->regs[0] = hv_fb_shadow_ctl(ctx->regs[1]);
+        return true;
+    }
+    if (ctx->regs[0] == HV_SLEEP_CTL_MAGIC) {
+        ctx->regs[0] = hv_sleep_ctl(ctx->regs[1]);
         return true;
     }
     if (ctx->regs[0] == HV_STANDBY_CTL_MAGIC) {

@@ -12,6 +12,7 @@
 #include "hv_isp_j804.h"
 #include "hv_platform.h"
 #include "hv_psci.h"
+#include "hv_sleep.h"
 #include "hv_sep_j804.h"
 #include "hv_shadow_s2.h"
 #include "hv_vgic.h"
@@ -1466,6 +1467,7 @@ enum hv_nv2_child_res hv_nv2_handle_child_sync(struct exc_info *ctx, u64 *l1_ipa
                 return HV_NV2_NOT_HANDLED;
             if (imm == 0 && (ctx->regs[0] == HV_FB_SHADOW_CTL_MAGIC ||
                              ctx->regs[0] == HV_STANDBY_CTL_MAGIC ||
+                             ctx->regs[0] == HV_SLEEP_CTL_MAGIC ||
                              ctx->regs[0] == HV_NV2_CTL_MAGIC ||
                              ctx->regs[0] == HV_WINDOWS_N1_READ_CALL ||
                              ctx->regs[0] == HV_WINDOWS_N1_RELINK_CALL ||
@@ -1492,6 +1494,8 @@ enum hv_nv2_child_res hv_nv2_handle_child_sync(struct exc_info *ctx, u64 *l1_ipa
             if (hv_standalone_mu_active() &&
                 (ctx->regs[0] == PSCI_SYSTEM_POWEROFF_FUNCTION_ID ||
                  ctx->regs[0] == PSCI_SYSTEM_RESET_FUNCTION_ID ||
+                 ctx->regs[0] == PSCI_SYSTEM_RESET2_ARM32_FUNCTION_ID ||
+                 ctx->regs[0] == PSCI_SYSTEM_RESET2_ARM64_FUNCTION_ID ||
                  ctx->regs[0] == PSCI_FEATURES_FUNCTION_ID) &&
                 ((ctx->spsr >> 2) & 3) == 1 && VN(c, V_VTTBR) != 0 &&
                 VN(c, V_VTTBR) == __atomic_load_n(&hv_nv2_root_vttbr, __ATOMIC_RELAXED))

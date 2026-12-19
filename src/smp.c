@@ -1077,9 +1077,14 @@ u32 smp_cycle_cluster_word(int cluster)
 
 void smp_cycle_restart(int cpu)
 {
+    u64 base = smp_cycle_start_base(cpu);
+    u32 bit = BIT(cpu_info[cpu].core);
+
     sysop("dsb sy");
-    write32(smp_cycle_start_base(cpu) + 0x4, cpu_start_bit(cpu, &cpu_info[cpu]));
-    write32(smp_cycle_start_base(cpu) + 0x8 + 4 * cpu_info[cpu].cluster, BIT(cpu_info[cpu].core));
+    write32(base + 0x4, cpu_start_bit(cpu, &cpu_info[cpu]));
+    write32(base + 0x8 + 4 * cpu_info[cpu].cluster, bit);
+    /* Write both cluster mask words (matching smp_start_secondaries / Linux). */
+    write32(base + 0x8 + 4 * (1 - cpu_info[cpu].cluster), 0);
     sysop("dsb sy");
 }
 

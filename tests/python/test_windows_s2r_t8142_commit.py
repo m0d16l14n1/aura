@@ -576,7 +576,7 @@ static void domains_in_trouble(void)
     assert(c.late > 20);
     assert(*at(WDT + 0x2c) == 1 && *at(WDT + 0x28) == 60 * 24000000u);
 
-    /* a parent somebody else left off: its children are told of, not waited for */
+    /* a parent somebody else left off: its children are skipped without failing the sleep */
     fill();
     assert(hv_s2r_t8142_prepare(&c, &io, 40) == HV_S2R_T8142_OK);
     hv_s2r_t8142_arm(&c, &io);
@@ -585,7 +585,7 @@ static void domains_in_trouble(void)
     *at(PS + 0x2b0) = 0;
     now_us = 0;
     hv_s2r_t8142_finish(&c, &io);
-    assert(c.late >= 1 && now_us < 1000 && !(*at(PS + 0x330) & 0xff));
+    assert(c.late == 0 && now_us < 1000 && !(*at(PS + 0x330) & 0xff));
 }
 
 static void alarm_times(void)

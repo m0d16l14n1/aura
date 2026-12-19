@@ -238,6 +238,7 @@ static u64 s2r_cpu_down(void *arg)
     msr(SYS_CNTP_CTL_EL02, S2R_TIMER_MASKED);
     msr(SYS_CNTV_CTL_EL02, S2R_TIMER_MASKED);
     msr(SYS_IMP_APL_PMCR0, 0);
+    reg_clr(SYS_IMP_APL_UPMCR0, 7ULL << 16);
     sysop("isb");
     write32(debug + ED_EDLAR, ED_KEY);
     write32(debug + ED_EDPRCR, 0);
@@ -576,13 +577,13 @@ static void s2r_cpu_power_cycle(int cpu)
     if (!s2r_cpu_ask(cpu, false) || !s2r_cpu_going(cpu))
         return;
 
-    u64 start = mrs(CNTPCT_EL0), timeout = timeout_calculate(S2R_CPU_OFF_US);
+    u64 start = hv_host_counter(), timeout = timeout_calculate(S2R_CPU_OFF_US);
     bool off;
 
     while (!(off = smp_cycle_is_off(cpu)) && !timeout_expired(timeout))
         ;
 
-    u64 down = mrs(CNTPCT_EL0);
+    u64 down = hv_host_counter();
     bool pmgr_off = false;
 
     if (off) {
@@ -590,12 +591,12 @@ static void s2r_cpu_power_cycle(int cpu)
         pmgr_off = smp_cycle_pmgr_off(cpu);
     }
 
-    u64 restart = mrs(CNTPCT_EL0);
+    u64 restart = hv_host_counter();
 
     if (!s2r_cpu_back(cpu, off))
         return;
 
-    u64 back = mrs(CNTPCT_EL0);
+    u64 back = hv_host_counter();
     u32 state = c->state;
     bool whole = s2r_cpu_whole(cpu, c);
 
@@ -646,7 +647,7 @@ static u64 s2r_freeze_wait_off(u64 cores, bool whole)
 static void s2r_freeze(u64 cores, bool whole)
 {
     u64 mhz = mrs(CNTFRQ_EL0) / 1000000;
-    u64 start = mrs(CNTPCT_EL0);
+    u64 start = hv_host_counter();
     u64 asked = 0, down = 0, off = 0, back = 0;
     u32 word[2] = {0, 0};
 
@@ -662,7 +663,7 @@ static void s2r_freeze(u64 cores, bool whole)
             down |= BIT(i);
 
     bool frozen = down == cores && (off = s2r_freeze_wait_off(cores, whole)) == cores;
-    u64 at = mrs(CNTPCT_EL0);
+    u64 at = hv_host_counter();
 
     bool slept = false;
 
@@ -676,13 +677,13 @@ static void s2r_freeze(u64 cores, bool whole)
     }
 
     /* Failure modes 10 and 12: all of them, whatever became of the one before. */
-    u64 restart = mrs(CNTPCT_EL0);
+    u64 restart = hv_host_counter();
 
     for (int i = 0; i < MAX_CPUS; i++)
         if ((down & BIT(i)) && s2r_cpu_back(i, !!(off & BIT(i))))
             back |= BIT(i);
 
-    u64 end = mrs(CNTPCT_EL0);
+    u64 end = hv_host_counter();
     bool good = back == down;
 
     for (int i = 0; i < MAX_CPUS; i++) {
@@ -782,7 +783,7 @@ void hv_s2r_cpu_idle(int standby, unsigned long long proven)
         return;
     }
 
-    u64 now = mrs(CNTPCT_EL0);
+    u64 now = hv_host_counter();
 
     if (!standby || now < s2r_cpu_due)
         return;

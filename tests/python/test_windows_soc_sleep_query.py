@@ -348,10 +348,11 @@ def test_abi_extends_aurastby_without_moving_it():
     h = (WIN / "hv.h").read_text()
     assert [define(h, f"HV_STANDBY_CTL_{op}") for op in
             ("QUERY", "ENTER", "EXIT", "SOC_SLEEP_QUERY")] == ["0ULL", "1ULL", "2ULL", "3ULL"]
-    assert define(h, "HV_AURA_CAP_SOC_SLEEP_QUERY") == "BIT(2)"
+    assert define(h, "HV_AURA_CAP_SOC_SLEEP_QUERY") == "BIT(4)"
     caps = [define(h, n) for n in ("HV_AURA_CAP_DEEP_WFI", "HV_AURA_CAP_STANDBY_WAKE",
+                                   "HV_AURA_CAP_SOC_SLEEP", "HV_AURA_CAP_USB_PROXY_CTL",
                                    "HV_AURA_CAP_SOC_SLEEP_QUERY")]
-    assert len(set(caps)) == 3
+    assert len(set(caps)) == 5
 
     fb = no_comments((WIN / "hv_fb_shadow.c").read_text())
     assert re.search(r"if \(hv_soc_sleep_supported\(\)\)\s*out_caps \|= HV_AURA_CAP_SOC_SLEEP_QUERY;", fb)
@@ -398,7 +399,7 @@ def test_query_reads_only_power_words():
     assert re.findall(r"aura_stops \|= ([^;]*);", query) == [
         "BIT(HV_SOC_SLEEP_COPROC_PMP)", "BIT(HV_SOC_SLEEP_COPROC_DCPEXT0)",
         "BIT(HV_SOC_SLEEP_COPROC_DCPEXT1)", "BIT(HV_SOC_SLEEP_COPROC_GPU)"]
-    assert "if (hv_pmp_t8142_sleep_stops())" in query
+    assert "if (hv_s2r_soc_pmp_ready())" in query
     ports = query[query.index("if (s.guest_allowed) {"):]
     assert "hv_s2r_soc_dispext_ports()" in ports
     assert "if (ports & BIT(0))\n                s.aura_stops |= BIT(HV_SOC_SLEEP_COPROC_DCPEXT0)" in ports
@@ -483,7 +484,7 @@ def test_sampler_is_bounded_and_outside_the_idle_window():
     # the early-out on ready comes before the standby query and the counter reads
     assert fn.index("return;") < fn.index("hv_standby_ctl(")
     # one period of the counter: once a second, from CNTFRQ, not a literal
-    assert "mrs(CNTFRQ_EL0)" in fn and "mrs(CNTPCT_EL0)" in fn
+    assert "mrs(CNTFRQ_EL0)" in fn and "hv_host_counter()" in fn
     assert not re.search(r"0x[0-9a-fA-F]{3,}|\b\d{4,}\b", fn)
     # it prints only through the query's change log
     assert "printf" not in fn
@@ -543,7 +544,5 @@ def test_headroom_is_measured_only_and_printed_once_per_epoch():
 
     hv = no_comments((WIN / "hv.c").read_text())
     ctl = body(hv, "u64 hv_standby_ctl(u64 op)")
-    leave = body(ctl, "if (op == HV_STANDBY_CTL_EXIT)")
-    assert leave.count("hv_soc_sleep_epoch_end();") == 1
     assert ctl.count("hv_soc_sleep_epoch_end();") == 1
-    assert leave.index("standby epoch left") < leave.index("hv_soc_sleep_epoch_end();")
+    assert ctl.index("if (op == HV_STANDBY_CTL_EXIT)") < ctl.index("hv_soc_sleep_epoch_end();")

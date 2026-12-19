@@ -557,12 +557,16 @@ int hv_windows_n1_acquire(void *descriptor, size_t size)
 static unsigned n1_relinks;
 /* A sleep of the SoC took the DART's state: the next relink takes it again as the handoff did. */
 static bool n1_dart_lost;
+/* First relink after SoC S2R skips SMC gP13 reset (endpoint already power-cycled with SoC and
+ * guest SMC owns the mailbox); a retry falls back to the full reset if needed. */
+static bool n1_after_sleep_pending;
 
 int hv_windows_n1_after_sleep(void)
 {
     /* The bound is on retries of a broken link; a link the sleep took is not one. */
     n1_relinks = 0;
     n1_dart_lost = true;
+    n1_after_sleep_pending = true;
     if (j813_n1_fabric_after_sleep_windows()) {
         printf("Windows N1: shared PCIe block did not come back after the sleep\n");
         return -1;
@@ -574,17 +578,20 @@ static int n1_relink(u32 *detail)
 {
     u32 value;
     bool port_ready = false;
+    bool skip_smc = n1_after_sleep_pending;
     if (n1_relinks >= 8) {
         *detail = n1_relinks;
         return HV_WINDOWS_N1_RELINK_EXHAUSTED;
     }
     n1_relinks++;
-    printf("Windows N1: guest relink %u requested; clamping GPIO PERST\n", n1_relinks);
+    n1_after_sleep_pending = false;
+    printf("Windows N1: guest relink %u requested (skip_smc=%d); clamping GPIO PERST\n",
+           n1_relinks, skip_smc);
     *detail = 1;
     if (n1_gpio_hold())
         goto fail;
     *detail = 2;
-    if (j813_n1_relink_windows(&port_ready) || n1_poll(PORT + 0x208, 1, 1, 1000000))
+    if (j813_n1_relink_windows(&port_ready, skip_smc) || n1_poll(PORT + 0x208, 1, 1, 1000000))
         goto fail;
     *detail = 3;
     if (n1_endpoints_clean() || (n1_dart_lost && n1_dart_acquire()) || n1_dart_clean())

@@ -2,6 +2,7 @@
 
 #include "pmu_counter.h"
 #include "adt.h"
+#include "pmgr.h"
 #include "soc.h"
 #include "spmi.h"
 #include "string.h"
@@ -133,6 +134,8 @@ int pmu_prepare_shutdown(bool off)
         return -1;
 
     spin_lock(&pmu_note_lock);
+    /* Ensure NUB_SPMI0 is powered if S2R/S0ix left it auto-gated. */
+    (void)pmgr_power_on(0, "NUB_SPMI0");
     spmi_dev_t *spmi = spmi_init(path);
     if (!spmi) {
         spin_unlock(&pmu_note_lock);
@@ -176,6 +179,8 @@ static int pmu_win_note(u8 note[2], bool write)
         return -1;
 
     spin_lock(&pmu_note_lock);
+    /* Ensure NUB_SPMI0 is powered if S2R/S0ix left it auto-gated. */
+    (void)pmgr_power_on(0, "NUB_SPMI0");
     spmi_dev_t *spmi = spmi_init(path);
     if (!spmi) {
         spin_unlock(&pmu_note_lock);

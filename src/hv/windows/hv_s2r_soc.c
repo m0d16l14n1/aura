@@ -9,14 +9,16 @@
 #include "aic.h"
 #include "asc.h"
 #include "cpu_regs.h"
+#include "dapf.h"
+#include "dart.h"
 #include "exception.h"
 #include "hv.h"
-#include "hv_pmp_t8142.h"
 #include "hv_s2r.h"
 #include "hv_s2r_aic.h"
 #include "hv_s2r_ans.h"
 #include "hv_s2r_clock.h"
 #include "hv_s2r_cpu.h"
+#include "hv_s2r_pmp.h"
 #include "hv_s2r_smc.h"
 #include "hv_s2r_t8142.h"
 #include "hv_s2r_t8142_commit.h"
@@ -24,6 +26,7 @@
 #include "hv_s2r_t8142_gpu.h"
 #include "hv_s2r_t8142_pcie.h"
 #include "hv_sep_j804.h"
+#include "hv_sleep.h"
 #include "hv_soc_sleep.h"
 #include "malloc.h"
 #include "memory.h"
@@ -46,6 +49,17 @@
 #define S2R_SOC_ED_EDPRCR    0x310
 #define S2R_SOC_ED_EDLAR     0xfb0
 #define S2R_SOC_ED_KEY       0xc5acce55
+
+/* AP GPIO pin controller (Linux sleep.c sleep_pins_save / apple_sleep_restore_pins). */
+#define S2R_SOC_PIN_MAX      256
+#define S2R_SOC_PIN_REG(n)   (4u * (n))
+#define S2R_SOC_PIN_DATA     BIT(0)
+#define S2R_SOC_PIN_MODE     GENMASK(3, 1)
+#define S2R_SOC_PIN_MODE_HI  BIT(4)
+#define S2R_SOC_PIN_MODE_OUT (1u << 1)
+#define S2R_SOC_PIN_LOCK     BIT(21)
+#define S2R_SOC_PIN_CTL      0xc48
+#define S2R_SOC_PIN_IRQ(g, w) (0x800u + 0x40u * (g) + 4u * (w))
 
 enum s2r_soc_stage {
     S2R_SOC_IDLE = 0,
@@ -73,8 +87,11 @@ struct s2r_soc {
     enum hv_s2r_ans_check ans_refused;
     struct hv_s2r_pmp pmp; /* 23 */
     enum hv_s2r_pmp_check pmp_refused;
+    bool pmp_guest_running;
     struct hv_s2r_t8142_dispext x; /* 24 */
     struct hv_s2r_t8142_gpu g;     /* 25 */
+    bool pins_saved_valid;
+    u32 pins_saved[S2R_SOC_PIN_MAX];
 } ALIGNED(128);
 
 static struct s2r_soc *soc;
@@ -99,6 +116,13 @@ static bool soc_smc_ready;
 static u64 soc_smc_shmem;
 static u64 soc_smc_last = HV_S2R_SMC_WORD_ACCEPTED;
 static bool soc_smc_owed; /* 19 */
+
+/* AP GPIO pin controller state (Linux sleep.c). */
+static u64 soc_pins_base;
+static u32 soc_pins_npins, soc_pins_ngroups;
+static u64 soc_pins_skip[S2R_SOC_PIN_MAX / 64];
+static int soc_pins_perst = -1;
+static bool soc_pins_perst_high;
 
 static u32 soc_r32(void *ctx, u64 pa)
 {
@@ -218,10 +242,20 @@ static struct soc_ans_hw soc_ans_hw;
 static bool soc_ans_have;
 static int soc_ans_exc;
 
+static int soc_ans_is_powered(void)
+{
+    int p = pmgr_adt_is_powered("/arm-io/ans");
+    if (p < 0)
+        p = pmgr_name_is_powered(0, "ANS2");
+    if (p < 0)
+        p = pmgr_name_is_powered(0, "ANS");
+    return p;
+}
+
 static bool soc_ans_powered(void *ctx)
 {
     (void)ctx;
-    return pmgr_adt_is_powered("/arm-io/ans") == 1;
+    return soc_ans_is_powered() == 1;
 }
 
 static uint32_t soc_ans_nvme_r32(void *ctx, uint32_t off)
@@ -316,7 +350,7 @@ static bool soc_ans_init(void)
         return false;
     }
     /* 2: the boot disk is on now; a power state that cannot be read would refuse every sleep */
-    int powered = pmgr_adt_is_powered("/arm-io/ans");
+    int powered = soc_ans_is_powered();
     if (powered != 1) {
         printf("HV: s2r: soc: the ANS power state reads %d, not on\n", powered);
         return false;
@@ -351,18 +385,360 @@ static bool hv_s2r_soc_ans_check(struct s2r_soc *s)
     return false;
 }
 
-/* 23: reads only, and @first answers what waits in the PMP's mailbox first */
+/*
+ * 23: Guest-owned PMP (Windows ApplePmp.sys) across SoC S2R.
+ * Aura never boots or fences PMP; it only discovers its ADT windows passively so that
+ * when ApplePmp.sys has PMP running during Modern Standby, winsleep=5 stops it cleanly
+ * before PS_PMP lowers and warm-restarts it on wake before returning to the guest.
+ */
+#define SOC_PMP_PATH           "/arm-io/pmp"
+#define SOC_PMP_NUB_PATH       "/arm-io/pmp/iop-pmp-nub"
+#define SOC_PMP_DART_PATH      "/arm-io/dart-pmp"
+#define SOC_PMP_DART_MAP_PATH  "/arm-io/dart-pmp/mapper-pmp"
+#define SOC_PMP_BOOTARGS_OFF   0x20u
+#define SOC_PMP_BOOTARGS_SIZE  0x24u
+#define SOC_PMP_EP_OSLOG       5u
+#define SOC_PMP_EP_COREANALYT  7u
+#define SOC_PMP_CA_TYPE_SHIFT  48u
+#define SOC_PMP_CA_TYPE_MASK   0xffULL
+#define SOC_PMP_CA_EVENT       3u
+#define SOC_PMP_CA_EVENT_ACK   4u
+#define SOC_PMP_CA_EVENT_ID    0xffffffffULL
+
+static struct soc_ans_hw soc_pmp_hw;
+static u64 soc_pmp_dart_base, soc_pmp_dart_size;
+static u32 soc_pmp_sid;
+static u64 soc_pmp_sram_base, soc_pmp_sram_size;
+static bool soc_pmp_have, soc_pmp_given_up;
+
+static bool soc_pmp_powered(void *ctx)
+{
+    (void)ctx;
+    int p = pmgr_adt_is_powered(SOC_PMP_PATH);
+    if (p < 0)
+        p = pmgr_name_is_powered(0, "PMP");
+    return p == 1;
+}
+
+static u64 soc_pmp_fnv(u64 h, u64 v)
+{
+    for (int i = 0; i < 8; i++) {
+        h ^= (v >> (i * 8)) & 0xff;
+        h *= 0x100000001b3ULL;
+    }
+    return h;
+}
+
+static u32 soc_pmp_sig_failures;
+
+static uint64_t soc_pmp_dart_sig(void *ctx)
+{
+    (void)ctx;
+    u32 regs[3] = {0};
+    u64 h = 0xcbf29ce484222325ULL;
+
+    if (!soc_pmp_dart_base ||
+        dart_t8110_stream_regs(soc_pmp_dart_base, soc_pmp_dart_size, soc_pmp_sid, regs) < 0)
+        return ~(u64)++soc_pmp_sig_failures;
+    h = soc_pmp_fnv(h, regs[0]);
+    h = soc_pmp_fnv(h, regs[1]);
+    h = soc_pmp_fnv(h, regs[2]);
+    return h;
+}
+
+static uint64_t soc_pmp_sram_sig(void *ctx)
+{
+    (void)ctx;
+    u64 h = 0xcbf29ce484222325ULL;
+    u32 off = read32(soc_pmp_sram_base + SOC_PMP_BOOTARGS_OFF);
+    u32 sz = read32(soc_pmp_sram_base + SOC_PMP_BOOTARGS_SIZE);
+
+    h = soc_pmp_fnv(h, off);
+    h = soc_pmp_fnv(h, sz);
+    if (!sz || off > soc_pmp_sram_size || sz > soc_pmp_sram_size - off || sz > 4096)
+        return h;
+    for (u32 i = 0; i < sz; i++)
+        h = soc_pmp_fnv(h, read8(soc_pmp_sram_base + off + i));
+    return h;
+}
+
+static bool soc_pmp_dapf_replay(void *ctx)
+{
+    (void)ctx;
+    return dapf_init(SOC_PMP_DART_PATH, 1) >= 0;
+}
+
+static bool soc_pmp_handle(void *ctx, uint64_t msg, uint32_t ep)
+{
+    struct soc_ans_hw *hw = ctx;
+
+    if (ep == HV_S2R_PMP_EP_CRASHLOG) {
+        /* A firmware-placed crashlog buffer request carries a non-zero IOVA; echo it.
+         * Anything else on endpoint 1 is a crash report. */
+        u32 type = HV_S2R_ANS_TYPE(msg);
+        if (type == 1 && (msg & 0x00000fffffffffffULL)) {
+            struct asc_message m = {.msg0 = msg, .msg1 = ep};
+            (void)asc_send(hw->asc, &m);
+            return true;
+        }
+        return false;
+    }
+    if (ep == SOC_PMP_EP_OSLOG) {
+        u32 type = HV_S2R_ANS_TYPE(msg);
+        if (type == 1 || type == 3 || type == 4 || type == 5) {
+            struct asc_message m = {.msg0 = msg, .msg1 = ep};
+            (void)asc_send(hw->asc, &m);
+        }
+        return true;
+    }
+    if (ep == SOC_PMP_EP_COREANALYT) {
+        u64 ca_type = (msg >> SOC_PMP_CA_TYPE_SHIFT) & SOC_PMP_CA_TYPE_MASK;
+        if (ca_type == SOC_PMP_CA_EVENT) {
+            struct asc_message m = {
+                .msg0 = ((u64)SOC_PMP_CA_EVENT_ACK << SOC_PMP_CA_TYPE_SHIFT) |
+                        (msg & SOC_PMP_CA_EVENT_ID),
+                .msg1 = ep,
+            };
+            (void)asc_send(hw->asc, &m);
+        }
+        return true;
+    }
+    return true;
+}
+
+static const struct hv_s2r_ans_io soc_pmp_rtkit_io = {
+    .ctx = &soc_pmp_hw,
+    .powered = soc_pmp_powered,
+    .cpu_r32 = soc_ans_cpu_r32,
+    .cpu_w32 = soc_ans_cpu_w32,
+    .can_send = soc_ans_can_send,
+    .can_recv = soc_ans_can_recv,
+    .send = soc_ans_send,
+    .recv = soc_ans_recv,
+    .recv_enable = soc_ans_recv_enable,
+    .faulted = soc_ans_faulted,
+    .delay_us = soc_delay,
+    .oslog_echo = true,
+};
+
+static const struct hv_s2r_pmp_io soc_pmp_io = {
+    .rtkit = &soc_pmp_rtkit_io,
+    .dart_sig = soc_pmp_dart_sig,
+    .sram_sig = soc_pmp_sram_sig,
+    .dapf_replay = soc_pmp_dapf_replay,
+    .handle = soc_pmp_handle,
+};
+
+static void soc_pmp_init(void)
+{
+    int path[8];
+    u64 cpu = 0, cpu_size = 0, dbase = 0, dsize = 0, sbase = 0, ssize = 0;
+    u32 sid = 0;
+
+    soc_pmp_have = false;
+    soc_pmp_given_up = false;
+    if (adt_path_offset_trace(adt, SOC_PMP_PATH, path) < 0 ||
+        adt_get_reg(adt, path, "reg", 0, &cpu, &cpu_size) < 0 || !cpu ||
+        cpu_size < HV_S2R_ANS_CPU_STATUS + sizeof(u32))
+        return;
+    if (adt_path_offset_trace(adt, SOC_PMP_DART_PATH, path) < 0 ||
+        adt_get_reg(adt, path, "reg", 0, &dbase, &dsize) < 0 || !dbase || dsize < 0x4000)
+        return;
+    int map = adt_path_offset(adt, SOC_PMP_DART_MAP_PATH);
+    if (map >= 0)
+        (void)ADT_GETPROP(adt, map, "reg", &sid);
+    int nub = adt_path_offset(adt, SOC_PMP_NUB_PATH);
+    if (nub < 0 || ADT_GETPROP(adt, nub, "region-base", &sbase) < 0 ||
+        ADT_GETPROP(adt, nub, "region-size", &ssize) < 0 || !sbase || ssize < 0x100)
+        return;
+    asc_dev_t *asc = asc_init(SOC_PMP_PATH);
+    if (!asc || asc_is_v8(asc))
+        return;
+
+    soc_pmp_hw.cpu = cpu;
+    soc_pmp_hw.asc = asc;
+    soc_pmp_dart_base = dbase;
+    soc_pmp_dart_size = dsize;
+    soc_pmp_sid = sid;
+    soc_pmp_sram_base = sbase;
+    soc_pmp_sram_size = ssize;
+    soc_pmp_have = true;
+    printf("HV: s2r: soc: passive PMP S2R ready (cpu 0x%lx, dart 0x%lx sid %u, sram 0x%lx/0x%lx)\n",
+           cpu, dbase, sid, sbase, ssize);
+}
+
+int hv_s2r_soc_pmp_ready(void)
+{
+    return hv_s2r_soc_can_commit() && soc_pmp_have && !soc_pmp_given_up;
+}
+
+/* 23: reads only; handles guest-owned PMP running under ApplePmp.sys or already stopped. */
 static bool soc_pmp_check(struct s2r_soc *s, bool first)
 {
-    enum hv_s2r_pmp_check r = hv_pmp_t8142_sleep_check(&s->pmp, first);
+    if (!soc_pmp_have || soc_pmp_given_up) {
+        s->pmp_guest_running = false;
+        return true;
+    }
 
+    enum exc_guard_t saved = exc_guard;
+    exc_guard = GUARD_MARK | GUARD_SILENT;
+    soc_ans_exc = exc_count;
+
+    bool powered = soc_pmp_powered(NULL);
+    u32 ctrl = powered ? read32(soc_pmp_hw.cpu + HV_S2R_ANS_CPU_CONTROL) : 0;
+    bool faulted = soc_ans_faulted(NULL);
+    if (faulted) {
+        exc_guard = saved;
+        s->pmp_guest_running = false;
+        s->refused = HV_S2R_SOC_PMP;
+        s->pmp_refused = HV_S2R_PMP_FAULT;
+        return false;
+    }
+    if (!powered || !(ctrl & HV_S2R_ANS_CPU_CONTROL_RUN)) {
+        /* Guest never started PMP or already stopped it cleanly: nothing to stop. */
+        exc_guard = saved;
+        s->pmp_guest_running = false;
+        s->pmp.rtkit.checked = false;
+        s->pmp.rtkit.stopped = false;
+        return true;
+    }
+
+    s->pmp_guest_running = true;
+    enum hv_s2r_pmp_check r = hv_s2r_pmp_check(&s->pmp, &soc_pmp_io, true, false, first);
+    exc_guard = saved;
     if (r == HV_S2R_PMP_OK || r == HV_S2R_PMP_GIVEN_UP)
         return true;
     s->refused = HV_S2R_SOC_PMP;
     s->pmp_refused = r;
-    printf("HV: s2r: soc: no sleep: the PMP cannot be stopped for one (%u: CPU 0x%x)\n", r,
+    printf("HV: s2r: soc: no sleep: guest PMP cannot be stopped for one (%u: CPU 0x%x)\n", r,
            s->pmp.control);
     return false;
+}
+
+static void soc_pmp_stop(struct s2r_soc *s)
+{
+    if (!s->pmp_guest_running)
+        return;
+    enum exc_guard_t saved = exc_guard;
+    exc_guard = GUARD_MARK | GUARD_SILENT;
+    soc_ans_exc = exc_count;
+    hv_s2r_pmp_stop(&s->pmp, &soc_pmp_io);
+    exc_guard = saved;
+}
+
+static void soc_pmp_woke(struct s2r_soc *s)
+{
+    if (!s->pmp_guest_running)
+        return;
+    enum exc_guard_t saved = exc_guard;
+    exc_guard = GUARD_MARK | GUARD_SILENT;
+    soc_ans_exc = exc_count;
+    (void)pmgr_adt_power_enable(SOC_PMP_DART_PATH);
+    (void)pmgr_adt_power_enable(SOC_PMP_PATH);
+    enum hv_s2r_pmp_wake w = hv_s2r_pmp_woke(&s->pmp, &soc_pmp_io);
+    exc_guard = saved;
+    if (w != HV_S2R_PMP_WOKE)
+        soc_pmp_given_up = true;
+    printf("HV: s2r: soc: guest PMP wake %u (hello %d v%u, map %u, IOP 0x%x AP 0x%x, %u us, "
+           "%u read, %u handled; stop %u, %u echoed)\n",
+           w, s->pmp.hello, s->pmp.version, s->pmp.epmap_parts, s->pmp.iop_state,
+           s->pmp.ap_state, s->pmp.wake_us, s->pmp.seen, s->pmp.handled, s->pmp.rtkit.stop_error,
+           s->pmp.rtkit.echoed);
+}
+
+/* AP GPIO pin controller save/restore across deep sleep (Linux sleep.c). */
+static void soc_pins_init(void)
+{
+    int path[8];
+    u64 base = 0, size = 0;
+    u32 npins = 0, ngroups = 0;
+
+    soc_pins_base = 0;
+    soc_pins_npins = 0;
+    soc_pins_ngroups = 0;
+    memset(soc_pins_skip, 0, sizeof(soc_pins_skip));
+    soc_pins_perst = -1;
+    soc_pins_perst_high = false;
+
+    int node = adt_path_offset_trace(adt, "/arm-io/gpio0", path);
+    if (node < 0 || adt_get_reg(adt, path, "reg", 0, &base, &size) < 0 || !base || size < 0x1000)
+        return;
+    if (ADT_GETPROP(adt, node, "#gpio-pins", &npins) < 0 || !npins || npins > S2R_SOC_PIN_MAX ||
+        ADT_GETPROP(adt, node, "#gpio-int-groups", &ngroups) < 0 || !ngroups || ngroups > 16)
+        return;
+
+    u32 skip_len = 0;
+    const u32 *skip = adt_getprop(adt, node, "no-restore-gpio-pins", &skip_len);
+    if (skip && skip_len >= sizeof(u32)) {
+        for (u32 i = 0; i < skip_len / sizeof(u32); i++) {
+            u32 pin = skip[i];
+            if (pin < npins)
+                soc_pins_skip[pin / 64] |= BIT(pin % 64);
+        }
+    }
+
+    int bridge = adt_path_offset(adt, "/arm-io/apcie/pci-bridge0");
+    u32 fn[4];
+    u32 fn_len = 0;
+    const u8 *fnp = bridge >= 0 ? adt_getprop(adt, bridge, "function-perst", &fn_len) : NULL;
+    if (fnp && fn_len == sizeof(fn)) {
+        memcpy(fn, fnp, sizeof(fn));
+        if (fn[1] == 0x4750494fU && fn[2] < npins) {
+            soc_pins_perst = (int)fn[2];
+            soc_pins_perst_high = (fn[3] != 0);
+        }
+    }
+
+    soc_pins_base = base;
+    soc_pins_npins = npins;
+    soc_pins_ngroups = ngroups;
+    printf("HV: s2r: soc: AP gpio0 at 0x%lx (%u pins, %u groups, perst %d)\n", base, npins, ngroups,
+           soc_pins_perst);
+}
+
+static bool soc_pin_skipped(u32 pin)
+{
+    return (soc_pins_skip[pin / 64] & BIT(pin % 64)) != 0;
+}
+
+static void soc_pins_save(struct s2r_soc *s)
+{
+    s->pins_saved_valid = false;
+    if (!soc_pins_base)
+        return;
+    for (u32 pin = 0; pin < soc_pins_npins; pin++) {
+        if (!soc_pin_skipped(pin))
+            s->pins_saved[pin] = read32(soc_pins_base + S2R_SOC_PIN_REG(pin));
+    }
+    s->pins_saved_valid = true;
+}
+
+static void soc_pins_restore(struct s2r_soc *s)
+{
+    if (!soc_pins_base || !s->pins_saved_valid)
+        return;
+    s->pins_saved_valid = false;
+
+    write32(soc_pins_base + S2R_SOC_PIN_CTL, 1);
+    u32 words = (soc_pins_npins + 31u) / 32u;
+    for (u32 grp = 0; grp < soc_pins_ngroups; grp++) {
+        for (u32 w = 0; w < words; w++)
+            write32(soc_pins_base + S2R_SOC_PIN_IRQ(grp, w), 0xffffffffU);
+    }
+    for (u32 pin = 0; pin < soc_pins_npins; pin++) {
+        if (soc_pin_skipped(pin))
+            continue;
+        u64 reg = soc_pins_base + S2R_SOC_PIN_REG(pin);
+        u32 want = s->pins_saved[pin];
+        if ((int)pin == soc_pins_perst)
+            want = (want & ~(S2R_SOC_PIN_MODE | S2R_SOC_PIN_MODE_HI | S2R_SOC_PIN_DATA)) |
+                   S2R_SOC_PIN_MODE_OUT | (soc_pins_perst_high ? S2R_SOC_PIN_DATA : 0);
+        u32 cur = read32(reg);
+        write32(reg, cur);
+        if (want & S2R_SOC_PIN_LOCK)
+            write32(reg, want & ~S2R_SOC_PIN_LOCK);
+        write32(reg, want);
+    }
 }
 
 /* 22: after every refusal; never calls the sleep off */
@@ -624,6 +1000,8 @@ void hv_s2r_soc_init(void)
     }
     soc_dispext_init(); /* 24: a port that is not this machine's is only left out */
     soc_gpu_init();     /* 25: the same for the GPU */
+    soc_pmp_init();     /* 23: passive discovery for guest-owned ApplePmp.sys */
+    soc_pins_init();    /* AP GPIO pin save/restore across deep sleep */
     if (!soc_aic_layout()) {
         printf("HV: s2r: soc: the AIC is not laid out as the save expects; winsleep=5 stays off\n");
         return;
@@ -739,6 +1117,8 @@ static void s2r_soc_clean(struct s2r_soc *s)
     dc_cvac_range(s, sizeof(*s));
     asc_clean(soc_smc_asc);    /* 18: the way back's mailbox */
     asc_clean(soc_ans_hw.asc); /* 22 */
+    if (soc_pmp_have && soc_pmp_hw.asc)
+        asc_clean(soc_pmp_hw.asc); /* 23 */
     if (soc_gpu_have) {
         for (unsigned int i = 0; i < HV_S2R_T8142_GPU_ROLES; i++)
             asc_clean(soc_gpu_hw[i].asc);
@@ -849,22 +1229,22 @@ static u64 s2r_soc_down(void *arg)
             s->failure = HV_S2R_SOC_FAIL_SEP;
         return 0;
     }
-    /* Past the last refusal: clear ps_locks, mask wakes, write PMU stage. */
+    /* Past the last refusal: save AP GPIO pins while GPIO domain is active, then arm. */
+    soc_pins_save(s);
     hv_s2r_t8142_arm(&s->c, io);
     /* 25: the GPU, first of the coprocessors, as the Linux driver registers it */
     soc_gpu_stop(s);
-    /* 23: the PMP's polled idle, before its domain goes down (the Linux driver stops it with
-     * the coprocessors, before the ANS) */
-    hv_pmp_t8142_sleep_stop(&s->pmp);
+    /* 23: guest-owned PMP polled idle, before PS_PMP goes down */
+    soc_pmp_stop(s);
     /* 22: the Linux driver's ANS last stop, before the PCIe block's ANS domains go down */
     soc_ans_stop(s);
     hv_s2r_t8142_match(&s->c, io);
-    /* 18: PCIe quiesce/down before SMC late notice (matching Linux sleep.c and avoiding the
-     * 228 ms SMC delay between ANS stop and pcie_down while boot_auto is armed), then USB/PMP. */
-    hv_s2r_t8142_extra_down(&s->c, io);
-    hv_s2r_t8142_pcie_down(&s->p, io);
+    /* 18: SMC late notice (slpw + pmVC 0x101) before lowering IO/USB/PCIe/PMP, matching
+     * Linux sleep.c's T8142 sequence. */
     hv_s2r_smc_stop(&s->smc, &soc_smc_io);
+    hv_s2r_t8142_extra_down(&s->c, io);
     hv_s2r_t8142_usb_down(&s->s, io);
+    hv_s2r_t8142_pcie_down(&s->p, io);
     hv_s2r_t8142_pmp_down(&s->c, io);
     hv_s2r_t8142_last_watchdog(&s->c, io);
     hv_s2r_t8142_memory_down(&s->s, io);
@@ -925,6 +1305,7 @@ static void s2r_soc_up(void *arg)
     hv_s2r_aic_restore(&s->aic, io); /* the Linux driver's order: before the hardware wakes */
     hv_s2r_t8142_up(&s->s, io);
     hv_s2r_t8142_woke(&s->c, io);
+    hv_s2r_t8142_restore_early(&s->c, io);
     /* 18: under the watchdog; what it leaves is the guest's to finish, not a failure */
     hv_s2r_smc_wake(&s->smc, &soc_smc_io);
     u64 word = hv_s2r_smc_word(&s->smc, (u32)soc_generation);
@@ -932,6 +1313,7 @@ static void s2r_soc_up(void *arg)
         __atomic_store_n(&soc_smc_owed, true, __ATOMIC_RELEASE); /* 19 */
     __atomic_store_n(&soc_smc_last, word, __ATOMIC_RELEASE);
     hv_s2r_t8142_pcie_up(&s->p, io);
+    soc_pins_restore(s); /* right before ANS wake, matching Linux sleep.c */
     soc_ans_woke(s); /* 22 */
     if (s->p.fabric && !s->p.late)
         a.fabric_ret = hv_windows_n1_after_sleep();
@@ -939,6 +1321,8 @@ static void s2r_soc_up(void *arg)
     a.mtp_lost = !hv_windows_mtp_soc_woke();
     a.sep_lost = !hv_sep_soc_woke(); /* 21 */
     hv_s2r_t8142_dispext_back(&s->x, io); /* 24: before any core runs the guest */
+    /* 23: warm-restart guest-owned PMP while WD2 is still armed */
+    soc_pmp_woke(s);
     hv_s2r_t8142_finish(&s->c, io);
     s->after = soc_mark();
 
@@ -947,15 +1331,6 @@ static void s2r_soc_up(void *arg)
     hv_s2r_cpu_shift_saved(s->others, s->k.virt_add);
     hv_add_time(-(s64)s->k.virt_add);
     timer_windows_offset += s->k.ticks_add;
-    /* 23: after the clock is judged, so its deadline is not counted as sleep; a PMP that does
-     * not come back is given up (the camera until a reboot), not a failure of the sleep.
-     * Keep WD2 armed across PMP wake since finish() already restored it. */
-    {
-        struct wdt_guard guard = {0};
-        (void)wdt_s2r_guard_enter(&guard, S2R_SOC_WATCHDOG_S);
-        hv_pmp_t8142_sleep_woke(&s->pmp);
-        wdt_s2r_guard_exit(&guard);
-    }
 
     a.cluster_late = s->s.cluster_late;
     a.ps_late = s->s.ps_late + s->x.late + s->c.late; /* 24 */
@@ -1020,7 +1395,12 @@ int hv_s2r_soc_try(unsigned long long others, int proven)
     soc->refused = HV_S2R_SOC_OK;
     soc->failure = HV_S2R_SOC_WHOLE;
 
-    switch (hv_s2r_cpu_boot_cycle(s2r_soc_down, s2r_soc_early, s2r_soc_up, soc)) {
+    bool sleep_was_prepared = hv_sleep_pre_s2r();
+    enum hv_s2r_cpu_boot br =
+        hv_s2r_cpu_boot_cycle(s2r_soc_down, s2r_soc_early, s2r_soc_up, soc);
+    hv_sleep_post_s2r(sleep_was_prepared);
+
+    switch (br) {
         case HV_S2R_CPU_BOOT_REFUSED:
             return soc_not(HV_S2R_SOC_REFUSED, st.now);
         case HV_S2R_CPU_BOOT_NOT_DOWN:

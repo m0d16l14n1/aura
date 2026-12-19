@@ -87,7 +87,16 @@ static const uint32_t aon_boot_auto_words[HV_S2R_T8142_AON_BOOT_AUTO] = {
 static const uint16_t wake_sources[] = {72, 74, 76, 78, 89, 108, 152, 168, 190};
 /* clang-format on */
 
-#define PS_PMP 0x598
+#define PS_PMP          0x598
+#define PS_DISP_SYS     0x290
+#define PS_DISP_FE      0x318
+#define PS_DISP_CPU     0x10000
+#define PS_DISP_ADMA    0x10068
+#define PS_DCP_WR_DIS   0x17fdc
+#define PS_DCP_WR_BIT   BIT32(6)
+#define PWRGATE_BASE    0x380724000ULL
+#define PWRGATE_DISP_0  (PWRGATE_BASE + 0x11ccULL)
+#define PWRGATE_DISP_1  (PWRGATE_BASE + 0x11f0ULL)
 
 /* Wake sources: a set bit masks.  The last word has twelve of them. */
 #define WAKE_MASK(i)   (WAKE_BASE + 0x8 + 4 * (i))
@@ -363,8 +372,6 @@ enum hv_s2r_t8142_refusal hv_s2r_t8142_prepare(struct hv_s2r_t8142_commit *c,
     c->wdt_routed = 1;
     wr(io, AON_WDT, (c->wdt_aon & ~AON_WDT_MASK) | AON_WDT_WD2);
     hv_s2r_t8142_watchdog(io, WDT_PREPARE_S);
-
-    boot_auto(c, io);
     return HV_S2R_T8142_OK;
 }
 
@@ -374,6 +381,10 @@ void hv_s2r_t8142_arm(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t8142_i
 
     if (!c->prepared || c->armed)
         return;
+
+    /* Apply boot_auto after all refusal checks (ANS/PMP/dispext/SEP) so AUTO_ENABLE
+     * cannot gate ANS or PMP underneath their readiness checks. */
+    boot_auto(c, io);
 
     /*
      * Past the last refusal (SEP stop): write the PMU stage byte, clear ps_locks, and mask wakes.
@@ -417,6 +428,39 @@ void hv_s2r_t8142_match(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t8142
 
 void hv_s2r_t8142_extra_down(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t8142_io *io)
 {
+    /*
+     * Match Linux sleep_display_off(): once internal DCP CPU is off, clear dcp_dart
+     * ps-wr-dis, write DISP_CPU retention words, and lower DISP_ADMA (left on by iBoot)
+     * plus DISP_FE and DISP_SYS so DISP_SYS does not hold the sleep engine.
+     */
+    if (!PS_ACTUAL(rd(io, PS_BASE + PS_DISP_CPU))) {
+        uint32_t wr_dis = rd(io, PS_BASE + PS_DCP_WR_DIS);
+        if (wr_dis & PS_DCP_WR_BIT)
+            wr(io, PS_BASE + PS_DCP_WR_DIS, wr_dis & ~PS_DCP_WR_BIT);
+        c->disp_adma = rd(io, PS_BASE + PS_DISP_ADMA);
+        if (PS_ACTUAL(c->disp_adma)) {
+            ps_lower(io, PS_BASE + PS_DISP_ADMA);
+            c->disp_adma_lowered = 1;
+            if (wait_for(io, PS_BASE + PS_DISP_ADMA, PS_ACTUAL_MASK, 0, PS_TIMEOUT_US))
+                c->still_on++;
+        }
+        uint32_t dcpu = rd(io, PS_BASE + PS_DISP_CPU);
+        if (dcpu & PS_AUTO_ENABLE)
+            wr(io, PS_BASE + PS_DISP_CPU, dcpu & ~(PS_AUTO_ENABLE | 0x30000000U));
+        wr(io, PWRGATE_DISP_0, 3);
+        wr(io, PWRGATE_DISP_1, 0);
+        if (PS_ACTUAL(rd(io, PS_BASE + PS_DISP_FE))) {
+            ps_lower(io, PS_BASE + PS_DISP_FE);
+            if (wait_for(io, PS_BASE + PS_DISP_FE, PS_ACTUAL_MASK, 0, PS_TIMEOUT_US))
+                c->still_on++;
+        }
+        if (PS_ACTUAL(rd(io, PS_BASE + PS_DISP_SYS))) {
+            ps_lower(io, PS_BASE + PS_DISP_SYS);
+            if (wait_for(io, PS_BASE + PS_DISP_SYS, PS_ACTUAL_MASK, 0, PS_TIMEOUT_US))
+                c->still_on++;
+        }
+    }
+
     for (unsigned int i = 0; i < COUNT_OF(extra_words); i++) {
         uint64_t pa = PS_BASE + extra_words[i].word;
 
@@ -532,10 +576,11 @@ static void back(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t8142_io *io
         c->late++;
 }
 
-void hv_s2r_t8142_finish(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t8142_io *io)
+void hv_s2r_t8142_restore_early(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t8142_io *io)
 {
-    if (!c->prepared)
+    if (!c->prepared || c->early_restored)
         return;
+    c->early_restored = 1;
 
     if (c->pmp_lowered)
         back(c, io, PS_BASE + PS_PMP, c->pmp);
@@ -544,12 +589,21 @@ void hv_s2r_t8142_finish(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t814
 
         if (!(c->extra_lowered & BIT32(i)))
             continue;
-        /* Under a parent that is off it cannot come up, and the wait would be for nothing. */
+        /* Match Linux t8142_extra_restore(): skip when parent is off without failing sleep. */
         if (parent && !PS_ACTUAL(rd(io, PS_BASE + parent)))
-            c->late++;
-        else
-            back(c, io, PS_BASE + extra_words[i].word, c->extra[i]);
+            continue;
+        back(c, io, PS_BASE + extra_words[i].word, c->extra[i]);
     }
+    if (c->disp_adma_lowered && PS_ACTUAL(rd(io, PS_BASE + PS_DISP_SYS)))
+        back(c, io, PS_BASE + PS_DISP_ADMA, c->disp_adma);
+}
+
+void hv_s2r_t8142_finish(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t8142_io *io)
+{
+    if (!c->prepared)
+        return;
+
+    hv_s2r_t8142_restore_early(c, io);
     for (unsigned int i = COUNT_OF(aon_off_words); i-- > 0;)
         if (c->aon_lowered & BIT32(i))
             back(c, io, PS_AON_BASE + aon_off_words[i], c->aon_off[i]);

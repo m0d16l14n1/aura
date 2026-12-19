@@ -92,6 +92,8 @@ struct hv_s2r_t8142_commit {
     uint32_t wdt_routed;
     uint32_t wdt_marked;
     uint32_t pmp_lowered;
+    uint32_t disp_adma_lowered;
+    uint32_t early_restored;
     uint64_t off_lowered;
     uint32_t aon_lowered;
     uint32_t extra_lowered;
@@ -104,6 +106,7 @@ struct hv_s2r_t8142_commit {
     uint32_t extra[HV_S2R_T8142_EXTRA];
     uint32_t boot_auto[HV_S2R_T8142_BOOT_AUTO + HV_S2R_T8142_AON_BOOT_AUTO];
     uint32_t pmp;
+    uint32_t disp_adma;
     uint32_t wdt[3];
     uint32_t wdt_aon;
     uint32_t notify[2];
@@ -144,6 +147,7 @@ void hv_s2r_t8142_last_watchdog(struct hv_s2r_t8142_commit *c, const struct hv_s
 void hv_s2r_t8142_go(const struct hv_s2r_t8142_io *io);
 int hv_s2r_t8142_alarm(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t8142_io *io);
 void hv_s2r_t8142_woke(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t8142_io *io);
+void hv_s2r_t8142_restore_early(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t8142_io *io);
 void hv_s2r_t8142_finish(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t8142_io *io);
 
 #endif

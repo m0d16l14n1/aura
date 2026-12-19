@@ -423,7 +423,7 @@ def test_commit_order_and_refusal():
     for need in ("hv_s2r_t8142_dispext_back(", "hv_s2r_aic_restore(", "hv_s2r_t8142_finish(",
                  "HV_S2R_SOC_DISPEXT", "return 0;"):
         assert need in refuse, need
-    sep = down[down.index("hv_sep_soc_stop("):down.index("hv_pmp_t8142_sleep_stop(")]
+    sep = down[down.index("hv_sep_soc_stop("):down.index("soc_pmp_stop(s)")]
     assert sep.index("hv_s2r_t8142_dispext_back(") < sep.index("hv_s2r_aic_restore(")
     # back before finish(), so before the PMP's and the extra words', and counted as a domain
     assert up.index("hv_s2r_t8142_dispext_back(") < up.index("hv_s2r_t8142_finish(")

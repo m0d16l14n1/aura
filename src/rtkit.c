@@ -1564,6 +1564,24 @@ bool rtkit_boot_or_adopt_timed(rtkit_dev_t *rtk, u32 timeout_usec, bool *adopted
     bool running = asc_cpu_running(rtk->asc);
 
     *adopted = false;
+    if (running) {
+        /*
+         * An already-running IOP (e.g., Windows' live SMC session) already completed
+         * HELLO/EPMAP and may have pending async notifications or syslog traffic in
+         * its outbox. Sending IOP_PWR_STATE=INIT and expecting HELLO fails whenever
+         * any stale message is queued. Drain stale outbox entries and adopt directly;
+         * the caller still confirms liveness on its own endpoint (SMC_INITIALIZE).
+         */
+        struct asc_message dummy;
+        for (unsigned int i = 0; i < 64 && asc_can_recv(rtk->asc); i++)
+            asc_recv(rtk->asc, &dummy);
+        rtk->timeout_usec = timeout_usec;
+        rtk->iop_power = RTKIT_POWER_ON;
+        rtk->ap_power = RTKIT_POWER_ON;
+        rtkit_printf("adopting already-running IOP session directly\n");
+        *adopted = true;
+        return true;
+    }
     if (timeout_usec ? rtkit_boot_timed(rtk, timeout_usec) : rtkit_boot(rtk))
         return true;
     if (!running || !rtk->no_hello)

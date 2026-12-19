@@ -47,6 +47,8 @@ void hv_reset_stolen_time(void);
 bool hv_windows_soft_gic_trapall_enabled(void);
 bool hv_windows_can_prepare_device(void);
 /* The guest session has started (hv_start passed its readiness check); stays set after. */
+bool hv_windows_hib_enabled(void);
+bool hv_fb_shadow_running(void);
 bool hv_windows_guest_entered(void);
 /*
  * flush_and_reboot() and SYSTEM_OFF, after hv_ahci_nvme_reset_close(): on a T8142 winhib=1 boot,
@@ -310,7 +312,9 @@ u64 hv_standby_ctl(u64 op);
 #define HV_AURA_CAP_VALID           BIT(63)
 #define HV_AURA_CAP_DEEP_WFI        BIT(0)
 #define HV_AURA_CAP_STANDBY_WAKE    BIT(1)
-#define HV_AURA_CAP_SOC_SLEEP_QUERY BIT(2)
+#define HV_AURA_CAP_SOC_SLEEP       BIT(2)
+#define HV_AURA_CAP_USB_PROXY_CTL   BIT(3)
+#define HV_AURA_CAP_SOC_SLEEP_QUERY BIT(4)
 
 /*
  * Vendor HVC for the guest's Modern Standby epoch (display off, standby entered).  While active,

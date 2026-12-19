@@ -53,6 +53,7 @@ static const uint32_t ps_words[HV_S2R_T8142_PCIE_DOMAINS] = {
 #define PORT_PIPE_RESET       BIT32(0)
 #define PORT_PIPE_IDLE        BIT32(16)
 #define PORT_INTSTAT          (PORT_BASE + 0x100)
+#define PORT_INTMSK           (PORT_BASE + 0x104)
 #define PORT_PERST_GUARD      (PORT_BASE + 0x13c)
 #define PORT_PERST_GUARD_ON   BIT32(8)
 #define PORT_LINKSTS          (PORT_BASE + 0x208)
@@ -125,18 +126,19 @@ static uint64_t ps(uint32_t domain)
     return PS_BASE + ps_words[domain];
 }
 
-/* Bit per domain that is fully on; *off gets those without any power. */
+/* Bit per domain that has power (including AUTO_ENABLE domains); *off gets those at 0. */
 static uint32_t domains_on(const struct hv_s2r_t8142_io *io, uint32_t *off)
 {
     uint32_t on = 0;
 
     *off = 0;
     for (uint32_t i = 0; i < HV_S2R_T8142_PCIE_DOMAINS; i++) {
-        uint32_t state = PS_ACTUAL(rd(io, ps(i)));
+        uint32_t val = rd(io, ps(i));
+        uint32_t state = PS_ACTUAL(val);
 
-        if (state == PS_TARGET)
+        if (state || (val & PS_AUTO_ENABLE))
             on |= BIT32(i);
-        else if (!state)
+        else
             *off |= BIT32(i);
     }
     return on;
@@ -213,6 +215,8 @@ static void port_stop(struct hv_s2r_t8142_pcie *p, const struct hv_s2r_t8142_io 
     clear_bits(io, LANE, CLK0REQ);
     clear_bits(io, LANE, CLK1REQ);
 
+    /* Linux #6973: mask all port interrupts via PORT_INTMSK (+0x104) before W1C clear. */
+    wr(io, PORT_INTMSK, ~0U);
     wr(io, PORT_INTSTAT, ~0U);
     clear_bits(io, PORT_APPCLK, PORT_APPCLK_EN);
     stop_wait(p, io, HV_S2R_T8142_PCIE_WAIT_PORT_OFF, PORT_STATUS, PORT_STATUS_READY, 0, 250000);
@@ -291,6 +295,12 @@ void hv_s2r_t8142_pcie_down(struct hv_s2r_t8142_pcie *p, const struct hv_s2r_t81
     p->fabric = on == BIT_ALL;
 
     if (p->fabric) {
+        /* Raise any AUTO_ENABLE-gated PCIe domains to full power before shared_off(). */
+        for (uint32_t i = 0; i < HV_S2R_T8142_PCIE_DOMAINS; i++) {
+            uint32_t cur = rd(io, ps(i));
+            if (PS_ACTUAL(cur) != PS_TARGET)
+                ps_restore(io, ps(i), (cur & ~PS_AUTO_ENABLE) | PS_TARGET);
+        }
         shared_off(p, io);
         last = HV_S2R_T8142_PCIE_AUS5_AON;
     } else {
@@ -315,20 +325,20 @@ int hv_s2r_t8142_pcie_up(struct hv_s2r_t8142_pcie *p, const struct hv_s2r_t8142_
     for (uint32_t i = 0; i < HV_S2R_T8142_PCIE_DOMAINS; i++) {
         uint32_t saved = p->ps[i];
 
-        if (!(saved & PS_TARGET))
+        if (!(saved & PS_TARGET) && !(saved & PS_AUTO_ENABLE))
             continue;
-        if (i != HV_S2R_T8142_PCIE_SYS_GP || !p->fabric) {
-            if (ps_restore(io, ps(i), saved))
-                p->late |= BIT32(i);
-            continue;
-        }
-
-        /* The way into the fabric opens here, before the hardware may idle the domain. */
-        if (ps_restore(io, ps(i), saved & ~PS_AUTO_ENABLE))
+        /*
+         * Match Linux apple_sleep_raise_apcie_gen4(): raise all active PCIe domains with
+         * PS_AUTO_ENABLE cleared and wait for PS_ACTUAL == 0xf so j813_n1_fabric() never
+         * races with hardware auto-gating. Re-apply PS_AUTO_ENABLE after AXI enables.
+         */
+        if (ps_restore(io, ps(i), (saved & ~PS_AUTO_ENABLE) | PS_TARGET))
             p->late |= BIT32(i);
-        for (uint32_t n = 0; n < COUNT_OF(p->axi) && !p->late; n++)
-            if (p->axi[n] & AXI_EN_ON)
-                set_bits(io, AXI_EN(n), AXI_EN_ON);
+        if (i == HV_S2R_T8142_PCIE_SYS_GP && p->fabric) {
+            for (uint32_t n = 0; n < COUNT_OF(p->axi) && !p->late; n++)
+                if (p->axi[n] & AXI_EN_ON)
+                    set_bits(io, AXI_EN(n), AXI_EN_ON);
+        }
         if (saved & PS_AUTO_ENABLE)
             set_bits(io, ps(i), PS_AUTO_ENABLE);
     }

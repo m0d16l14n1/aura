@@ -210,15 +210,18 @@ static int j813_n1_fabric(const struct j813_n1_regs *r)
     return 0;
 }
 
-static int j813_n1_finish(const struct j813_n1_regs *r, bool *port_ready, bool relink)
+static int j813_n1_finish(const struct j813_n1_regs *r, bool *port_ready, bool relink,
+                          bool skip_smc_reset)
 {
     int before = exc_count;
     u64 ecam = r->ecam, port = r->port, lane = r->lane;
-    if (j813_endpoint_reset(&r->ep, relink)) {
-        printf("j813-n1: SMC radio reset release failed\n");
-        return -1;
+    if (!skip_smc_reset) {
+        if (j813_endpoint_reset(&r->ep, relink)) {
+            printf("j813-n1: SMC radio reset release failed\n");
+            return -1;
+        }
+        mdelay(100);
     }
-    mdelay(100);
 
     /* APCIECoreRCGen4Port::_resetPortHardware */
     static const u32 port_reset[][2] = {
@@ -289,7 +292,7 @@ static int j813_n1_link(void)
     struct j813_n1_regs r;
     if (j813_n1_regs(&r) || pmgr_adt_power_enable(APCIE) || j813_n1_fabric(&r))
         return -1;
-    return j813_n1_finish(&r, NULL, false);
+    return j813_n1_finish(&r, NULL, false, false);
 }
 
 int j813_n1_prepare(void *dt)
@@ -392,7 +395,7 @@ int j813_n1_fabric_after_sleep_windows(void)
 /* Guest-requested re-link under Windows (hv_windows_n1_relink_hvc). Only after
  * the one-shot handoff ran: repeats the port sequence, including the SMC N1
  * reset, on a port/PHY whose prefix is already programmed. */
-int j813_n1_relink_windows(bool *port_ready)
+int j813_n1_relink_windows(bool *port_ready, bool skip_smc_reset)
 {
     struct j813_n1_regs r;
     if (!port_ready)
@@ -403,7 +406,7 @@ int j813_n1_relink_windows(bool *port_ready)
     enum exc_guard_t saved = exc_guard;
     int before = exc_count;
     exc_guard = GUARD_MARK | GUARD_SILENT;
-    int result = j813_n1_finish(&r, port_ready, true);
+    int result = j813_n1_finish(&r, port_ready, true, skip_smc_reset);
     sysop("dsb sy");
     sysop("isb");
     exc_guard = saved;
@@ -422,7 +425,7 @@ int j813_n1_finish_windows(bool *port_ready)
     enum exc_guard_t saved = exc_guard;
     int before = exc_count;
     exc_guard = GUARD_MARK | GUARD_SILENT;
-    int result = j813_n1_finish(&r, port_ready, false);
+    int result = j813_n1_finish(&r, port_ready, false, false);
     sysop("dsb sy");
     sysop("isb");
     exc_guard = saved;

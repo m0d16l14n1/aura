@@ -85,6 +85,7 @@ const void *adt;
 u32 chip_id;
 static u32 adt_size;
 u32 adt_get_size(void) { return adt_size; }
+int pmgr_power_on(int die, const char *name) { (void)die; (void)name; return 0; }
 
 int debug_printf(const char *fmt, ...) { (void)fmt; return 0; }
 

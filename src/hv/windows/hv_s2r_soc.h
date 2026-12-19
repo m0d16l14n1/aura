@@ -354,6 +354,8 @@ unsigned long long hv_s2r_soc_allow(int allow);
 unsigned int hv_s2r_soc_dispext_ports(void);
 /* 25: the commit stops the GPU; 0 while it cannot. */
 int hv_s2r_soc_gpu_stops(void);
+/* 23: the commit can stop and warm-restart a guest-owned PMP session. */
+int hv_s2r_soc_pmp_ready(void);
 int hv_s2r_soc_allowed(void);
 /* 18: AURASTBY op 7, x2 = the buffer (0 takes it back); 0 refused, else hv_s2r_smc_word(). */
 unsigned long long hv_s2r_soc_smc_buffer(unsigned long long pa);

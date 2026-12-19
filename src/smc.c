@@ -47,10 +47,19 @@ struct smc_dev {
 
 static void smc_handle_msg(smc_dev_t *smc, u64 msg)
 {
-    if (!smc->shmem)
+    u8 result = FIELD_GET(SMC_RESULT_RESULT, msg);
+    if (!smc->shmem) {
+        /*
+         * Ignore async notifications (low byte 0x18) or short status replies while
+         * waiting for SMC_INITIALIZE's shared-memory base address: adopting a live
+         * guest SMC session can receive pending notifications before our answer.
+         */
+        if (result == SMC_NOTIFICATION || msg < 0x100000000ULL || (msg & 3ULL)) {
+            printf("SMC: ignoring pre-init msg 0x%016lx\n", msg);
+            return;
+        }
         smc->shmem = (void *)msg;
-    else {
-        u8 result = FIELD_GET(SMC_RESULT_RESULT, msg);
+    } else {
         u8 id = FIELD_GET(SMC_RESULT_ID, msg);
         if (result == SMC_NOTIFICATION) {
             printf("SMC: Notification: 0x%08lx\n", FIELD_GET(SMC_RESULT_VALUE, msg));
@@ -216,7 +225,7 @@ static smc_dev_t *smc_init_common(u32 timeout_usec, bool allow_adopt)
         goto out_rtkit;
     }
 
-    if (!rtkit_start_ep(smc->rtkit, SMC_ENDPOINT)) {
+    if (!adopted && !rtkit_start_ep(smc->rtkit, SMC_ENDPOINT)) {
         printf("SMC: failed start SMC endpoint\n");
         goto out_rtkit;
     }
@@ -261,7 +270,8 @@ out_free:
 int smc_rw_u32(smc_dev_t *smc, u32 key, u32 wvalue, u32 *value)
 {
     u64 reply;
-    memcpy(smc->shmem, &wvalue, sizeof(wvalue));
+    write32((u64)smc->shmem, wvalue);
+    sysop("dsb sy");
     u64 msg = FIELD_PREP(SMC_MSG_TYPE, SMC_RW_KEY);
     msg |= FIELD_PREP(SMC_WRITE_KEY_WSIZE, sizeof(wvalue));
     msg |= FIELD_PREP(SMC_WRITE_KEY_SIZE, sizeof(*value));
@@ -308,7 +318,8 @@ int smc_read_key(smc_dev_t *smc, u32 key, void *buf, u32 size)
 
 int smc_write_u32(smc_dev_t *smc, u32 key, u32 value)
 {
-    memcpy(smc->shmem, &value, sizeof(value));
+    write32((u64)smc->shmem, value);
+    sysop("dsb sy");
     u64 msg = FIELD_PREP(SMC_MSG_TYPE, SMC_WRITE_KEY);
     msg |= FIELD_PREP(SMC_WRITE_KEY_SIZE, sizeof(value));
     msg |= FIELD_PREP(SMC_WRITE_KEY_KEY, key);
@@ -318,7 +329,9 @@ int smc_write_u32(smc_dev_t *smc, u32 key, u32 value)
 
 int smc_write_u64(smc_dev_t *smc, u32 key, u64 value)
 {
-    memcpy(smc->shmem, &value, sizeof(value));
+    write32((u64)smc->shmem, (u32)value);
+    write32((u64)smc->shmem + 4, (u32)(value >> 32));
+    sysop("dsb sy");
     u64 msg = FIELD_PREP(SMC_MSG_TYPE, SMC_WRITE_KEY);
     msg |= FIELD_PREP(SMC_WRITE_KEY_SIZE, sizeof(value));
     msg |= FIELD_PREP(SMC_WRITE_KEY_KEY, key);

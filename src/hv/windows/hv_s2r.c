@@ -132,7 +132,7 @@ void hv_s2r_idle(void)
         return;
 
     struct hv_s2r_rehearsal *r = &hv_s2r_rehearsals[smp_id()];
-    u64 now = mrs(CNTPCT_EL0);
+    u64 now = hv_host_counter();
     bool standby = hv_standby_ctl(HV_STANDBY_CTL_QUERY) & 1;
 
     hv_s2r_cpu_idle(standby, __atomic_load_n(&hv_s2r_cpus_ok, __ATOMIC_RELAXED));

@@ -439,22 +439,28 @@ static void clock_still_wanted(void)
 
 static void half_on(void)
 {
-    for (int d = 0; d < 8; d++)
-        for (uint32_t state = 0; state < 2; state++) {
-            fill(0xf);
-            whole = 0;
-            for (int c = d; c < 8; c++) /* the domain and all under it, or only idled */
-                if (c == d || (!state && (parent[c][0] >= d || parent[c][1] >= d)))
-                    *at(PS + word[c]) = saved_ps[c] = state ? AUTO | 0x4f : 0;
-            assert(!hv_s2r_t8142_pcie_ready(&io));
-            hv_s2r_t8142_pcie_down(&p, &io); /* not asked first: no register of the block's */
-            assert(!p.fabric && !p.port_stopped && *at(PAD) == 0x76a02);
-            all_off();
-            axi_error = 0;
-            hv_s2r_t8142_pcie_up(&p, &io);
-            for (int c = 0; c < 8; c++)
-                assert(!(saved_ps[c] & 0xf) == !actual(c));
-        }
+    for (int d = 0; d < 8; d++) {
+        /* state 0: domain and children off -> half-on (refused) */
+        fill(0xf);
+        whole = 0;
+        for (int c = d; c < 8; c++)
+            if (c == d || parent[c][0] >= d || parent[c][1] >= d)
+                *at(PS + word[c]) = saved_ps[c] = 0;
+        assert(!hv_s2r_t8142_pcie_ready(&io));
+        hv_s2r_t8142_pcie_down(&p, &io); /* not asked first: no register of the block's */
+        assert(!p.fabric && !p.port_stopped && *at(PAD) == 0x76a02);
+        all_off();
+        axi_error = 0;
+        hv_s2r_t8142_pcie_up(&p, &io);
+        for (int c = 0; c < 8; c++)
+            assert(!(saved_ps[c] & 0xf) == !actual(c));
+
+        /* state 1: domain has AUTO_ENABLE set (iBoot default on T8142) -> accepted as ready */
+        fill(0xf);
+        whole = 0;
+        *at(PS + word[d]) = saved_ps[d] = AUTO | 0x4f;
+        assert(hv_s2r_t8142_pcie_ready(&io));
+    }
 }
 
 static void already_off(void)

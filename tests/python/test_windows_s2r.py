@@ -424,7 +424,7 @@ def test_hook_is_gated_and_outside_the_idle_window():
     s2r = no_comments((WIN / "hv_s2r.c").read_text())
     fn = body(s2r, "void hv_s2r_idle(void)")
     # off: one load and out, before the epoch query and the counter
-    assert fn.index("&hv_s2r_rehearsing") < fn.index("return;") < fn.index("mrs(CNTPCT_EL0)")
+    assert fn.index("&hv_s2r_rehearsing") < fn.index("return;") < fn.index("hv_host_counter()")
     assert fn.index("hv_s2r_rehearsal_due(") < fn.index("hv_vcpu_snapshot_rehearse(")
     assert "printf" not in fn
 

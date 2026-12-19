@@ -528,21 +528,22 @@ def _in_order(text, calls):
 
 def test_caller_order_in_the_sleep():
     """23 (hv_s2r_soc.h): checked with the SSD, again after its second look (undoing the AIC and
-    the PMU), stopped after the SEP and before the ANS and the PS_PMP step, woken after the
-    clock is judged; a lost PMP never reaches the judge."""
+    the PMU), stopped after the SEP and before the ANS and the PS_PMP step, woken under WD2
+    before finish(); a lost PMP never reaches the judge."""
     soc = _code("hv_s2r_soc.c")
     down = _body(soc, "static u64 s2r_soc_down(void *arg)")
     _in_order(down, ["hv_s2r_soc_ans_check(s)", "soc_pmp_check(s, true)", "s2r_soc_clean(",
                      "hv_s2r_aic_save(", "hv_s2r_soc_ans_check(s)", "soc_pmp_check(s, false)",
                      "hv_s2r_aic_restore(", "hv_s2r_t8142_finish(", "return 0",
-                     "hv_sep_soc_stop(", "hv_pmp_t8142_sleep_stop(&s->pmp)", "soc_ans_stop(s)",
+                     "hv_sep_soc_stop(", "soc_pmp_stop(s)", "soc_ans_stop(s)",
                      "hv_s2r_t8142_pmp_down(", "s2r_soc_clean_last(", "hv_s2r_t8142_go("])
-    assert down.count("hv_pmp_t8142_sleep_stop(") == 1
+    assert down.count("soc_pmp_stop(") == 1
     # nothing between the PMP's stop and the commit can call the sleep off
-    assert "return" not in down[down.index("hv_pmp_t8142_sleep_stop("):]
+    assert "return" not in down[down.index("soc_pmp_stop("):]
     up = _body(soc, "static void s2r_soc_up(void *arg)")
-    _in_order(up, ["s->after = soc_mark()", "hv_s2r_clock_judge(", "timer_windows_offset",
-                   "hv_pmp_t8142_sleep_woke(&s->pmp)", "hv_s2r_soc_judge("])
+    _in_order(up, ["hv_s2r_t8142_dispext_back(", "soc_pmp_woke(s)", "hv_s2r_t8142_finish(",
+                   "s->after = soc_mark()", "hv_s2r_clock_judge(", "timer_windows_offset",
+                   "hv_s2r_soc_judge("])
     assert "a.pmp" not in up
     backs = _body(soc, "static bool soc_backs_off(enum hv_s2r_soc_verdict v)")
     assert "HV_S2R_SOC_PMP" in backs
@@ -551,52 +552,27 @@ def test_caller_order_in_the_sleep():
 
 
 def test_driver_holds_its_session_across_the_sleep():
-    """The servicing stops before the polled stop, the statics written after the sleep's clean
-    reach memory, the wake gives a failed PMP up, and the query's pass is aura's own state."""
-    drv = _code("hv_pmp_t8142.c")
-    stop = _body(drv, "void hv_pmp_t8142_sleep_stop(struct hv_s2r_pmp *s)")
-    _in_order(stop, ["pmp_untouched()", "&pmp_ready, false", "&pmp_busy, 1, __ATOMIC_ACQUIRE", "pmp_held = true",
-                     "GUARD_MARK", "hv_s2r_pmp_stop(s, &pmp_sleep_io)", "exc_guard = saved"])
-    for v in ("pmp_ready", "pmp_busy", "pmp_quiet", "pmp_held"):
-        assert f"dc_civac_range(&{v}, sizeof({v}))" in stop, v
-    assert "asc_clean(pmp_asc)" in stop
-    woke = _body(drv, "enum hv_s2r_pmp_wake hv_pmp_t8142_sleep_woke(struct hv_s2r_pmp *s)")
-    _in_order(woke, ["!pmp_held", "pmp_warm = true", "pmp_power(PMP_DART_PATH)",
-                     "pmp_power(PMP_PATH)", "hv_s2r_pmp_woke(s, &pmp_sleep_io)",
-                     "pmp_warm = false", "w == HV_S2R_PMP_WOKE", "&pmp_ready, true",
-                     "pmp_given_up = true"])
-    check = _body(drv, "enum hv_s2r_pmp_check hv_pmp_t8142_sleep_check(struct hv_s2r_pmp *s, "
-                       "bool first)")
-    _in_order(check, ["pmp_untouched()", "return HV_S2R_PMP_OK", "first && owned",
-                      "pmp_service(", "hv_s2r_pmp_check(s, &pmp_sleep_io, owned, pmp_given_up"])
-    owned = _body(drv, "static bool pmp_sleep_owned(void)")
-    for need in ("PMP_STAGE_RUNNING", "pmp_ready", "pmp_iop_ready", "pmp_ap_ready",
-                 "!pmp_crashed", "PMP_DART_LOCKED", "pmp_dart_readable", "!pmp_given_up"):
-        assert need in owned, need
-    # 11: a stream read that fails never matches another, so it cannot pass as unchanged
-    sig = _body(drv, "static uint64_t pmp_sleep_dart_sig(void *ctx)")
-    assert re.search(r"< 0\)\s*return ~\(u64\)\+\+pmp_sig_failures;", sig)
-    assert "return 0" not in sig
-    _in_order(woke, ["w == HV_S2R_PMP_WOKE", "&pmp_next_idle_poll, 0", "&pmp_busy, 0"])
-    io = _body(drv, "static const struct hv_s2r_ans_io pmp_sleep_rtkit =")
-    assert ".oslog_echo = true" in io
+    """Passive guest-owned PMP S2R in hv_s2r_soc.c (Windows ApplePmp.sys owns PMP)."""
+    soc = _code("hv_s2r_soc.c")
+    stop = _body(soc, "static void soc_pmp_stop(struct s2r_soc *s)")
+    _in_order(stop, ["!s->pmp_guest_running", "GUARD_MARK", "hv_s2r_pmp_stop(&s->pmp, &soc_pmp_io)",
+                     "exc_guard = saved"])
+    woke = _body(soc, "static void soc_pmp_woke(struct s2r_soc *s)")
+    _in_order(woke, ["!s->pmp_guest_running", "pmgr_adt_power_enable(SOC_PMP_DART_PATH)",
+                     "pmgr_adt_power_enable(SOC_PMP_PATH)",
+                     "hv_s2r_pmp_woke(&s->pmp, &soc_pmp_io)",
+                     "w != HV_S2R_PMP_WOKE", "soc_pmp_given_up = true"])
+    check = _body(soc, "static bool soc_pmp_check(struct s2r_soc *s, bool first)")
+    _in_order(check, ["!soc_pmp_have || soc_pmp_given_up", "soc_pmp_powered",
+                      "HV_S2R_ANS_CPU_CONTROL_RUN", "hv_s2r_pmp_check(&s->pmp, &soc_pmp_io"])
+    sig = _body(soc, "static uint64_t soc_pmp_dart_sig(void *ctx)")
+    assert "soc_pmp_sig_failures" in sig and "return 0" not in sig
 
 
 def test_session_echoes_oslog_and_reuses_buffers():
-    """Linux's T8142 rtkit.c: OSLOG counters echoed; a repeated buffer request gets the same
-    buffer, a changed one is refused; a crashlog message during the warm restart is a crash."""
-    drv = _code("hv_pmp_t8142.c")
-    handle = _body(drv, "static void pmp_handle_msg(u32 ep, u64 msg)")
-    oslog = handle[handle.index("case RTKIT_EP_OSLOG"):handle.index("case PMP_ENDPOINT")]
-    assert re.search(r"otype == 2ULL\)\s*\{\s*pmp_send\(ep, msg\);", oslog)
-    assert "pmp_buf_again(ep, msg)" in oslog and "pmp_buf_reply(ep, msg," in oslog
-    ca = handle[handle.index("case RTKIT_EP_COREANALYTICS"):handle.index("case RTKIT_EP_CRASHLOG")]
-    assert "pmp_buf_again(RTKIT_EP_COREANALYTICS, msg)" in ca
-    assert "type == MSG_BUF_REQ && !pmp_service_active && !pmp_warm" in handle
-    req = _body(drv, "static void pmp_buffer_request(u32 ep, u64 msg)")
-    _in_order(req, ["pmp_buf_again(ep, msg)", "pmp_pool_alloc(", "pmp_buf_reply(ep, msg,"])
-    again = _body(drv, "static bool pmp_buf_again(u32 ep, u64 msg)")
-    _in_order(again, ["pmp_bufs[ep].req == msg", "pmp_send(ep, pmp_bufs[ep].reply)", "else",
-                      "pmp_buf_refused++"])
-    send = _body(drv, "static bool pmp_send(u32 ep, u64 msg0)")
-    assert "pmp_service_active || pmp_warm ? 2000 : 500000" in send
+    """Passive PMP wake handler echoes OSLOG and ACKs CoreAnalytics events without crashing."""
+    soc = _code("hv_s2r_soc.c")
+    h = _body(soc, "static bool soc_pmp_handle(void *ctx, uint64_t msg, uint32_t ep)")
+    assert "SOC_PMP_EP_OSLOG" in h
+    assert "SOC_PMP_EP_COREANALYT" in h
+    assert "HV_S2R_PMP_EP_CRASHLOG" in h

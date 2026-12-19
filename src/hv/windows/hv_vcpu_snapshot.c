@@ -9,6 +9,7 @@
 #include "cpu_regs.h"
 #include "hv.h"
 #include "hv_nv2.h"
+#include "hv_platform.h"
 #include "string.h"
 #include "utils.h"
 
@@ -37,7 +38,7 @@ static void snap_read_ids(struct hv_vcpu_ids *id)
     id->cptr_el2 = mrs(SYS_CPTR_EL2);
     /* As everywhere else in the carrier: the gate is only used on unlocked parts. */
     id->vm_tmr = cpu_features->apple_sysregs_unlocked;
-    id->cnt_rdir = cpu_features->counter_redirect;
+    id->cnt_rdir = cpu_features->counter_redirect || hv_soc_caps_get()->disable_counter_redirect;
 }
 
 /* A register name takes its number at compile time, so each pair has its own case. */

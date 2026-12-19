@@ -22,7 +22,7 @@
 #include "hv_borealis_j804.h"
 #include "hv_sdxc_j804.h"
 #include "hv_pmp_j804.h"
-#include "hv_pmp_t8142.h"
+#include "hv_sleep.h"
 #include "hv_cppc.h"
 #include "hv_cppc_t8142.h"
 #include "hv_logstrip.h"
@@ -583,12 +583,11 @@ static int hv_windows_exit_once;
 bool hv_guest_nvme_reset_close(void)
 {
     /*
-     * Before guest entry the guest has written nothing: an early carrier failure resets.  A
-     * T8142 guest drives ANS itself, but only a winhib=1 boot asks for the shutdown:
-     * hibernation ends in SYSTEM_OFF right after the image is written, and that image must reach
-     * the media.
+     * Before guest entry the guest has written nothing: an early carrier failure resets.  Any
+     * T8142 guest (or non-T8152 winhib=1 guest) drives ANS itself, and leaving CC.EN=1 across
+     * reset wedges ANS on the next boot (Linux apple_nvme_panic_notify).
      */
-    bool owns = chip_id == T8142 && hv_windows_hib_requested;
+    bool owns = chip_id == T8142 || (chip_id != T8152 && hv_windows_hib_requested);
     if (!owns || !hv_windows_entered)
         return true;
     return nvme_guest_controller_shutdown();
@@ -1694,6 +1693,8 @@ static void hv_t8103_prepare_board(bool standalone)
 
 static void hv_windows_standalone_power_off(void)
 {
+    if (hv_sleep_is_prepared())
+        hv_sleep_ctl(HV_SLEEP_CTL_RESUME);
     /* PSCI SYSTEM_OFF: power off like Linux macsmc-reboot (MBSE = offw, PMU shutdown flag,
      * then MBSE = off1). Fall back to clearing the PMU flag and rebooting if SMC declines. */
     wdt_arm_backstop(HV_WINDOWS_RESTART_NVME_S);
@@ -1749,38 +1750,33 @@ static void hv_windows_standalone_power_off(void)
  * that drives ANS itself (winhib=1): MBSE = phra waits for its controller's shutdown. Without it,
  * flush_and_reboot() parks with the same warning as before, until the backstop resets the Mac.
  */
-static void hv_windows_standalone_restart(void)
+static void hv_windows_standalone_prepare_restart(void)
 {
-    int armed = wdt_arm_backstop(HV_WINDOWS_RESTART_BACKSTOP_S);
+    if (hv_sleep_is_prepared())
+        hv_sleep_ctl(HV_SLEEP_CTL_RESUME);
+    /* Arm a 90 s backstop across NVMe shutdown, then tighten to 20 s for SMC/WDT.
+     * Clear any lingering PMU shutdown flag, close NVMe, notify SMC (MBSE = rest),
+     * detach SMC (keep it awake), and let WD2 reset cleanly (Linux macsmc-reboot
+     * demoted MBSE = phra below apple_wdt because phra can intermittently wedge off). */
+    int armed = wdt_arm_backstop(HV_WINDOWS_RESTART_NVME_S);
     reboot_set_guest_restart();
     pmu_set_win_note(PMU_WIN_RESET);
     printf("\nHV: STANDALONE SYSTEM_RESET (watchdog %s)\n",
            armed > 0 ? "armed" : armed == 0 ? "armed, not read back" : "not available");
 
     pmu_prepare_shutdown(false);
-    smc_dev_t *smc = smc_init_adopt_timed(2 * USEC_PER_SEC);
-    if (!smc)
-        printf("HV: standalone restart: SMC unavailable\n");
-    else if (smc_write_u32(smc, SMC_KEY_MBSE, SMC_MBSE_REST))
-        printf("HV: standalone restart: MBSE = rest failed\n");
-
-    /* A guest that drives ANS itself (winhib=1): no MBSE = phra before its controller's CC.SHN. */
-    wdt_arm_backstop(HV_WINDOWS_RESTART_NVME_S);
-    bool guest_nvme_down = hv_guest_nvme_reset_close();
     bool own_nvme_down = hv_ahci_nvme_reset_close();
+    bool guest_nvme_down = hv_guest_nvme_reset_close();
     bool nvme_down = own_nvme_down && guest_nvme_down;
-    pmu_set_win_note(nvme_down ? PMU_WIN_NVME_CLOSED : PMU_WIN_NVME_OPEN);
-    /* flush_and_reboot() retries a failed NVMe close once more. */
     wdt_arm_backstop(nvme_down ? HV_WINDOWS_RESTART_BACKSTOP_S : HV_WINDOWS_RESTART_NVME_S);
+    pmu_set_win_note(nvme_down ? PMU_WIN_NVME_CLOSED : PMU_WIN_NVME_OPEN);
 
-    if (smc) {
-        if (nvme_down) {
-            pmu_set_win_note(PMU_WIN_PHRA);
-            if (smc_write_u32(smc, SMC_KEY_MBSE, SMC_MBSE_PHRA))
-                printf("HV: standalone restart: MBSE = phra failed\n");
-            else
-                mdelay(1000);
-        }
+    smc_dev_t *smc = smc_init_adopt_timed(2 * USEC_PER_SEC);
+    if (!smc) {
+        printf("HV: standalone restart: SMC unavailable\n");
+    } else {
+        if (smc_write_u32(smc, SMC_KEY_MBSE, SMC_MBSE_REST))
+            printf("HV: standalone restart: MBSE = rest failed\n");
         smc_detach(smc);
     }
     pmu_set_win_note(PMU_WIN_WDT);
@@ -1789,11 +1785,11 @@ static void hv_windows_standalone_restart(void)
 /* PSCI SYSTEM_RESET (2) restarts, SYSTEM_OFF (1) powers off (restarting if that fails). */
 static void __attribute__((noreturn)) hv_windows_standalone_end(int status)
 {
-    if (status == 2) {
 #ifdef ESP_STAGE2
-        hv_logstrip_clean_exit();
+    hv_logstrip_clean_exit();
 #endif
-        hv_windows_standalone_restart();
+    if (status == 2) {
+        hv_windows_standalone_prepare_restart();
     } else {
         printf("\nHV: STANDALONE SYSTEM_OFF\n");
         hv_windows_standalone_power_off();
@@ -2110,45 +2106,11 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
 #endif
 
     /*
-     * T8142 PMP (hv_pmp_t8142.c): start the Power Management Processor at EL2 before guest RAM
-     * is placed (its 8 MiB pool comes from Aura's heap) and fence its ASC/mailbox, SRAM, and
-     * DART from the guest. Required by AppleIsp (camera + MLVNR) on T8142.
+     * Windows owns PMP via ApplePmp.sys (ACPI\AURAPMP0 published by Mu AuraPmpPublisher).
+     * Leave PMP unbooted and unfenced at EL2; hv_s2r_soc.c passively discovers its ADT windows
+     * so winsleep=5 can stop and warm-restart a running guest PMP across SoC S2R.
      */
-    if (chip_id == T8142) {
-        int pmp_rc = hv_pmp_t8142_prepare();
-        printf("HV: standalone T8142 PMP %s (rc=%d)\n",
-               hv_pmp_t8142_running() ? "running at EL2" : "NOT running", pmp_rc);
-        static const struct {
-            const char *path;
-            int idx;
-        } pmp_fences[] = {
-            {"/arm-io/pmp", 0},
-            {"/arm-io/dart-pmp", 0},
-        };
-        for (size_t i = 0; i < ARRAY_SIZE(pmp_fences); i++) {
-            int trace[8];
-            u64 addr = 0, size = 0;
-            if (adt_path_offset_trace(adt, pmp_fences[i].path, trace) >= 0 &&
-                adt_get_reg(adt, trace, "reg", pmp_fences[i].idx, &addr, &size) == 0 && size) {
-                u64 start = ALIGN_DOWN(addr, SZ_16K);
-                u64 end = ALIGN_UP(addr + size, SZ_16K);
-                printf("HV: standalone fence-unmap %s reg[%d] 0x%lx..0x%lx\n",
-                       pmp_fences[i].path, pmp_fences[i].idx, start, end);
-                hv_unmap(start, end - start);
-            }
-        }
-        /* The SRAM is the region the ADT's iop-pmp-nub names (region-base/region-size). */
-        u64 sram = 0, sram_size = 0;
-        if (hv_pmp_t8142_sram(&sram, &sram_size)) {
-            u64 start = ALIGN_DOWN(sram, SZ_16K);
-            u64 end = ALIGN_UP(sram + sram_size, SZ_16K);
-            printf("HV: standalone fence-unmap PMP SRAM 0x%lx..0x%lx\n", start, end);
-            hv_unmap(start, end - start);
-        } else {
-            printf("HV: standalone T8142 PMP SRAM not named by the ADT; not fenced\n");
-        }
-        hv_standalone_serror_check("PMP");
-    }
+    hv_sleep_init();
 
 
     /*
@@ -2172,8 +2134,10 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
     hv_windows_hib_active = false;
     u64 hib_dt_base = 0;
     size_t adt_cap = ALIGN_UP(cur_boot_args.devtree_size + SZ_16K, SZ_16K);
-    if (chip_id == T8142 && hv_windows_hib_requested) {
-        u64 hib_base = ALIGN_UP(cur_boot_args.phys_base + HV_WINDOWS_HIB_GUEST_OFFSET, 32UL << 20);
+    if (chip_id != T8152 && hv_windows_hib_requested) {
+        /* Anchor on invariant hardware ram_base (immune to iBoot phys_base slide). */
+        u64 anchor = ram_base ? ram_base : cur_boot_args.phys_base;
+        u64 hib_base = ALIGN_UP(anchor + HV_WINDOWS_HIB_GUEST_OFFSET, 32UL << 20);
         u64 slot = hib_base - HV_WINDOWS_HIB_DT_SLOT;
         if (guest_phys_base <= slot && cur_boot_args.devtree_size + SZ_16K <= HV_WINDOWS_HIB_DT_SLOT &&
             hib_base < mem_top) {
@@ -2183,11 +2147,11 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
             adt_cap = HV_WINDOWS_HIB_DT_SLOT;
             hv_windows_hib_active = true;
         } else {
-            printf("HV: winhib: withdrawn (heap 0x%lx, slot 0x%lx, adt 0x%x, mem_top 0x%lx)\n",
+            printf("HV: winhib: hibernation withdrawn (heap 0x%lx, slot 0x%lx, adt 0x%x, mem_top 0x%lx)\n",
                    guest_phys_base, slot, cur_boot_args.devtree_size, mem_top);
         }
         printf("HV: winhib: %s, guest RAM [0x%lx, 0x%lx), RAM [0x%lx, +0x%lx)\n",
-               hv_windows_hib_active ? "active" : "inactive", guest_phys_base, mem_top,
+               hv_windows_hib_active ? "fixed" : "withdrawn", guest_phys_base, mem_top,
                cur_boot_args.phys_base, cur_boot_args.mem_size);
     }
     size_t guest_adt_size = cur_boot_args.devtree_size;
@@ -2257,12 +2221,6 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
     if (n1_ok && !hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
                                                "aura,windows-n1-v1", n1_desc, sizeof(n1_desc)))
         printf("HV: standalone failed to insert /chosen/aura,windows-n1-v1; no N1\n");
-    if (hv_pmp_t8142_running()) {
-        u32 pmp_one = 1;
-        if (!hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
-                                          "aura,windows-pmp-v1", &pmp_one, sizeof(pmp_one)))
-            printf("HV: standalone failed to insert /chosen/aura,windows-pmp-v1\n");
-    }
     if (chip_id == T8142) {
         /*
          * Mu's AURA8142 gets the CPU frequency controllers only for exactly u32 1, written when
@@ -2770,7 +2728,12 @@ static int hv_start_session(void *entry, u64 regs[4])
     }
     /* Once, drained or not; see docs/windows-tlbi-trap-count.md. */
     hv_report_tlbi_traps();
-    int status = result ? result : __atomic_load_n(&hv_windows_exit_reason, __ATOMIC_ACQUIRE);
+    int exit_reason = __atomic_load_n(&hv_windows_exit_reason, __ATOMIC_ACQUIRE);
+    /* Standalone SYSTEM_OFF (1) / SYSTEM_RESET (2) must not be clobbered to -1 by a late
+     * secondary CPU join or MTP stop timeout. */
+    int status = (standalone_mu_active && (exit_reason == 1 || exit_reason == 2))
+                     ? exit_reason
+                     : (result ? result : exit_reason);
     hv_fatal_armed = false;
     hv_ahci_guest_exited(status);
     hv_input_guest_exited(status);
@@ -3048,16 +3011,28 @@ void hv_windows_system_exit(bool reset)
         hv_exit_guest();
     }
     /* First of all: an exit that stops while the guest CPUs are collected is not a guest that
-     * never asked for one. */
+     * never asked for one. Disarm S2R/standby immediately so no idle core starts a sleep. */
+    hv_s2r_soc_disarm();
+    if (hv_sleep_is_prepared())
+        hv_sleep_ctl(HV_SLEEP_CTL_RESUME);
     if (standalone_mu_active)
         pmu_set_win_note(reset ? PMU_WIN_RESET_CALL : PMU_WIN_OFF_CALL);
     /*
-     * Standalone boot under virtual EL2: draining the guest CPUs first can hang (Hyper-V parks
-     * its cores where they never enter EL2 again), and nobody is waiting in a proxy. Windows has
-     * stopped by now; restart or power off from here, as SYSTEM_OFF/RESET at the end of a
-     * session would.
+     * Standalone boot under virtual EL2: draining the guest CPUs can hang if Hyper-V parked
+     * cores in WFI where they never re-enter EL2, so give them a bounded 500 ms nudge then
+     * restart or power off directly.
      */
     if (standalone_mu_active && hv_windows_nested_el2_enabled()) {
+        hv_windows_request_exit(reset ? 2 : 1);
+        __atomic_and_fetch(&hv_cpus_in_guest, ~BIT(smp_id()), __ATOMIC_ACQ_REL);
+        for (int i = 0; i < MAX_CPUS; i++) {
+            if (i != smp_id() && hv_started_cpus[i])
+                hv_kick_cpu(i);
+        }
+        u64 deadline = timeout_calculate(500000);
+        while ((__atomic_load_n(&hv_cpus_in_guest, __ATOMIC_ACQUIRE) & ~BIT(smp_id())) &&
+               !timeout_expired(deadline))
+            udelay(1000);
         hv_wdt_stop();
         hv_windows_standalone_end(reset ? 2 : 1);
     }
@@ -3711,8 +3686,6 @@ void hv_tick(struct exc_info *ctx)
     hv_input_poll();
     hv_power_poll();
     hv_pmp_j804_poll();
-    hv_pmp_t8142_poll();
-    hv_pmp_t8142_report();
     hv_fatal_stage(HV_FATAL_STAGE_DONE);
     if (hv_host_timer_uses_cnthp())
         hv_tick_deadline_complete(state, hv_host_counter());

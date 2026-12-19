@@ -10,7 +10,6 @@
 #include "ctxr_exec.h"
 #include "hv.h"
 #include "hv_platform.h"
-#include "hv_pmp_t8142.h"
 #include "hv_s2r_soc.h"
 #include "mtp_handoff.h"
 #include "pcie.h"
@@ -170,7 +169,7 @@ struct hv_soc_sleep_answer hv_soc_sleep_query(void)
         s.in_guest = __atomic_load_n(&hv_cpus_in_guest, __ATOMIC_ACQUIRE);
         s.idle_at_el2 = __atomic_load_n(&hv_cpus_idle_el2, __ATOMIC_ACQUIRE);
         s.el2_user = hv_windows_mtp_holds_soc() || hv_fb_shadow_running();
-        if (hv_pmp_t8142_sleep_stops())
+        if (hv_s2r_soc_pmp_ready())
             s.aura_stops |= BIT(HV_SOC_SLEEP_COPROC_PMP); /* 13 */
         if (s.guest_allowed) { /* 14 */
             unsigned int ports = hv_s2r_soc_dispext_ports();
@@ -245,7 +244,7 @@ void hv_soc_sleep_sample(void)
         return;
 
     int standby = hv_standby_ctl(HV_STANDBY_CTL_QUERY) & 1;
-    u64 now = mrs(CNTPCT_EL0);
+    u64 now = hv_host_counter();
     u64 next = __atomic_load_n(&hv_soc_sleep_next, __ATOMIC_RELAXED);
 
     if (standby)
