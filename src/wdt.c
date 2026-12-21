@@ -84,11 +84,10 @@ static u32 wdt_arm_wd2(u64 primary, u64 reconfig, u32 ticks)
     write32(primary + WDT_WD2_BARK, ticks);
     write32(primary + WDT_WD2_CTL, WDT_CTL_IRQ_STATUS);
     sysop("dsb sy");
-    /* Match Linux apple_wdt: replace low byte with NO_AWL | WD2 (clears HALT bit 0). */
-    write32(reconfig, (r3 & ~WDT_RECONFIG_LOW) | WDT_RECONFIG_NO_AWL | WDT_RECONFIG_WD2);
-    (void)read32(reconfig);
+    write32(reconfig, (r3 & ~WDT_RECONFIG_MASK) | WDT_RECONFIG_WD2);
     sysop("dsb sy");
     write32(primary + WDT_WD2_CTL, WDT_CTL_IRQ_EN);
+    write32(primary + WDT_WD2_COUNT, 0);
     sysop("dsb sy");
     return r3;
 }

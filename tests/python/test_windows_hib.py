@@ -60,8 +60,16 @@ def test_h1_fixed_guest_ram_base_only_moves_up():
     fn = standalone()
     block = section(fn, "if (chip_id != T8152 && hv_windows_hib_requested) {", "size_t guest_adt_size")
     assert "HV_WINDOWS_HIB_GUEST_OFFSET" in block
-    assert "guest_phys_base <= slot" in block and "guest_phys_base = hib_base;" in block
+    assert "HV_WINDOWS_HIB_FB_SLOT" in block
+    assert "guest_phys_base <= fb_slot" in block and "guest_phys_base = hib_base;" in block
     assert "hibernation withdrawn" in block
+    # BGRA shadow must always be identity-mapped (IPA == PA) so hardware IOMMUs
+    # like dart-disp0 DMA the exact physical shadow pages.
+    fb = no_comments((REPO / "src/hv/windows/hv_fb_shadow.c").read_text())
+    fb_init = section(fb, "bool hv_fb_init(struct boot_args *gba)", "\n}\n")
+    assert "hv_windows_hib_fb_slot(" in fb_init
+    assert "hv_map_hw((u64)hv_fb_shadow, (u64)hv_fb_shadow, size)" in fb_init
+    assert "gba->video.base = (u64)hv_fb_shadow;" in fb_init
     # After the heap-based placement, before anything is laid out in the window.
     assert fn.index("heapblock_high_water() + (64UL << 20)") < fn.index(block)
     assert fn.index(block) < fn.index("u64 cursor = guest_phys_base")

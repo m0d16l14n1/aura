@@ -48,6 +48,7 @@ bool hv_windows_soft_gic_trapall_enabled(void);
 bool hv_windows_can_prepare_device(void);
 /* The guest session has started (hv_start passed its readiness check); stays set after. */
 bool hv_windows_hib_enabled(void);
+bool hv_windows_hib_fb_slot(u64 *base, u64 *size);
 bool hv_fb_shadow_running(void);
 bool hv_windows_guest_entered(void);
 /*

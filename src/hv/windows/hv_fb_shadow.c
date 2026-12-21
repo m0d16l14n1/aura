@@ -351,7 +351,15 @@ bool hv_fb_init(struct boot_args *gba)
     }
 
     u64 size = ALIGN_UP((u64)gba->video.stride * gba->video.height, SZ_16K);
-    hv_fb_shadow = memalign(SZ_16K, size);
+    u64 fixed_fb = 0, fixed_fb_size = 0;
+    if (hv_windows_hib_fb_slot(&fixed_fb, &fixed_fb_size) && size <= fixed_fb_size) {
+        /* Boot-invariant real DRAM slot below hib_dt_base: identity-mapped (IPA == PA)
+         * so both Windows S4 resume and hardware IOMMUs (dart-disp0) see the exact
+         * physical DRAM pages. */
+        hv_fb_shadow = (u32 *)fixed_fb;
+    } else {
+        hv_fb_shadow = memalign(SZ_16K, size);
+    }
     if (!hv_fb_shadow) {
         printf("HV: cannot allocate BGRA shadow\n");
         return false;
@@ -360,11 +368,8 @@ bool hv_fb_init(struct boot_args *gba)
     sysop("dsb sy");
     mmu_add_mapping((u64)hv_fb_shadow, (u64)hv_fb_shadow, size, MAIR_IDX_NORMAL_NC, PERM_RW);
     memset(hv_fb_shadow, 0, size);
-    /* Under winhib=1, map the BGRA shadow at a boot-invariant Stage-2 IPA so Windows'
-     * GOP framebuffer address does not shift across cold boots when iBoot slides phys_base. */
-    u64 shadow_ipa = hv_windows_hib_enabled() ? 0xF90000000ULL : (u64)hv_fb_shadow;
-    if (hv_t8152_allow(shadow_ipa, (u64)hv_fb_shadow, size, false, "BGRA shadow") < 0 ||
-        hv_map_hw(shadow_ipa, (u64)hv_fb_shadow, size) < 0) {
+    if (hv_t8152_allow((u64)hv_fb_shadow, (u64)hv_fb_shadow, size, false, "BGRA shadow") < 0 ||
+        hv_map_hw((u64)hv_fb_shadow, (u64)hv_fb_shadow, size) < 0) {
         printf("HV: cannot map BGRA shadow; guest entry refused\n");
         /* Keep the allocation reserved: its host mapping is now non-cacheable. */
         hv_fb_shadow = NULL;
@@ -385,15 +390,15 @@ bool hv_fb_init(struct boot_args *gba)
         return false;
     }
     hv_fb_epoch = hv_host_counter();
-    gba->video.base = shadow_ipa;
+    gba->video.base = (u64)hv_fb_shadow;
     gba->video.depth = (gba->video.depth & ~0xffUL) | 32;
     fb_capture_set_shadow((u64)hv_fb_shadow, gba->video.width, gba->video.height,
                           gba->video.stride);
     /* G6-S: the flip path's panel (a no-op unless the scanout service is attached). */
     hv_scanout_set_panel((u64)hv_fb_shadow, hv_fb_scanout, gba->video.width, gba->video.height,
                          gba->video.stride);
-    printf("HV: BGRA shadow %p (IPA 0x%lx) -> X2R10G10B10 scanout %p (%ux%u), read %s\n",
-           hv_fb_shadow, shadow_ipa, hv_fb_scanout, hv_fb_stride_px, hv_fb_height,
+    printf("HV: BGRA shadow %p -> X2R10G10B10 scanout %p (%ux%u), read %s\n", hv_fb_shadow,
+           hv_fb_scanout, hv_fb_stride_px, hv_fb_height,
            hv_fb_source_cached ? "write-back alias" : "non-cacheable");
     return true;
 }

@@ -576,9 +576,25 @@ bool hv_windows_guest_entered(void)
     return hv_windows_entered;
 }
 
+#define HV_WINDOWS_HIB_GUEST_OFFSET      (512UL << 20)
+#define HV_WINDOWS_HIB_DT_SLOT           (2UL << 20)
+#define HV_WINDOWS_HIB_FB_SLOT           (32UL << 20)
+
 static bool hv_windows_hib_requested;
 static bool hv_windows_hib_active;
+static u64 hv_windows_hib_fb_addr;
 static int hv_windows_exit_once;
+
+bool hv_windows_hib_fb_slot(u64 *base, u64 *size)
+{
+    if (!hv_windows_hib_active || !hv_windows_hib_fb_addr)
+        return false;
+    if (base)
+        *base = hv_windows_hib_fb_addr;
+    if (size)
+        *size = HV_WINDOWS_HIB_FB_SLOT;
+    return true;
+}
 
 bool hv_guest_nvme_reset_close(void)
 {
@@ -1843,8 +1859,6 @@ static void hv_standalone_serror_check(const char *after)
  */
 #define HV_WINDOWS_HIBER_WRITE_PROPERTY  "aura,windows-hiber-write-v1"
 #define HV_WINDOWS_HIBER_LAYOUT_PROPERTY "aura,windows-hiber-layout-v1"
-#define HV_WINDOWS_HIB_GUEST_OFFSET      (512UL << 20)
-#define HV_WINDOWS_HIB_DT_SLOT           (2UL << 20)
 
 void hv_windows_set_hib(bool on)
 {
@@ -2132,27 +2146,34 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
     }
     guest_phys_base = ALIGN_UP(guest_phys_base, 16UL << 20);
     hv_windows_hib_active = false;
+    hv_windows_hib_fb_addr = 0;
     u64 hib_dt_base = 0;
     size_t adt_cap = ALIGN_UP(cur_boot_args.devtree_size + SZ_16K, SZ_16K);
     if (chip_id != T8152 && hv_windows_hib_requested) {
-        /* Anchor on invariant hardware ram_base (immune to iBoot phys_base slide). */
+        /* Anchor on invariant hardware ram_base (immune to iBoot phys_base slide).
+         * Reserve a 32 MiB identity-mapped BGRA framebuffer shadow slot directly
+         * below the 2 MiB ADT slot so gba->video.base is both boot-invariant for
+         * S4 hibernation and a real physical DRAM address for dart-disp0 DMA. */
         u64 anchor = ram_base ? ram_base : cur_boot_args.phys_base;
         u64 hib_base = ALIGN_UP(anchor + HV_WINDOWS_HIB_GUEST_OFFSET, 32UL << 20);
         u64 slot = hib_base - HV_WINDOWS_HIB_DT_SLOT;
-        if (guest_phys_base <= slot && cur_boot_args.devtree_size + SZ_16K <= HV_WINDOWS_HIB_DT_SLOT &&
+        u64 fb_slot = slot - HV_WINDOWS_HIB_FB_SLOT;
+        if (guest_phys_base <= fb_slot && fb_slot >= cur_boot_args.phys_base &&
+            cur_boot_args.devtree_size + SZ_16K <= HV_WINDOWS_HIB_DT_SLOT &&
             hib_base < mem_top) {
             guest_phys_base = hib_base;
             hib_dt_base = slot;
+            hv_windows_hib_fb_addr = fb_slot;
             /* Fixed 2 MiB ADT cap keeps mu_base/guest_ba/top_of_kernel_data invariant across boots. */
             adt_cap = HV_WINDOWS_HIB_DT_SLOT;
             hv_windows_hib_active = true;
         } else {
-            printf("HV: winhib: hibernation withdrawn (heap 0x%lx, slot 0x%lx, adt 0x%x, mem_top 0x%lx)\n",
-                   guest_phys_base, slot, cur_boot_args.devtree_size, mem_top);
+            printf("HV: winhib: hibernation withdrawn (heap 0x%lx, fb_slot 0x%lx, slot 0x%lx, adt 0x%x, mem_top 0x%lx)\n",
+                   guest_phys_base, fb_slot, slot, cur_boot_args.devtree_size, mem_top);
         }
-        printf("HV: winhib: %s, guest RAM [0x%lx, 0x%lx), RAM [0x%lx, +0x%lx)\n",
+        printf("HV: winhib: %s, guest RAM [0x%lx, 0x%lx), fb_slot 0x%lx, RAM [0x%lx, +0x%lx)\n",
                hv_windows_hib_active ? "fixed" : "withdrawn", guest_phys_base, mem_top,
-               cur_boot_args.phys_base, cur_boot_args.mem_size);
+               hv_windows_hib_fb_addr, cur_boot_args.phys_base, cur_boot_args.mem_size);
     }
     size_t guest_adt_size = cur_boot_args.devtree_size;
     u64 cursor = guest_phys_base + (16UL << 20);
@@ -2211,6 +2232,7 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
                        hib_dt_base);
             } else {
                 hv_windows_hib_active = false;
+                hv_windows_hib_fb_addr = 0;
                 printf("HV: winhib: failed to insert /chosen properties; withdrawn\n");
             }
         }
