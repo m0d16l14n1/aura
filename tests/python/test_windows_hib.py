@@ -56,12 +56,11 @@ def test_winhib_is_an_esp_stage2_windows_var_that_accepts_only_one():
 
 def test_h1_fixed_guest_ram_base_only_moves_up():
     hv = HV.read_text()
-    assert "#define HV_WINDOWS_HIB_GUEST_OFFSET" in hv
     fn = standalone()
     block = section(fn, "if (chip_id != T8152 && hv_windows_hib_requested) {", "size_t guest_adt_size")
-    assert "HV_WINDOWS_HIB_GUEST_OFFSET" in block
-    assert "HV_WINDOWS_HIB_FB_SLOT" in block
-    assert "guest_phys_base <= fb_slot" in block and "guest_phys_base = hib_base;" in block
+    # The addresses themselves: test_windows_hib_layout.py.
+    assert "hv_hib_layout(" in block
+    assert "heap_end <= l.heap_limit" in block and "guest_phys_base = l.guest_base;" in block
     assert "hibernation withdrawn" in block
     # BGRA shadow must always be identity-mapped (IPA == PA) so hardware IOMMUs
     # like dart-disp0 DMA the exact physical shadow pages.

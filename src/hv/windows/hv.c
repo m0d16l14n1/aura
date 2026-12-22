@@ -19,6 +19,7 @@
 #include "hv_ahci_nvme.h"
 #include "hv_ctxr.h"
 #include "hv_exit_record.h"
+#include "hv_hib_layout.h"
 #include "hv_fatal.h"
 #include "hv_audio_j813.h"
 #include "hv_borealis_j804.h"
@@ -581,10 +582,6 @@ bool hv_windows_guest_entered(void)
 {
     return hv_windows_entered;
 }
-
-#define HV_WINDOWS_HIB_GUEST_OFFSET      (512UL << 20)
-#define HV_WINDOWS_HIB_DT_SLOT           (2UL << 20)
-#define HV_WINDOWS_HIB_FB_SLOT           (32UL << 20)
 
 static bool hv_windows_hib_requested;
 static bool hv_windows_hib_active;
@@ -2370,6 +2367,7 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
      */
     u64 mem_top = cur_boot_args.phys_base + cur_boot_args.mem_size;
     u64 guest_phys_base = heapblock_high_water() + (64UL << 20);
+    u64 heap_end = guest_phys_base; /* with the reserve for what is still to be allocated */
     if (flags & HV_WINDOWS_MTP) {
         /* The MTP staging pages stay out of Aura's heap and out of guest RAM. */
         if (heapblock_high_water() > mtp_stage) {
@@ -2386,26 +2384,24 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
     u64 hib_dt_base = 0;
     size_t adt_cap = ALIGN_UP(cur_boot_args.devtree_size + SZ_16K, SZ_16K);
     if (chip_id != T8152 && hv_windows_hib_requested) {
-        /* Anchor on invariant hardware ram_base (immune to iBoot phys_base slide).
-         * Reserve a 32 MiB identity-mapped BGRA framebuffer shadow slot directly
-         * below the 2 MiB ADT slot so gba->video.base is both boot-invariant for
-         * S4 hibernation and a real physical DRAM address for dart-disp0 DMA. */
-        u64 anchor = ram_base ? ram_base : cur_boot_args.phys_base;
-        u64 hib_base = ALIGN_UP(anchor + HV_WINDOWS_HIB_GUEST_OFFSET, 32UL << 20);
-        u64 slot = hib_base - HV_WINDOWS_HIB_DT_SLOT;
-        u64 fb_slot = slot - HV_WINDOWS_HIB_FB_SLOT;
-        if (guest_phys_base <= fb_slot && fb_slot >= cur_boot_args.phys_base &&
+        /* Anchored on the DRAM base, which iBoot's slide does not move (hv_hib_layout.h). The
+         * framebuffer slot is identity-mapped, so gba->video.base is also a real physical DRAM
+         * address for dart-disp0 DMA. */
+        struct hv_hib_layout l = hv_hib_layout(ram_base ? ram_base : cur_boot_args.phys_base,
+                                               mtp_stage, mtp_stage_size);
+        if (heap_end <= l.heap_limit && l.fb_slot >= cur_boot_args.phys_base &&
             cur_boot_args.devtree_size + SZ_16K <= HV_WINDOWS_HIB_DT_SLOT &&
-            hib_base < mem_top) {
-            guest_phys_base = hib_base;
-            hib_dt_base = slot;
-            hv_windows_hib_fb_addr = fb_slot;
+            l.guest_base < mem_top) {
+            guest_phys_base = l.guest_base;
+            hib_dt_base = l.dt_slot;
+            hv_windows_hib_fb_addr = l.fb_slot;
             /* Fixed 2 MiB ADT cap keeps mu_base/guest_ba/top_of_kernel_data invariant across boots. */
             adt_cap = HV_WINDOWS_HIB_DT_SLOT;
             hv_windows_hib_active = true;
         } else {
-            printf("HV: winhib: hibernation withdrawn (heap 0x%lx, fb_slot 0x%lx, slot 0x%lx, adt 0x%x, mem_top 0x%lx)\n",
-                   guest_phys_base, fb_slot, slot, cur_boot_args.devtree_size, mem_top);
+            printf("HV: winhib: hibernation withdrawn (heap 0x%lx, limit 0x%lx, fb_slot 0x%lx, slot 0x%lx, adt 0x%x, mem_top 0x%lx)\n",
+                   heap_end, l.heap_limit, l.fb_slot, l.dt_slot, cur_boot_args.devtree_size,
+                   mem_top);
         }
         printf("HV: winhib: %s, guest RAM [0x%lx, 0x%lx), fb_slot 0x%lx, RAM [0x%lx, +0x%lx)\n",
                hv_windows_hib_active ? "fixed" : "withdrawn", guest_phys_base, mem_top,
