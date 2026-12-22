@@ -11,10 +11,19 @@ int pmu_read_boot_record(u8 *counts, u8 *error_stage);
  * off1 or a restart. */
 int pmu_prepare_shutdown(bool off);
 /*
- * The last step a Windows session's exit reached, kept in two PMU note bytes that survive a reset
- * and a held power button. Taking it reads and clears it, so a boot that ends before the next
+ * The last step a Windows session's start or exit reached, kept in two PMU note bytes that survive a
+ * reset and a held power button. Taking it reads and clears it, so a boot that ends before the next
  * session cannot report this one again; -1 without such a note.
  */
+#define PMU_WIN_START_STORAGE 0x01 /* set-up: the storage controller's hand-over to Mu */
+#define PMU_WIN_START_BUSES   0x02 /* set-up: PCIe, display and USB released for the guest */
+#define PMU_WIN_START_CPUS    0x03 /* set-up: the other CPUs, Stage 2, the interrupt controller */
+#define PMU_WIN_START_MMIO    0x04 /* set-up: the MMIO map and its hooks */
+#define PMU_WIN_START_TOUCHID 0x05 /* set-up: Touch ID */
+#define PMU_WIN_START_N1      0x06 /* set-up: the N1 Wi-Fi/Bluetooth link */
+#define PMU_WIN_START_AUDIO   0x07 /* set-up: audio */
+#define PMU_WIN_START_LAYOUT  0x08 /* set-up: guest RAM's place, the device tree, Mu's image */
+#define PMU_WIN_START_RAM     0x09 /* set-up: guest RAM mapped, then the guest starts */
 #define PMU_WIN_RUNNING     0x40 /* the guest runs: no SYSTEM_OFF/RESET has reached aura */
 #define PMU_WIN_OFF_CALL    0x41 /* SYSTEM_OFF reached aura, the guest CPUs are being collected */
 #define PMU_WIN_RESET_CALL  0x43 /* SYSTEM_RESET reached aura, the same */

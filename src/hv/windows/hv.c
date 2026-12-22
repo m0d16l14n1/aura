@@ -1039,6 +1039,22 @@ static void hv_trap_smc_chicken(void)
     sysop("isb");
 }
 
+/* Where the session is, for its exit record: a host tick stage, then the exit note's step. */
+static u8 hv_exit_where;
+
+static void hv_exit_step(u8 step)
+{
+    hv_exit_where = step;
+    pmu_set_win_note(step);
+}
+
+/* A standalone start only: a tethered host sees where hv_init() stops. */
+static void hv_start_step(u8 step)
+{
+    if (hv_standalone_mu_active())
+        hv_exit_step(step);
+}
+
 int hv_init(void)
 {
     const struct hv_soc_caps *caps = hv_soc_caps_get();
@@ -1078,6 +1094,7 @@ int hv_init(void)
     if (chip_id == T8142 && nvme_prepare_wake_handoff(hv_windows_while_nvme_live))
         printf("HV: T8142: ANS could not be prepared for Mu's WAKE path; Mu may find no disk\n");
 
+    hv_start_step(PMU_WIN_START_BUSES);
     if (chip_id == T8103)
         hv_t8103_prepare_board(hv_standalone_mu_active());
 
@@ -1126,6 +1143,7 @@ int hv_init(void)
     if (caps->restore_hpm_irqs)
         usb_hpm_restore_irqs(0);
     hv_windows_log_boot_ctxr();
+    hv_start_step(PMU_WIN_START_CPUS);
     if (smp_start_secondaries() < 0)
         return -1;
     if (!hv_windows_check_el2_ctxr()) {
@@ -1710,15 +1728,6 @@ static void hv_t8103_prepare_board(bool standalone)
 #define HV_WINDOWS_RESTART_BACKSTOP_S 20
 #define HV_WINDOWS_RESTART_NVME_S     90
 
-/* Where the session is, for its exit record: a host tick stage, then the exit note's step. */
-static u8 hv_exit_where;
-
-static void hv_exit_step(u8 step)
-{
-    hv_exit_where = step;
-    pmu_set_win_note(step);
-}
-
 static void hv_windows_standalone_power_off(void)
 {
     if (hv_sleep_is_prepared())
@@ -2210,6 +2219,7 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
         return -1;
     }
     hv_standalone_serror_check("hv_init() (USB release, AIC, SMP)");
+    hv_start_step(PMU_WIN_START_MMIO);
 
     /*
      * Identity-map MMIO below DRAM first: hooks and service pages set up on top of it must come
@@ -2312,6 +2322,7 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
 #endif
 
 #ifdef WINDOWS_TOUCHID
+    hv_start_step(PMU_WIN_START_TOUCHID);
     /*
      * Touch ID (hv_sep_j804.c): SEP mailbox and GPIO aliases, the read-only handoff and the
      * dart-sep DMA arena for AppleMesaBio. After the MMIO map (its hooks sit on top of it) and
@@ -2339,6 +2350,7 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
         printf("HV: standalone N1 handoff off (WINDOWS_N1_OFF build)\n");
 #else
     if (chip_id == T8142) {
+        hv_start_step(PMU_WIN_START_N1);
         int n1_rc = hv_windows_n1_acquire(n1_desc, sizeof(n1_desc));
         n1_ok = n1_rc == 0;
         printf("HV: standalone N1 handoff %s (rc=%d)\n", n1_ok ? "acquired" : "skipped", n1_rc);
@@ -2346,6 +2358,7 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
     }
 #endif
 #ifdef WINDOWS_AUDIO
+    hv_start_step(PMU_WIN_START_AUDIO);
     /* J813 AOP audio (hv_audio_j813.c): DMA arena, dart-aop streams and handoff for AppleAopAudio. */
     if (hv_audio_j813_prepare() < 0)
         printf("HV: standalone audio setup failed (non-fatal)\n");
@@ -2358,7 +2371,7 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
      * so winsleep=5 can stop and warm-restart a running guest PMP across SoC S2R.
      */
     hv_sleep_init();
-
+    hv_start_step(PMU_WIN_START_LAYOUT);
 
     /*
      * Isolate Aura's own code/data/heap (including hv_fb_shadow, secondary EL2
@@ -2552,6 +2565,7 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
     sysop("dsb ish");
     sysop("isb");
 
+    hv_start_step(PMU_WIN_START_RAM);
     if (hv_map_hw(guest_phys_base, guest_phys_base, guest_ba->mem_size) < 0) {
         printf("HV: failed to map guest RAM [0x%lx, +0x%lx)\n", guest_phys_base, guest_ba->mem_size);
         standalone_mu_active = false;

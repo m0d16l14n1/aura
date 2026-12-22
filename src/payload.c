@@ -685,6 +685,8 @@ int payload_run(void)
             printf("Payload: winmu: the last Windows session's exit reached step 0x%x\n",
                    last_exit);
         winmu_log_save_at_handoff();
+        /* Nothing more reaches the log file: from here the PMU note says how far the start got. */
+        pmu_set_win_note(PMU_WIN_START_STORAGE);
         bool ans_handed_on;
         if (chip_id == T8142) {
             ans_handed_on = nvme_prepare_wake_handoff(NULL) == 0;

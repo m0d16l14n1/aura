@@ -54,6 +54,11 @@ def test_every_exit_step_has_its_own_note():
     for name, _ in steps:
         if name == "PMU_WIN_PHRA":
             continue  # retired: MBSE = phra dropped in favor of MBSE = rest + WD2
+        if name == "PMU_WIN_START_STORAGE":
+            in_order(code("src/payload.c"), ["winmu_log_save_at_handoff();", name,
+                                             "nvme_prepare_wake_handoff(NULL)",
+                                             "hv_boot_windows_mu_standalone(mu_dec,"])
+            continue
         assert HV.count(name) >= 1, name
     fn = body(HV, "static void hv_windows_standalone_power_off(void)")
     in_order(fn, ["PMU_WIN_OFF)", "hv_ahci_nvme_reset_close()", "PMU_WIN_OFF_NVME",
