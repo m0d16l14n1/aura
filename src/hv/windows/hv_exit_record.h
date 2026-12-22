@@ -19,8 +19,9 @@
  * TICK: ESR counts, from bit 16, the vectors found redirected before (a resumed guest), and has
  * the register accesses since then (enum hv_exit_seen); the address is the CPU's last trap.
  *
- * BUGCHECK: ESR is the code, the PC its first parameter, the address its second. SPSR has the low
- * bits of the interrupt this CPU was servicing, 0xff for none.
+ * BUGCHECK: ESR is the code. The PC and the address are the parameters that say where it happened
+ * (hv_bugcheck_place()), the first two for most codes. SPSR has the low bits of the interrupt this
+ * CPU was servicing, 0xff for none.
  *
  * LOCK and NO_TICK: a trap without an address has the CPU's last breadcrumbs (hv_wdt.c) there.
  *
@@ -106,7 +107,7 @@ static inline u64 hv_exit_abort_ipa(u64 esr, u64 far, u64 hpfar)
 /* A fault of a standalone session, before anything is printed or held. No-op in any other. */
 void hv_windows_exit_fault(u8 kind, u64 pc, u64 esr, u64 addr, u64 spsr);
 /* The guest's own crash: only a record, the session goes on so that Windows can write its dump. */
-void hv_windows_exit_bugcheck(u64 code, u64 p1, u64 p2);
+void hv_windows_exit_bugcheck(u64 code, u64 where, u64 what);
 /* Every guest exit with its context read; keeps a CPU's last trap in a trial. */
 void hv_windows_trial_note_trap(u64 esr, u64 elr, u64 far, u64 spsr);
 /* In a trial: a vector was found redirected before; an absent register was emulated. */

@@ -1884,7 +1884,7 @@ void hv_windows_exit_fault(u8 kind, u64 pc, u64 esr, u64 addr, u64 spsr)
     }
 }
 
-void hv_windows_exit_bugcheck(u64 code, u64 p1, u64 p2)
+void hv_windows_exit_bugcheck(u64 code, u64 where, u64 what)
 {
     if (!standalone_mu_active || !hv_windows_entered ||
         __atomic_exchange_n(&hv_exit_faulted, 1, __ATOMIC_ACQ_REL))
@@ -1892,9 +1892,9 @@ void hv_windows_exit_bugcheck(u64 code, u64 p1, u64 p2)
     hv_windows_exit_record(&(struct hv_exit_record){.kind = HV_EXIT_BUGCHECK,
                                                     .cpu = smp_id(),
                                                     .where = hv_exit_where,
-                                                    .pc = p1,
+                                                    .pc = where,
                                                     .esr = code,
-                                                    .addr = p2,
+                                                    .addr = what,
                                                     .spsr = (u64)hv_gic_cpuif_active_intid()});
 }
 

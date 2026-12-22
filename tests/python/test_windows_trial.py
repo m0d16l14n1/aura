@@ -194,6 +194,49 @@ def test_a_guest_crash_is_recorded_but_not_ended():
     assert '.ending' not in crash and 'wdt_arm' not in crash and 'pmu_set_win_note' not in crash
 
 
+def test_a_bugcheck_record_says_where_it_happened(tmp_path):
+    """The record has room for two of the four parameters: the instruction, not whatever comes first."""
+    undef = (REPO / 'src/hv/windows/hv_exc_undef.c').read_text()
+    start = undef.index('static void hv_bugcheck_place(')
+    source = r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+typedef uint32_t u32;
+typedef uint64_t u64;
+#define ARGS 0xffffd000aabbcc00UL
+static bool hv_read_guest32(u64 va, u32 *out)
+{
+    assert(va == ARGS + 28);
+    *out = 5;
+    return true;
+}
+''' + undef[start:undef.index('\n}\n', start) + 3] + r'''
+static void check(u64 code, u64 p1, u64 p2, u64 p3, u64 p4, u64 want_where, u64 want_what)
+{
+    u64 where = p1, what = p2;
+    hv_bugcheck_place(code, p1, p2, p3, p4, &where, &what);
+    assert(where == want_where && what == want_what);
+}
+int main(void)
+{
+    check(0xd1, 0x10, 2, 0, 0xfffff80312345678, 0xfffff80312345678, 0x10);
+    check(0x0a, 0x10, 2, 0, 0xfffff80312345678, 0xfffff80312345678, 0x10);
+    check(0x50, 0x20, 0, 0xfffff80312345678, 2, 0xfffff80312345678, 0x20);
+    check(0x7e, 0xc0000005, 0xfffff80312345678, 1, 2, 0xfffff80312345678, 0xc0000005);
+    check(0x10e, 0xb, ARGS, 0xffffffffc01e0102, 0, 0xb00c01e0102, 5);
+    check(0x10e, 0xb, 0, 0xffffffffc01e0102, 0, 0xb00c01e0102, 0xffffffff);
+    check(0x10e, 0x3, 7, 8, 9, 3, 7);
+    check(0x12, 1, 2, 3, 4, 1, 2);
+    return 0;
+}
+'''
+    binary = tmp_path / 'place'
+    subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
+                    '-x', 'c', '-', '-o', str(binary)], input=source, text=True, check=True)
+    subprocess.run([str(binary)], check=True)
+
+
 def test_a_parked_cpu_watches_until_the_guest_starts_it():
     """Before that no CPU but the boot one can notice that the boot CPU has stopped."""
     session = body('hv_start_session')
