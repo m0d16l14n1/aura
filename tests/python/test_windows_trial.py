@@ -74,7 +74,7 @@ def test_only_a_trial_boot_keeps_the_watchdog():
     assert 'if (!hv_windows_trial_start())\n        wdt_disable();' in HV
     # the first note of the session already says that the watchdog was read back
     assert re.search(r'if \(armed\)\n        pmu_win_note_flags\(PMU_WIN_FLAG_TRIAL\);', start)
-    assert HV.index('if (!hv_windows_trial_start())') < HV.index('pmu_set_win_note(PMU_WIN_RUNNING);')
+    assert HV.index('if (!hv_windows_trial_start())') < HV.index('hv_exit_step(PMU_WIN_RUNNING);')
 
 
 def test_the_flags_never_collide_with_a_step():
@@ -101,3 +101,77 @@ def test_power_off_restarts_in_a_trial_only():
 def test_the_exit_path_stops_the_feeding_first():
     exit_ = body('hv_windows_system_exit')
     assert exit_.index('hv_windows_trial.ending, true') < exit_.index('hv_s2r_soc_disarm();')
+
+
+def test_exit_record(tmp_path):
+    header = (REPO / 'src/hv/windows/hv_exit_record.h').read_text()
+    header = header.replace('#include "../../types.h"', '')
+    source = r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+typedef uint8_t u8;
+typedef uint64_t u64;
+''' + header + r'''
+int main(void)
+{
+    struct hv_exit_record r = {
+        .kind = HV_EXIT_GUEST_SYNC, .cpu = 9, .where = '.', .pc = 0xfffff80512345678,
+        .esr = 0x5693c08006, .addr = 0xff40a280010, .spsr = 0x600003c5};
+    static const u8 want[HV_EXIT_RECORD_LEN] = {
+        0x39, '.', 0x78, 0x56, 0x34, 0x12, 0x05, 0xf8, 0x06, 0x80, 0xc0, 0x93,
+        0x10, 0x00, 0x28, 0x0a, 0xf4, 0xc5};
+    u8 raw[HV_EXIT_RECORD_LEN];
+    hv_exit_record_encode(&r, raw);
+    assert(!memcmp(raw, want, sizeof(raw)));
+
+    /* only what ends the session stays; every kind fits its four bits */
+    for (int k = HV_EXIT_START; k <= HV_EXIT_NO_TICK; k++)
+        assert(hv_exit_kind_is_fault(k) == (k >= HV_EXIT_GUEST_SYNC && k <= HV_EXIT_RESET));
+    assert(HV_EXIT_NO_TICK < 16);
+
+    /* HPFAR is stale for anything but a lower-EL abort */
+    assert(hv_exit_abort_ipa(0x24ul << 26, 0xfffff80000000014, 0x40a2800) == 0x40a280014);
+    assert(hv_exit_abort_ipa(0x20ul << 26, 0x14, 0x40a2800) == 0x40a280014);
+    assert(!hv_exit_abort_ipa(0x2ful << 26, 0x14, 0x40a2800));
+    return 0;
+}
+'''
+    binary = tmp_path / 'record'
+    subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
+                    '-x', 'c', '-', '-o', str(binary)], input=source, text=True, check=True)
+    subprocess.run([str(binary)], check=True)
+    pmu = (REPO / 'src/pmu_counter.h').read_text()
+    assert re.search(r'#define PMU_NOTE_DETAIL_LEN 18\n', pmu)
+    assert '#define HV_EXIT_RECORD_LEN 18\n' in header
+
+
+def test_a_fault_is_recorded_before_anything_can_stall():
+    fault = body('hv_windows_exit_fault')
+    assert fault.index('hv_windows_exit_record(&r);') < fault.index('pmu_set_win_note(') < \
+        fault.index('wdt_arm_backstop(HV_TRIAL_FAULT_S);')
+    reset = body('hv_safe_reset')
+    assert reset.index('hv_windows_exit_fault(') < reset.index('hv_fb_shadow_ctl')
+    exc = (REPO / 'src/hv/windows/hv_exc.c').read_text()
+    proxy = exc[exc.index('static void _hv_exc_proxy('):]
+    assert proxy.index('hv_windows_exit_fault(') < proxy.index('hv_rendezvous();')
+    el2 = (REPO / 'src/exception.c').read_text()
+    for kind, report in (('HV_EXIT_OWN_SYNC', '"EL2 synchronous exception"'),
+                         ('HV_EXIT_OWN_SERROR', '"SError at EL2"')):
+        assert el2.index(kind) < el2.index(report)
+
+
+def test_the_guests_own_exit_is_on_record_first():
+    exit_ = body('hv_windows_system_exit')
+    assert exit_.index('.kind = HV_EXIT_CALL') < exit_.index('hv_s2r_soc_disarm();')
+    # a restart of the guest's own is not a fault
+    utils = (REPO / 'src/utils.c').read_text()
+    assert re.search(r'if \(!guest_restart_here\(\)\)\n        hv_windows_exit_fault\(', utils)
+
+
+def test_a_trial_does_not_hold_the_panel():
+    assert re.search(r'if \(!hv_windows_trial_running\(\)\) \{\n[^}]*mdelay\(30000\);',
+                     body('hv_safe_reset'))
+    assert 'hv_fb_logstrip_fatal(hv_windows_trial_running() ? 0 : 60);' in \
+        (REPO / 'src/utils.c').read_text()

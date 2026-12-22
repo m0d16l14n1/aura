@@ -17,6 +17,7 @@
 #include "guest_diag.h"
 #include "hv_aic_alias.h"
 #include "hv_el2_acct.h"
+#include "hv_exit_record.h"
 #include "hv_fatal.h"
 #include "hv_gic_cpuif.h"
 #include "hv_platform.h"

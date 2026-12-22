@@ -26,6 +26,12 @@
 /* The watchdog's period, and how often the tick re-arms it: one late tick must not end a trial. */
 #define HV_TRIAL_WDT_S  90
 #define HV_TRIAL_FEED_S 10
+/* The period once the guest asked for its end, or a fault ended it. Each differs from the one
+ * above, so that the time the Mac was away also tells which of the three ended the session. */
+#define HV_TRIAL_EXIT_S  60
+#define HV_TRIAL_FAULT_S 30
+/* A host tick (1 Hz) this late, or the hypervisor lock taken this long, is a stuck CPU. */
+#define HV_TRIAL_STUCK_S 5
 
 enum hv_trial_event {
     HV_TRIAL_NOTHING,

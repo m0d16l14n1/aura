@@ -145,6 +145,7 @@ void hv_bhl_release_for_slow_op(void)
 void hv_bhl_reacquire_for_slow_op(void)
 {
     u64 lock_started = hv_host_counter();
+    hv_windows_trial_lock_wait();
     spin_lock(&bhl);
     hv_el2_lock_acquired(lock_started);
 }
@@ -999,6 +1000,12 @@ static void _hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason, 
     int from_el = FIELD_GET(SPSR_M, ctx->spsr) >> 2;
 
     hv_wdt_breadcrumb('P');
+    /* A standalone session ends below: note why before anything else can stall. */
+    bool serror = reason == START_EXCEPTION_LOWER && type == EXC_SERROR;
+    hv_windows_exit_fault(serror ? HV_EXIT_GUEST_SERROR : HV_EXIT_GUEST_SYNC, ctx->elr, ctx->esr,
+                          serror ? ctx->afsr1
+                                 : hv_exit_abort_ipa(ctx->esr, ctx->far, mrs(HPFAR_EL2)),
+                          ctx->spsr);
 
     /*
      * Get all the CPUs into the HV before running the proxy, to make sure they all exit to
@@ -2523,6 +2530,7 @@ static void hv_rendezvous_quiesce(void)
 {
     __atomic_and_fetch(&hv_cpus_in_guest, ~BIT(smp_id()), __ATOMIC_ACQUIRE);
     u64 lock_started = hv_host_counter();
+    hv_windows_trial_lock_wait();
     spin_lock(&bhl);
     hv_el2_lock_acquired(lock_started);
     hv_el2_lock_released();
@@ -2539,6 +2547,7 @@ static void hv_exc_entry(void)
 
     __atomic_and_fetch(&hv_cpus_in_guest, ~BIT(smp_id()), __ATOMIC_ACQUIRE);
     u64 lock_started = hv_host_counter();
+    hv_windows_trial_lock_wait();
     spin_lock(&bhl);
     hv_el2_lock_acquired(lock_started);
     hv_wdt_breadcrumb('X');
@@ -2856,6 +2865,7 @@ void hv_exc_sync(struct exc_info *ctx)
 
     hv_get_context(ctx);
     hv_fatal_note_trap(HV_FATAL_TRAP_SYNC, ctx->esr, ctx->elr, ctx->spsr, ctx->far);
+    hv_windows_trial_note_trap(ctx->esr, ctx->elr, ctx->far, ctx->spsr);
 
     /*
      * Keep the absent-register redirect current from here rather than only
@@ -3530,6 +3540,7 @@ void hv_exc_fiq(struct exc_info *ctx)
     bool tick = false;
 
     hv_guest_diag_note_fiq();
+    hv_windows_trial_watch();
     hv_maybe_exit();
 
     /*
@@ -3631,6 +3642,7 @@ void hv_exc_fiq(struct exc_info *ctx)
         // Non-interruptible CPU and it was just a timer tick / GIC SGI (or spurious), so just update FIQs
         hv_get_context(ctx);
         hv_fatal_note_trap(HV_FATAL_TRAP_FIQ_FAST, ctx->esr, ctx->elr, ctx->spsr, ctx->far);
+        hv_windows_trial_note_trap(ctx->esr, ctx->elr, ctx->far, ctx->spsr);
         hv_update_fiq(ctx);
         /* G6-S: one bounded band of a flip in flight, unlocked (two loads when there is none). */
         hv_scanout_work(HV_SCANOUT_FAST_ROWS);
@@ -3645,6 +3657,7 @@ void hv_exc_fiq(struct exc_info *ctx)
     hv_wdt_breadcrumb('F');
     hv_get_context(ctx);
     hv_fatal_note_trap(HV_FATAL_TRAP_FIQ, ctx->esr, ctx->elr, ctx->spsr, ctx->far);
+    hv_windows_trial_note_trap(ctx->esr, ctx->elr, ctx->far, ctx->spsr);
     hv_windows_update_carrier_readiness(ctx);
     hv_exc_entry();
 
@@ -3777,6 +3790,7 @@ void hv_exc_serr(struct exc_info *ctx)
     hv_fatal_trap_snapshot(&prev);
     hv_get_context(ctx);
     hv_fatal_note_trap(HV_FATAL_TRAP_SERROR, ctx->esr, ctx->elr, ctx->spsr, ctx->far);
+    hv_windows_trial_note_trap(ctx->esr, ctx->elr, ctx->far, ctx->spsr);
     hv_exc_entry();
     /*
      * G5b C-3: the console never waits for the host, except for this report: up to 2 s in all

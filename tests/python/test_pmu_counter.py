@@ -92,7 +92,7 @@ int debug_printf(const char *fmt, ...) { (void)fmt; return 0; }
 /* The modelled bus: one PMU register file, every access logged. */
 static u8 regs[0x10000];
 static char opened[64];
-static int inits, shutdowns, fail_init, fail_read, fail_write;
+static int inits, shutdowns, fail_init, fail_read, fail_write, nest;
 static char log_buf[4096];
 
 struct spmi_dev { int unused; };
@@ -120,6 +120,7 @@ int spmi_ext_read_long(spmi_dev_t *d, u8 addr, u16 reg, u8 *bfr, size_t len)
              addr, reg, len);
     if (fail_read)
         return -1;
+    assert(len >= 1 && len <= 8);
     assert(reg + len <= sizeof(regs));
     memcpy(bfr, regs + reg, len);
     return 0;
@@ -130,8 +131,19 @@ int spmi_ext_write_long(spmi_dev_t *d, u8 addr, u16 reg, const u8 *bfr, size_t l
     assert(d == &dev && inits > shutdowns);
     snprintf(log_buf + strlen(log_buf), sizeof(log_buf) - strlen(log_buf), "W%02x@%04x/%zu=%02x;",
              addr, reg, len, bfr[0]);
+    if (nest) {
+        /* a fault inside this access writes its own note: refused, and nothing on the bus */
+        static const u8 other[2] = {1, 2};
+        int opened_before = inits;
+        nest = 0;
+        assert(pmu_set_win_note(0x4e) == -1);
+        assert(pmu_set_win_detail(0, other, 2) == -1);
+        assert(inits == opened_before);
+    }
     if (fail_write)
         return -1;
+    /* the driver refuses a longer access */
+    assert(len >= 1 && len <= 8);
     memcpy(regs + reg, bfr, len);
     return 0;
 }
@@ -160,7 +172,26 @@ int main(int argc, char **argv)
         chip_id = strstr(op, "-t8142") ? T8142 : T8152;
         regs[0x8308] = strtoul(argv[5], NULL, 0);
         regs[0x8309] = 0x47;
-        if (!strncmp(op, "winset", 6)) {
+        if (!strncmp(op, "windetail", 9)) {
+            u8 detail[PMU_NOTE_DETAIL_LEN];
+            for (unsigned i = 0; i < sizeof(detail); i++)
+                detail[i] = 0x10 + i;
+            memset(regs + 0x8300, 0xee, 0x40);
+            nest = strstr(op, "-nest") != NULL;
+            ret = pmu_set_win_detail(0, detail, sizeof(detail));
+            if (!ret) {
+                /* these 18 bytes and nothing around them */
+                assert(regs[0x8309] == 0xee && regs[0x831c] == 0xee);
+                assert(!memcmp(regs + 0x830a, detail, sizeof(detail)));
+                assert(!pmu_set_win_detail(1, detail, 1) && regs[0x830b] == 0x10);
+                assert(!pmu_set_win_detail(17, detail, 1) && regs[0x831b] == 0x10);
+                assert(regs[0x831c] == 0xee);
+                size_t done = strlen(log_buf);
+                assert(pmu_set_win_detail(18, detail, 1) && pmu_set_win_detail(17, detail, 2));
+                assert(pmu_set_win_detail(1, detail, 18) && pmu_set_win_detail(0, detail, 0));
+                assert(strlen(log_buf) == done);
+            }
+        } else if (!strncmp(op, "winset", 6)) {
             ret = pmu_set_win_note(0x44);
         } else {
             ret = pmu_take_win_note(&stage);
@@ -346,3 +377,18 @@ def test_win_note_bus_failures(host):
     r = run(host, "default", "winset-t8142", fail="write", counts=0)
     assert r["ret"] == "-1"
     assert r["note"] == "0047"
+
+
+@pytest.mark.parametrize("op", ["windetail-t8142", "windetail-t8142-nest"])
+def test_win_detail_stays_in_its_bytes(host, op):
+    r = run(host, "default", op)
+    assert r["ret"] == "0"
+    assert r["log"].startswith("W0f@830a/8=10;W0f@8312/8=18;W0f@831a/2=20;")
+
+
+def test_win_detail_only_on_t8142_and_reports_a_failed_write(host):
+    r = run(host, "default", "windetail")
+    assert (r["ret"], r["log"]) == ("-1", "")
+    r = run(host, "default", "windetail-t8142", fail="write")
+    # it stops at the first chunk that failed
+    assert (r["ret"], r["log"]) == ("-1", "W0f@830a/8=10;")

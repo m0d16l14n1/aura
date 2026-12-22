@@ -28,6 +28,8 @@ int pmu_prepare_shutdown(bool off);
 #define PMU_WIN_OFF_NO_SMC  0x4a /* no power-off: SMC unavailable */
 #define PMU_WIN_OFF1        0x4b /* about to ask the SMC for the power-off: its normal end */
 #define PMU_WIN_OFF_FAILED  0x4c /* still running after that: restart */
+#define PMU_WIN_GUEST_FAULT 0x4d /* a guest trap or SError nobody handled ended the session */
+#define PMU_WIN_OWN_FAULT   0x4e /* a fault or panic in aura itself ended it */
 /* Added to every later step of this boot. Only a trial session sets them (hv/windows/hv_trial.h). */
 #define PMU_WIN_FLAG_TRIAL     0x10 /* a trial session, its watchdog armed and read back */
 #define PMU_WIN_FLAG_TRIAL_OFF 0x20 /* the guest asked for SYSTEM_OFF, a restart follows instead */
@@ -35,5 +37,12 @@ int pmu_prepare_shutdown(bool off);
 void pmu_win_note_flags(u8 flags);
 int pmu_set_win_note(u8 step);
 int pmu_take_win_note(u8 *step);
+/*
+ * Detail of the note in the 18 bytes after it (hv/windows/hv_exit_record.h names its fields). They are
+ * scratch of Linux's sleep notes too, and nothing here clears them: only the note's own tag says
+ * that they belong to a Windows session. `first`..`first + len` must lie inside the 18 bytes.
+ */
+#define PMU_NOTE_DETAIL_LEN 18
+int pmu_set_win_detail(u8 first, const u8 *detail, u8 len);
 
 #endif

@@ -170,7 +170,12 @@ int pmu_prepare_shutdown(bool off)
 #define PMU_WIN_NOTE     0x8308
 #define PMU_WIN_NOTE_TAG 0xb7
 
-static int pmu_win_note(u8 note[2], bool write)
+#define PMU_WIN_DETAIL   (PMU_WIN_NOTE + 2)
+
+/* At most this many bytes in one extended SPMI access. */
+#define PMU_SPMI_MAX 8
+
+static int pmu_win_io(u16 reg, u8 *buf, u8 len, bool write)
 {
     char path[64];
     u8 addr;
@@ -179,19 +184,33 @@ static int pmu_win_note(u8 note[2], bool write)
         return -1;
 
     spin_lock(&pmu_note_lock);
-    /* Ensure NUB_SPMI0 is powered if S2R/S0ix left it auto-gated. */
-    (void)pmgr_power_on(0, "NUB_SPMI0");
-    spmi_dev_t *spmi = spmi_init(path);
-    if (!spmi) {
+    /* The lock is recursive: a fault taken inside this very access must not start another one. */
+    static bool busy;
+    if (busy) {
         spin_unlock(&pmu_note_lock);
         return -1;
     }
-
-    int ret = write ? spmi_ext_write_long(spmi, addr, PMU_WIN_NOTE, note, 2)
-                    : spmi_ext_read_long(spmi, addr, PMU_WIN_NOTE, note, 2);
-    spmi_shutdown(spmi);
+    busy = true;
+    /* Ensure NUB_SPMI0 is powered if S2R/S0ix left it auto-gated. */
+    (void)pmgr_power_on(0, "NUB_SPMI0");
+    spmi_dev_t *spmi = spmi_init(path);
+    int ret = spmi ? 0 : -1;
+    for (u8 done = 0; !ret && done < len;) {
+        u8 n = len - done > PMU_SPMI_MAX ? PMU_SPMI_MAX : len - done;
+        ret = write ? spmi_ext_write_long(spmi, addr, reg + done, buf + done, n)
+                    : spmi_ext_read_long(spmi, addr, reg + done, buf + done, n);
+        done += n;
+    }
+    if (spmi)
+        spmi_shutdown(spmi);
+    busy = false;
     spin_unlock(&pmu_note_lock);
     return ret ? -1 : 0;
+}
+
+static int pmu_win_note(u8 note[2], bool write)
+{
+    return pmu_win_io(PMU_WIN_NOTE, note, 2, write);
 }
 
 static u8 pmu_win_flags;
@@ -206,6 +225,15 @@ int pmu_set_win_note(u8 step)
 {
     u8 note[2] = {PMU_WIN_NOTE_TAG, step | pmu_win_flags};
     return chip_id == T8142 ? pmu_win_note(note, true) : -1;
+}
+
+int pmu_set_win_detail(u8 first, const u8 *detail, u8 len)
+{
+    u8 buf[PMU_NOTE_DETAIL_LEN];
+    if (chip_id != T8142 || !len || first >= sizeof(buf) || len > sizeof(buf) - first)
+        return -1;
+    memcpy(buf, detail, len);
+    return pmu_win_io(PMU_WIN_DETAIL + first, buf, len, true);
 }
 
 int pmu_take_win_note(u8 *step)
