@@ -1818,13 +1818,16 @@ static bool hv_windows_trial_start(void)
         printf("HV: wintrial ignored: not a trial boot\n");
         return false;
     }
-    if (wdt_arm_backstop(HV_TRIAL_WDT_S) < 0) {
+    int armed = wdt_arm_backstop(HV_TRIAL_WDT_S);
+    if (armed < 0) {
         printf("HV: wintrial ignored: no watchdog to arm\n");
         return false;
     }
+    if (armed)
+        pmu_win_note_flags(PMU_WIN_FLAG_TRIAL);
     hv_trial_begin(&hv_windows_trial, mrs(CNTPCT_EL0), mrs(CNTFRQ_EL0), hv_windows_trial_seconds);
-    printf("HV: trial: this Windows session ends in a restart after %u s at the latest\n",
-           hv_windows_trial_seconds);
+    printf("HV: trial: this Windows session ends in a restart after %u s at the latest%s\n",
+           hv_windows_trial_seconds, armed ? "" : " (watchdog not read back)");
     return true;
 }
 
@@ -3119,12 +3122,12 @@ static void hv_windows_trial_tick(void)
 {
     switch (hv_trial_step(&hv_windows_trial, mrs(CNTPCT_EL0), mrs(CNTFRQ_EL0))) {
         case HV_TRIAL_FEED:
-            wdt_arm_seconds(HV_TRIAL_WDT_S);
+            wdt_arm_backstop(HV_TRIAL_WDT_S);
             break;
         case HV_TRIAL_DEADLINE:
             if (__atomic_exchange_n(&hv_windows_exit_once, 1, __ATOMIC_ACQ_REL) != 0)
                 break;
-            wdt_arm_seconds(HV_TRIAL_WDT_S);
+            wdt_arm_backstop(HV_TRIAL_WDT_S);
             hv_s2r_soc_disarm();
             pmu_win_note_flags(PMU_WIN_FLAG_DEADLINE);
             pmu_set_win_note(PMU_WIN_RESET_CALL);

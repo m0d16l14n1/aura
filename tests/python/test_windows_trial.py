@@ -72,6 +72,24 @@ def test_only_a_trial_boot_keeps_the_watchdog():
     start = body('hv_windows_trial_start')
     assert start.index('aura_trial_enabled()') < start.index('wdt_arm_backstop')
     assert 'if (!hv_windows_trial_start())\n        wdt_disable();' in HV
+    # the first note of the session already says that the watchdog was read back
+    assert re.search(r'if \(armed\)\n        pmu_win_note_flags\(PMU_WIN_FLAG_TRIAL\);', start)
+    assert HV.index('if (!hv_windows_trial_start())') < HV.index('pmu_set_win_note(PMU_WIN_RUNNING);')
+
+
+def test_the_flags_never_collide_with_a_step():
+    header = (REPO / 'src/pmu_counter.h').read_text()
+    flags = {n: int(v, 16) for n, v in re.findall(r'#define (PMU_WIN_FLAG_\w+)\s+(0x\w+)', header)}
+    steps = {n: int(v, 16) for n, v in re.findall(r'#define (PMU_WIN_(?!FLAG|NOTE)\w+)\s+(0x\w+)', header)}
+    assert len(flags) == 3 and len(steps) >= 13
+    mask = sum(flags.values())
+    assert mask == flags['PMU_WIN_FLAG_TRIAL'] | flags['PMU_WIN_FLAG_TRIAL_OFF'] | flags['PMU_WIN_FLAG_DEADLINE']
+    assert not [n for n, v in steps.items() if v & mask]
+
+
+def test_the_tick_feeds_with_the_arm_that_started_it():
+    tick = body('hv_windows_trial_tick')
+    assert tick.count('wdt_arm_backstop(HV_TRIAL_WDT_S);') == 2 and 'wdt_arm_seconds' not in tick
 
 
 def test_power_off_restarts_in_a_trial_only():

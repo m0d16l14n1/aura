@@ -29,6 +29,7 @@ int pmu_prepare_shutdown(bool off);
 #define PMU_WIN_OFF1        0x4b /* about to ask the SMC for the power-off: its normal end */
 #define PMU_WIN_OFF_FAILED  0x4c /* still running after that: restart */
 /* Added to every later step of this boot. Only a trial session sets them (hv/windows/hv_trial.h). */
+#define PMU_WIN_FLAG_TRIAL     0x10 /* a trial session, its watchdog armed and read back */
 #define PMU_WIN_FLAG_TRIAL_OFF 0x20 /* the guest asked for SYSTEM_OFF, a restart follows instead */
 #define PMU_WIN_FLAG_DEADLINE  0x80 /* the trial's deadline ended the session, not the guest */
 void pmu_win_note_flags(u8 flags);
