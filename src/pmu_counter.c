@@ -194,10 +194,17 @@ static int pmu_win_note(u8 note[2], bool write)
     return ret ? -1 : 0;
 }
 
+static u8 pmu_win_flags;
+
+void pmu_win_note_flags(u8 flags)
+{
+    pmu_win_flags |= flags;
+}
+
 /* Only where these bytes are known to be free: T8142. */
 int pmu_set_win_note(u8 step)
 {
-    u8 note[2] = {PMU_WIN_NOTE_TAG, step};
+    u8 note[2] = {PMU_WIN_NOTE_TAG, step | pmu_win_flags};
     return chip_id == T8142 ? pmu_win_note(note, true) : -1;
 }
 

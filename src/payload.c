@@ -17,6 +17,7 @@
 #if defined(AURA_WINDOWS) && defined(ESP_STAGE2)
 #include "hv/windows/hv.h"
 #include "hv/windows/hv_s2r.h"
+#include "hv/windows/hv_trial.h"
 #ifdef WINDOWS_TOUCHID
 #include "hv/windows/hv_sep_j804.h"
 #endif
@@ -303,7 +304,7 @@ static const char *const config_names[] = {
     "chosen.", "chainload=",        "boot=", "nvme.sart=",    "display=", "mitigations=",
     "tso=",    "m1n1.config-lost=", "hib=",  "dcp.afk-live=",
 #if defined(AURA_WINDOWS) && defined(ESP_STAGE2)
-    "winmu=",     "winsleep=",         "winhib=",
+    "winmu=",  "winsleep=",        "winhib=", "wintrial=",
 #endif
 #ifdef SPTM_VIRT_ESP
     "macos=",
@@ -373,6 +374,9 @@ static bool check_var(u8 **p)
     } else if (IS_VAR("winhib=")) {
         /* winhib=1 prepares a Windows hibernation (S4) boot (hv_windows_set_hib()); else off. */
         hv_windows_set_hib(val[0] == '1' && (val[1] == '\0' || val[1] == '\n'));
+    } else if (IS_VAR("wintrial=")) {
+        /* wintrial=<seconds> bounds Windows in an aura-try boot (hv_trial.h); else off. */
+        hv_windows_set_trial(hv_trial_parse(val));
 #endif
 #ifdef SPTM_VIRT_ESP
     } else if (IS_VAR("macos=")) {

@@ -4,6 +4,7 @@
 #include "adt.h"
 #include "aic.h"
 #include "assert.h"
+#include "boot_options.h"
 #include "cpu_regs.h"
 #include "cpufreq.h"
 #include "ctxr_exec.h"
@@ -30,6 +31,7 @@
 #include "hv_platform.h"
 #include "hv_power.h"
 #include "hv_scanout.h"
+#include "hv_trial.h"
 #include "hv_sep_j804.h"
 #include "windows_gpu_fw.h"
 #include "windows_n1.h"
@@ -1798,6 +1800,34 @@ static void hv_windows_standalone_prepare_restart(void)
     pmu_set_win_note(PMU_WIN_WDT);
 }
 
+/* A bounded trial (hv_trial.h). The tick owner steps it, the CPU that ends the session stops it. */
+static u32 hv_windows_trial_seconds;
+static struct hv_trial hv_windows_trial;
+
+void hv_windows_set_trial(u32 seconds)
+{
+    hv_windows_trial_seconds = seconds;
+}
+
+/* Right before the guest: true if the watchdog stays on. */
+static bool hv_windows_trial_start(void)
+{
+    if (!hv_windows_trial_seconds)
+        return false;
+    if (!aura_trial_enabled()) {
+        printf("HV: wintrial ignored: not a trial boot\n");
+        return false;
+    }
+    if (wdt_arm_backstop(HV_TRIAL_WDT_S) < 0) {
+        printf("HV: wintrial ignored: no watchdog to arm\n");
+        return false;
+    }
+    hv_trial_begin(&hv_windows_trial, mrs(CNTPCT_EL0), mrs(CNTFRQ_EL0), hv_windows_trial_seconds);
+    printf("HV: trial: this Windows session ends in a restart after %u s at the latest\n",
+           hv_windows_trial_seconds);
+    return true;
+}
+
 /* PSCI SYSTEM_RESET (2) restarts, SYSTEM_OFF (1) powers off (restarting if that fails). */
 static void __attribute__((noreturn)) hv_windows_standalone_end(int status)
 {
@@ -1805,6 +1835,11 @@ static void __attribute__((noreturn)) hv_windows_standalone_end(int status)
     hv_logstrip_clean_exit();
 #endif
     if (status == 2) {
+        hv_windows_standalone_prepare_restart();
+    } else if (hv_windows_trial.active) {
+        /* Nobody is there to turn the Mac on again: everything but the power-off itself. */
+        printf("\nHV: STANDALONE SYSTEM_OFF in a trial: restarting instead\n");
+        pmu_win_note_flags(PMU_WIN_FLAG_TRIAL_OFF);
         hv_windows_standalone_prepare_restart();
     } else {
         printf("\nHV: STANDALONE SYSTEM_OFF\n");
@@ -2417,7 +2452,8 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
     }
 
     wdt_disarm_boot();
-    wdt_disable();
+    if (!hv_windows_trial_start())
+        wdt_disable();
 
     u64 regs[4] = {(u64)guest_ba, 0, 0, 0};
     printf("HV: standalone Windows Aura booting Mu at %p (guest RAM [0x%lx, 0x%lx), boot_args=%p, "
@@ -3032,6 +3068,8 @@ void hv_windows_system_exit(bool reset)
         }
         hv_exit_guest();
     }
+    /* From here on the exit path's own watchdog bounds what is left. */
+    __atomic_store_n(&hv_windows_trial.ending, true, __ATOMIC_RELEASE);
     /* First of all: an exit that stops while the guest CPUs are collected is not a guest that
      * never asked for one. Disarm S2R/standby immediately so no idle core starts a sleep. */
     hv_s2r_soc_disarm();
@@ -3070,6 +3108,32 @@ void hv_windows_system_exit(bool reset)
     hv_fb_logstrip_refresh();
 #endif
     hv_exit_guest();
+}
+
+/*
+ * From the host tick, under bhl. At the deadline the guest is ended as by a SYSTEM_RESET it did not
+ * ask for. If its CPUs cannot be collected, or an exit it did ask for is stuck, nothing re-arms
+ * the watchdog any more and that one resets the Mac.
+ */
+static void hv_windows_trial_tick(void)
+{
+    switch (hv_trial_step(&hv_windows_trial, mrs(CNTPCT_EL0), mrs(CNTFRQ_EL0))) {
+        case HV_TRIAL_FEED:
+            wdt_arm_seconds(HV_TRIAL_WDT_S);
+            break;
+        case HV_TRIAL_DEADLINE:
+            if (__atomic_exchange_n(&hv_windows_exit_once, 1, __ATOMIC_ACQ_REL) != 0)
+                break;
+            wdt_arm_seconds(HV_TRIAL_WDT_S);
+            hv_s2r_soc_disarm();
+            pmu_win_note_flags(PMU_WIN_FLAG_DEADLINE);
+            pmu_set_win_note(PMU_WIN_RESET_CALL);
+            printf("HV: trial: deadline reached, ending the Windows session\n");
+            hv_windows_request_exit(2);
+            break;
+        case HV_TRIAL_NOTHING:
+            break;
+    }
 }
 
 void hv_exit_cpu(int cpu)
@@ -3637,6 +3701,7 @@ void hv_tick(struct exc_info *ctx)
      * apart next time.  A no-op on other chips.
      */
     hv_wdt_pet();
+    hv_windows_trial_tick();
     if (smp_id() != hv_tick_cpu_last) {
         /* SError A/B: the arm is in the log, with the time of each handover. */
         printf("HV: host tick now on CPU %d (requested %d, boot CPU %d)\n", smp_id(),
