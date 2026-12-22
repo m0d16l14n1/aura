@@ -111,7 +111,9 @@ def test_exit_record(tmp_path):
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
+#define BIT(x) (1UL << (x))
 typedef uint8_t u8;
+typedef uint32_t u32;
 typedef uint64_t u64;
 ''' + header + r'''
 int main(void)
@@ -127,9 +129,18 @@ int main(void)
     assert(!memcmp(raw, want, sizeof(raw)));
 
     /* only what ends the session stays; every kind fits its four bits */
-    for (int k = HV_EXIT_START; k <= HV_EXIT_NO_TICK; k++)
-        assert(hv_exit_kind_is_fault(k) == (k >= HV_EXIT_GUEST_SYNC && k <= HV_EXIT_RESET));
-    assert(HV_EXIT_NO_TICK < 16);
+    for (int k = HV_EXIT_START; k <= HV_EXIT_BUGCHECK; k++)
+        assert(hv_exit_kind_is_fault(k) ==
+               ((k >= HV_EXIT_GUEST_SYNC && k <= HV_EXIT_RESET) || k == HV_EXIT_BUGCHECK));
+    assert(HV_EXIT_BUGCHECK < 16);
+
+    /* what a resumed guest does with its interrupt controller, one bit each */
+    assert(hv_exit_seen_bit(0xd538cc09, 1023) == HV_EXIT_SEEN_IAR1);
+    assert(hv_exit_seen_bit(0xd538cc09, 27) == (HV_EXIT_SEEN_IAR1 | HV_EXIT_SEEN_INTID));
+    assert(hv_exit_seen_bit(0xd518cce1, 0) == HV_EXIT_SEEN_IGRPEN1);
+    assert(hv_exit_seen_bit(0xd518cba1, 0) == HV_EXIT_SEEN_SGI1R);
+    assert(hv_exit_seen_bit(0xd5184600, 0) == HV_EXIT_SEEN_PMR);
+    assert(hv_exit_seen_bit(0xd518cb20, 0) == HV_EXIT_SEEN_OTHER);
 
     /* HPFAR is stale for anything but a lower-EL abort */
     assert(hv_exit_abort_ipa(0x24ul << 26, 0xfffff80000000014, 0x40a2800) == 0x40a280014);
@@ -175,3 +186,19 @@ def test_a_trial_does_not_hold_the_panel():
                      body('hv_safe_reset'))
     assert 'hv_fb_logstrip_fatal(hv_windows_trial_running() ? 0 : 60);' in \
         (REPO / 'src/utils.c').read_text()
+
+
+def test_a_guest_crash_is_recorded_but_not_ended():
+    crash = body('hv_windows_exit_bugcheck')
+    assert '.kind = HV_EXIT_BUGCHECK' in crash
+    assert '.ending' not in crash and 'wdt_arm' not in crash and 'pmu_set_win_note' not in crash
+
+
+def test_a_parked_cpu_watches_until_the_guest_starts_it():
+    """Before that no CPU but the boot one can notice that the boot CPU has stopped."""
+    session = body('hv_start_session')
+    assert session.index('hv_windows_trial_watcher_start();') < session.index('hv_enter_guest(')
+    assert 'if (!hv_windows_trial_observing())\n        return;' in body('hv_windows_trial_watcher_start')
+    second = body('hv_start_secondary')
+    assert second.index('hv_windows_trial_watcher_end(cpu)') < second.index('smp_wait_timed(cpu') < \
+        second.index('watcher ? 0 : mmu_init_secondary(cpu)')

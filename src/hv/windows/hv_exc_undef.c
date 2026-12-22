@@ -640,6 +640,7 @@ static bool hv_patch_t8142_undef_vector(u64 slot)
 
     if (adopted) {
         spin_unlock(&t8142_vec_lock);
+        hv_windows_trial_note_adopted();
         printf("HV: %s: guest undef vector 0x%lx (+0x%lx) at pa 0x%lx was redirected before "
                "(displaced 0x%08x)\n",
                hv_absent_pmu_chip(), va, slot, pa, orig);
@@ -1236,6 +1237,7 @@ bool hv_handle_t8142_pmu_site(struct exc_info *ctx, u32 imm)
     if (((insn & 0xffe00000U) == 0xd5200000U) && rt < 31) /* MRS Xt, sysreg */
         ctx->regs[rt] = out;
     hv_el2_site_cause(insn);
+    hv_windows_trial_note_site(insn, out);
 
     static u64 site_emulated;
     static u32 callee_saved_emulated;
@@ -2051,6 +2053,7 @@ void hv_check_t8142_bugcheck(void)
 
     reported = true;
     u64 p1 = read64(pa + 8), p2 = read64(pa + 16), p3 = read64(pa + 24), p4 = read64(pa + 32);
+    hv_windows_exit_bugcheck(code, p1, p2);
     hv_fb_shadow_ctl(HV_FB_SHADOW_CTL_RESUME);
     printf("HV: %s: guest bugcheck 0x%lx (%lx, %lx, %lx, %lx) seen on tick\n", hv_absent_pmu_chip(),
            code, p1, p2, p3, p4);

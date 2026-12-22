@@ -1884,11 +1884,40 @@ void hv_windows_exit_fault(u8 kind, u64 pc, u64 esr, u64 addr, u64 spsr)
     }
 }
 
+void hv_windows_exit_bugcheck(u64 code, u64 p1, u64 p2)
+{
+    if (!standalone_mu_active || !hv_windows_entered ||
+        __atomic_exchange_n(&hv_exit_faulted, 1, __ATOMIC_ACQ_REL))
+        return;
+    hv_windows_exit_record(&(struct hv_exit_record){.kind = HV_EXIT_BUGCHECK,
+                                                    .cpu = smp_id(),
+                                                    .where = hv_exit_where,
+                                                    .pc = p1,
+                                                    .esr = code,
+                                                    .addr = p2});
+}
+
 /* A trial's own observers: each CPU's last trap, the time of the last host tick. */
 static struct {
     u64 esr, elr, addr, spsr;
 } hv_trial_trap[MAX_CPUS];
 static u64 hv_trial_last_tick;
+static u32 hv_trial_adopted, hv_trial_seen;
+
+void hv_windows_trial_note_adopted(void)
+{
+    __atomic_fetch_add(&hv_trial_adopted, 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&hv_trial_seen, 0, __ATOMIC_RELAXED);
+}
+
+void hv_windows_trial_note_site(u32 insn, u64 out)
+{
+    if (!hv_windows_trial.active)
+        return;
+    u32 bit = hv_exit_seen_bit(insn, out);
+    if ((__atomic_load_n(&hv_trial_seen, __ATOMIC_RELAXED) & bit) != bit)
+        __atomic_fetch_or(&hv_trial_seen, bit, __ATOMIC_RELAXED);
+}
 
 void hv_windows_trial_note_trap(u64 esr, u64 elr, u64 far, u64 spsr)
 {
@@ -1912,7 +1941,7 @@ static void hv_windows_trial_stuck(u8 kind, int cpu)
         .where = hv_exit_where,
         .pc = hv_trial_trap[cpu].elr,
         .esr = hv_trial_trap[cpu].esr,
-        .addr = hv_trial_trap[cpu].addr,
+        .addr = hv_trial_trap[cpu].addr ? hv_trial_trap[cpu].addr : hv_wdt_breadcrumbs_read(cpu),
         .spsr = hv_trial_trap[cpu].spsr,
     };
     hv_windows_exit_record(&r);
@@ -1947,6 +1976,47 @@ void hv_windows_trial_watch(void)
     u64 now = mrs(CNTPCT_EL0);
     if (now > last && now - last > HV_TRIAL_STUCK_S * mrs(CNTFRQ_EL0))
         hv_windows_trial_stuck(HV_EXIT_NO_TICK, hv_tick_owner());
+}
+
+/*
+ * CPUs in the guest look after the host tick when they trap. Until the guest has started one -- and
+ * a resume from hibernation is that long on the boot CPU alone -- a CPU of aura's spin table does.
+ */
+static int hv_trial_watcher = -1;
+static bool hv_trial_watcher_stop;
+
+static void hv_windows_trial_watcher(void)
+{
+    while (!__atomic_load_n(&hv_trial_watcher_stop, __ATOMIC_ACQUIRE) &&
+           hv_windows_trial_observing()) {
+        hv_windows_trial_watch();
+        mdelay(100);
+    }
+}
+
+static void hv_windows_trial_watcher_start(void)
+{
+    int cpu = MAX_CPUS - 1;
+    if (!hv_windows_trial_observing())
+        return;
+    while (cpu >= 0 && (cpu == boot_cpu_idx || !smp_is_alive(cpu)))
+        cpu--;
+    if (cpu < 0 || mmu_init_secondary(cpu))
+        return;
+    __atomic_store_n(&hv_trial_last_tick, mrs(CNTPCT_EL0), __ATOMIC_RELEASE);
+    __atomic_store_n(&hv_trial_watcher_stop, false, __ATOMIC_RELEASE);
+    if (!smp_call0(cpu, hv_windows_trial_watcher))
+        hv_trial_watcher = cpu;
+}
+
+/* Before a CPU gets other work: true if it was the watcher, whose MMU is on already. */
+static bool hv_windows_trial_watcher_end(int cpu)
+{
+    if (cpu < 0 || cpu != hv_trial_watcher)
+        return false;
+    __atomic_store_n(&hv_trial_watcher_stop, true, __ATOMIC_RELEASE);
+    hv_trial_watcher = -1;
+    return true;
 }
 
 /* An hv_tick() stage boundary, for the fatal report and in a trial for the exit record. */
@@ -2885,6 +2955,7 @@ static int hv_start_session(void *entry, u64 regs[4])
     hv_status_guest_entered(mrs(CNTPCT_EL0), mrs(CNTFRQ_EL0));
     hv_nv2_cpu_arm();
     hv_refresh_pmccntr_fastpath();
+    hv_windows_trial_watcher_start();
     if (hv_standalone_mu_active()) {
         if (cpu_features->apple_sysregs_unlocked) {
             u64 sts = mrs(SYS_IMP_APL_L2C_ERR_STS);
@@ -2903,6 +2974,7 @@ static int hv_start_session(void *entry, u64 regs[4])
 
     hv_started_cpus[boot_cpu_idx] = false;
     spin_unlock(&bhl);
+    hv_windows_trial_watcher_end(hv_trial_watcher);
     int result = hv_join_cpus();
     if (!result) {
         if (!hv_windows_mtp_stop()) {
@@ -3107,12 +3179,13 @@ int hv_start_secondary(int cpu, void *entry, u64 regs[4])
      * A core that the guest turned off with PSCI CPU_OFF may still be on its
      * way out of hv_enter_secondary(); join that call before the next one.
      */
+    bool watcher = hv_windows_trial_watcher_end(cpu);
     u64 ignored;
     if (smp_wait_timed(cpu, &ignored, 1000) == SMP_TIMEOUT)
         return SMP_TIMEOUT;
 
     hv_setup_pending[cpu] = true;
-    int ret = mmu_init_secondary(cpu);
+    int ret = watcher ? 0 : mmu_init_secondary(cpu);
     if (ret)
         goto setup_failed;
     iodev_console_flush();
@@ -3256,7 +3329,13 @@ static void hv_windows_trial_tick(struct exc_info *ctx)
     if (hv_windows_trial_observing()) {
         __atomic_store_n(&hv_trial_last_tick, mrs(CNTPCT_EL0), __ATOMIC_RELEASE);
         hv_windows_exit_record(&(struct hv_exit_record){
-            .kind = HV_EXIT_TICK, .cpu = smp_id(), .pc = ctx->elr, .spsr = ctx->spsr});
+            .kind = HV_EXIT_TICK,
+            .cpu = smp_id(),
+            .pc = ctx->elr,
+            .esr = (u64)(u16)__atomic_load_n(&hv_trial_adopted, __ATOMIC_RELAXED) << 16 |
+                   __atomic_load_n(&hv_trial_seen, __ATOMIC_RELAXED),
+            .addr = hv_trial_trap[smp_id()].elr,
+            .spsr = ctx->spsr});
     }
     switch (hv_trial_step(&hv_windows_trial, mrs(CNTPCT_EL0), mrs(CNTFRQ_EL0))) {
         case HV_TRIAL_FEED:

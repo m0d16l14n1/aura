@@ -2773,6 +2773,7 @@ void hv_exc_sync(struct exc_info *ctx)
                     (hv_get_spsr() & 1)) {
                     u64 vec_va = hv_get_elr() - sizeof(u32);
                     msr(SP_EL1, mrs(SP_EL1) - ((hv_undef_trap_vector_insn(imm) >> 10) & 0xfff));
+                    hv_windows_trial_note_trap(esr, vec_va, 0, hv_get_spsr());
                     hv_el2_cause(HV_EL2_VEC);
                     if ((vec_va & 0x7ff) == 0x400)
                         el0_sync_pass_cpu[smp_id()]++;
@@ -2783,6 +2784,7 @@ void hv_exc_sync(struct exc_info *ctx)
                 }
             } else if (hv_undef_trap_site_insn(imm) && hv_gic_cpuif_active()) {
                 ctx->elr = hv_get_elr();
+                hv_windows_trial_note_trap(esr, ctx->elr, 0, hv_get_spsr());
                 if (hv_handle_t8142_pmu_site(ctx, imm)) {
                     hv_update_fiq(NULL);
                     hv_wdt_breadcrumb('s');
