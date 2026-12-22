@@ -19,7 +19,8 @@
  * TICK: ESR counts, from bit 16, the vectors found redirected before (a resumed guest), and has
  * the register accesses since then (enum hv_exit_seen); the address is the CPU's last trap.
  *
- * BUGCHECK: ESR is the code, the PC its first parameter, the address its second.
+ * BUGCHECK: ESR is the code, the PC its first parameter, the address its second. SPSR has the low
+ * bits of the interrupt this CPU was servicing, 0xff for none.
  *
  * LOCK and NO_TICK: a trap without an address has the CPU's last breadcrumbs (hv_wdt.c) there.
  *

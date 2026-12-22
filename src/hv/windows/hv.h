@@ -124,6 +124,7 @@ void hv_t8152_vspi_refresh(void);
 /* Withdraw or migrate pending hardware SPIs after GICD_ICENABLER / GICD_IROUTER writes. */
 void hv_gic_spi_disable(u32 intid);
 void hv_gic_spi_reroute(u32 intid);
+int hv_gic_cpuif_active_intid(void);
 void hv_kick_cpu(int cpu);
 /* Reset the machine only after NVMe is shut down; otherwise park (see hv.c). */
 void hv_safe_reset(const char *why) __attribute__((noreturn));

@@ -1894,7 +1894,8 @@ void hv_windows_exit_bugcheck(u64 code, u64 p1, u64 p2)
                                                     .where = hv_exit_where,
                                                     .pc = p1,
                                                     .esr = code,
-                                                    .addr = p2});
+                                                    .addr = p2,
+                                                    .spsr = (u64)hv_gic_cpuif_active_intid()});
 }
 
 /* A trial's own observers: each CPU's last trap, the time of the last host tick. */
