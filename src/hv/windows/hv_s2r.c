@@ -153,8 +153,10 @@ void hv_s2r_test_start(u64 now, u64 freq)
         return;
     }
     hv_s2r_test_begin(&hv_s2r_test, now, freq);
-    printf("HV: s2r: test: steps 0x%x one after the other from %u s\n", hv_s2r_test.steps,
-           hv_s2r_test.start_s);
+    printf("HV: s2r: test: from %u s, steps", hv_s2r_test.start_s);
+    for (const u8 *step = hv_s2r_test.order; *step != HV_S2R_TEST_NONE; step++)
+        printf(" %u", *step);
+    printf("\n");
 }
 
 bool hv_s2r_test_armed(void)
@@ -165,11 +167,6 @@ bool hv_s2r_test_armed(void)
 enum hv_s2r_test_step hv_s2r_test_now(void)
 {
     return (enum hv_s2r_test_step)__atomic_load_n(&hv_s2r_test_open, __ATOMIC_ACQUIRE);
-}
-
-bool hv_s2r_test_cycles(void)
-{
-    return hv_s2r_test_has(&hv_s2r_test, HV_S2R_TEST_CYCLE);
 }
 
 static bool hv_s2r_test_passed(void)
@@ -212,16 +209,26 @@ void hv_s2r_test_closed(void)
            result[hv_s2r_test.result[hv_s2r_test.step] & 3]);
 }
 
-bool hv_s2r_test_record(u64 *esr, u64 *addr)
+u32 hv_s2r_test_results(void)
 {
     u32 results = 0;
 
-    if (!hv_s2r_test.step)
-        return false;
     for (u32 i = 1; i < HV_S2R_TEST_STEPS; i++)
         results |= (u32)(hv_s2r_test.result[i] & 3) << (2 * (i - 1));
+    return results;
+}
+
+bool hv_s2r_test_started(void)
+{
+    return hv_s2r_test.step != HV_S2R_TEST_NONE;
+}
+
+bool hv_s2r_test_record(u64 *esr, u64 *addr)
+{
+    if (!hv_s2r_test_started())
+        return false;
     hv_s2r_cpu_test_record(esr, addr);
-    *addr |= results | (u64)hv_s2r_test.step << 8;
+    *addr |= hv_s2r_test_results() | (u64)hv_s2r_test.step << 8;
     return true;
 }
 

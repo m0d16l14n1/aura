@@ -12,7 +12,9 @@
  * not say which one it was. A payload line wins2rtest=<seconds>[:<steps>] in a bounded trial
  * (hv_trial.h) runs them apart instead: from <seconds> after the guest's start, aura opens an epoch
  * of its own for each step in <steps>, closes it when the step has passed often enough, failed or
- * run out of time, and goes on with the next. After a failure nothing more runs.
+ * run out of time, and goes on with the next. After a failure nothing more runs. <steps> has one
+ * digit for each step, in the order they run: 1342 leaves the one that is most likely to end the
+ * session for last, so that the others have had their turn.
  *
  * The guest does not take part: its own requests for an epoch are refused while the line is there,
  * and the SoC never sleeps. Without the line, or in a boot that is not a trial, nothing changes.
@@ -22,14 +24,14 @@
  */
 enum hv_s2r_test_step {
     HV_S2R_TEST_NONE,
-    HV_S2R_TEST_REHEARSE, /* bit 0 of <steps>: save, clobber and restore each core's registers */
-    HV_S2R_TEST_CYCLE,    /* bit 1: one core at a time loses its power */
-    HV_S2R_TEST_PART,     /* bit 2: all but the boot core and one core of each other cluster */
-    HV_S2R_TEST_WHOLE,    /* bit 3: all but the boot core */
+    HV_S2R_TEST_REHEARSE, /* 1: save, clobber and restore each core's registers */
+    HV_S2R_TEST_CYCLE,    /* 2: one core at a time loses its power */
+    HV_S2R_TEST_PART,     /* 3: all but the boot core and one core of each other cluster */
+    HV_S2R_TEST_WHOLE,    /* 4: all but the boot core */
     HV_S2R_TEST_STEPS,
 };
 
-#define HV_S2R_TEST_ALL   0xf
+#define HV_S2R_TEST_ORDER "1342"
 #define HV_S2R_TEST_MAX_S 3000
 /* Between two epochs, and the least time one stays open. */
 #define HV_S2R_TEST_GAP_S 3
@@ -52,9 +54,10 @@ enum hv_s2r_test_result {
 };
 
 struct hv_s2r_test {
-    u32 start_s; /* 0: no test */
-    u32 steps;
-    u32 step; /* the open one, or the last one */
+    u32 start_s;                 /* 0: no test */
+    u8 order[HV_S2R_TEST_STEPS]; /* ends with HV_S2R_TEST_NONE */
+    u32 pos;                     /* the next one in order[] */
+    u32 step;                    /* the open one, or the last one */
     bool open;
     bool done;
     u64 next;         /* when to look for the next step */
@@ -68,31 +71,34 @@ static inline u32 hv_s2r_test_budget_s(u32 step)
     return step == HV_S2R_TEST_REHEARSE ? 20 : step == HV_S2R_TEST_CYCLE ? 45 : 60;
 }
 
-static inline bool hv_s2r_test_has(const struct hv_s2r_test *t, u32 step)
+/* The steps, each at most once: false for anything else. */
+static inline bool hv_s2r_test_order(const char *s, struct hv_s2r_test *t)
 {
-    return step > HV_S2R_TEST_NONE && step < HV_S2R_TEST_STEPS && (t->steps >> (step - 1) & 1);
+    u32 seen = 0, n = 0;
+
+    for (; *s && *s != '\n'; s++) {
+        u32 step = (u32)(*s - '0');
+
+        if (step <= HV_S2R_TEST_NONE || step >= HV_S2R_TEST_STEPS || (seen >> step & 1))
+            return false;
+        seen |= 1u << step;
+        t->order[n++] = (u8)step;
+    }
+    return n;
 }
 
-/* wins2rtest=<seconds>[:<steps>], decimal: true and *t set only for a line that is right. */
+/* wins2rtest=<seconds>[:<steps>]: true and *t set only for a line that is right. */
 static inline bool hv_s2r_test_parse(const char *s, struct hv_s2r_test *t)
 {
-    u32 v[2] = {0, HV_S2R_TEST_ALL};
+    struct hv_s2r_test new = {0};
 
-    for (int i = 0; i < 2; i++) {
-        int digits = 0;
-
-        v[i] = 0;
-        for (; *s >= '0' && *s <= '9' && digits < 5; s++, digits++)
-            v[i] = v[i] * 10 + (u32)(*s - '0');
-        if (!digits)
-            return false;
-        if (i || *s != ':')
-            break;
-        s++;
-    }
-    if ((*s && *s != '\n') || !v[0] || v[0] > HV_S2R_TEST_MAX_S || !v[1] || v[1] > HV_S2R_TEST_ALL)
+    for (int digits = 0; *s >= '0' && *s <= '9' && digits < 5; s++, digits++)
+        new.start_s = new.start_s * 10 + (u32)(*s - '0');
+    if (!new.start_s || new.start_s > HV_S2R_TEST_MAX_S || (*s && *s != '\n' && *s != ':'))
         return false;
-    *t = (struct hv_s2r_test){.start_s = v[0], .steps = v[1]};
+    if (!hv_s2r_test_order(*s == ':' ? s + 1 : HV_S2R_TEST_ORDER, &new))
+        return false;
+    *t = new;
     return true;
 }
 
@@ -126,14 +132,13 @@ static inline enum hv_s2r_test_event hv_s2r_test_tick(struct hv_s2r_test *t, u64
     if (now < t->next)
         return HV_S2R_TEST_NOTHING;
 
-    u32 step = t->step + 1;
+    u32 step = t->order[t->pos];
 
-    while (step < HV_S2R_TEST_STEPS && !hv_s2r_test_has(t, step))
-        step++;
-    if (step >= HV_S2R_TEST_STEPS) {
+    if (step == HV_S2R_TEST_NONE) {
         t->done = true;
         return HV_S2R_TEST_NOTHING;
     }
+    t->pos++;
     t->step = step;
     t->open = true;
     t->since = now;
@@ -159,8 +164,9 @@ static inline u8 hv_s2r_test_where(u32 step, u32 phase)
 enum hv_s2r_test_fail {
     HV_S2R_FAIL_LOST = 1, /* a core did not come back: bits 0..7 its state, 8 off, 9 off now */
     HV_S2R_FAIL_DIFFERS,  /* a register did: bits 0..15 its index, 0xffff for one of EL2's */
-    HV_S2R_FAIL_NOT_OFF,  /* came back, but was never off: bits 0..7 its state */
+    HV_S2R_FAIL_NOT_OFF,  /* came back, but was never seen off: bits 0..7 its state */
     HV_S2R_FAIL_FREEZE,   /* not all of the cores: bits 0..9 went down, 10..19 were off */
+    HV_S2R_FAIL_TWICE,    /* through its reset again for one request: bits 0..7 its state */
 };
 
 static inline u32 hv_s2r_test_fail_word(enum hv_s2r_test_fail what, u32 details)
@@ -174,13 +180,15 @@ void hv_s2r_test_start(u64 now, u64 freq);
 bool hv_s2r_test_armed(void);
 /* The step whose epoch is open, HV_S2R_TEST_NONE outside of the test. */
 enum hv_s2r_test_step hv_s2r_test_now(void);
-/* Whether the test power-cycles single cores before it freezes them together. */
-bool hv_s2r_test_cycles(void);
 enum hv_s2r_test_event hv_s2r_test_poll(u64 now, u64 freq);
 /* After the epoch of a CLOSE has ended. */
 void hv_s2r_test_closed(void);
 /* For the tick's record once the first step has started: the counts and results so far. */
 bool hv_s2r_test_record(u64 *esr, u64 *addr);
+/* Two bits of enum hv_s2r_test_result for each step, HV_S2R_TEST_REHEARSE lowest. */
+u32 hv_s2r_test_results(void);
+/* Whether its first step has begun. */
+bool hv_s2r_test_started(void);
 /* Bits 0..3 the number of cores that passed the rehearsal, 4..7 its last enum hv_vcpu_refusal. */
 u8 hv_s2r_test_rehearsed(void);
 

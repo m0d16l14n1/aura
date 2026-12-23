@@ -55,6 +55,7 @@
 #include "utils.h"
 #include "wdt.h"
 #include "hv_s2r.h"
+#include "hv_s2r_cpu.h"
 #include "hv_s2r_test.h"
 #include "hv_s2r_mtp.h"
 #include "hv_s2r_soc.h"
@@ -1873,6 +1874,37 @@ static void hv_windows_exit_record(const struct hv_exit_record *r)
     pmu_set_win_detail(0, raw, sizeof(raw));
 }
 
+/*
+ * The rest of an SError's record. Reading the L2's error registers can fault, so the record is in
+ * the PMU by now; their values stay as they are.
+ */
+static void hv_windows_exit_serror(struct hv_exit_record *r)
+{
+    u64 elr = mrs(ELR_EL2), spsr = mrs(SPSR_EL2), esr = mrs(ESR_EL2), far = mrs(FAR_EL2);
+    struct hv_exit_s2r_serror s = {.results = hv_s2r_test_results()};
+    const char *name;
+    u8 raw[HV_EXIT_RECORD_LEN];
+
+    s.l2c = hv_fatal_apl_err_read(0, &name, &s.l2c_sts) &&
+            hv_fatal_apl_err_read(1, &name, &s.l2c_adr);
+    msr(ELR_EL2, elr);
+    msr(SPSR_EL2, spsr);
+    msr(ESR_EL2, esr);
+    msr(FAR_EL2, far);
+
+    hv_s2r_cpu_fault(&s);
+    if (!(r->esr & HV_EXIT_SERROR_ISS) && (s.attempts || hv_s2r_test_started())) {
+        r->kind = HV_EXIT_S2R_SERROR;
+        r->esr = hv_exit_s2r_serror_word(&s);
+        r->addr = s.l2c_adr;
+        r->spsr &= ~(u64)hv_exit_s2r_passed(~0u / 3);
+    } else if (!r->addr) {
+        r->addr = s.l2c_adr;
+    }
+    hv_exit_record_encode(r, raw);
+    pmu_set_win_detail(0, raw, sizeof(raw));
+}
+
 void hv_windows_exit_fault(u8 kind, u64 pc, u64 esr, u64 addr, u64 spsr)
 {
     if (!standalone_mu_active || !hv_windows_entered ||
@@ -1886,7 +1918,7 @@ void hv_windows_exit_fault(u8 kind, u64 pc, u64 esr, u64 addr, u64 spsr)
         .pc = own ? pc - (u64)_base : pc,
         .esr = esr,
         .addr = addr,
-        .spsr = spsr,
+        .spsr = spsr | hv_exit_s2r_passed(hv_s2r_test_results()),
     };
     hv_windows_exit_record(&r);
     pmu_set_win_note(own ? PMU_WIN_OWN_FAULT : PMU_WIN_GUEST_FAULT);
@@ -1894,6 +1926,8 @@ void hv_windows_exit_fault(u8 kind, u64 pc, u64 esr, u64 addr, u64 spsr)
         __atomic_store_n(&hv_windows_trial.ending, true, __ATOMIC_RELEASE);
         wdt_arm_backstop(HV_TRIAL_FAULT_S);
     }
+    if (kind == HV_EXIT_GUEST_SERROR || kind == HV_EXIT_OWN_SERROR)
+        hv_windows_exit_serror(&r);
 }
 
 void hv_windows_exit_bugcheck(u64 code, u64 where, u64 what)

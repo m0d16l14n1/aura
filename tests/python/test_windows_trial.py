@@ -129,7 +129,7 @@ int main(void)
     assert(!memcmp(raw, want, sizeof(raw)));
 
     /* only what ends the session stays; every kind fits its four bits */
-    for (int k = HV_EXIT_START; k <= HV_EXIT_BUGCHECK; k++)
+    for (int k = HV_EXIT_START; k <= HV_EXIT_BUGCHECK; k++) /* the others: test_windows_s2r_test.py */
         assert(hv_exit_kind_is_fault(k) ==
                ((k >= HV_EXIT_GUEST_SYNC && k <= HV_EXIT_RESET) || k == HV_EXIT_BUGCHECK));
     assert(HV_EXIT_BUGCHECK < 16);

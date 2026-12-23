@@ -503,7 +503,8 @@ def test_freeze_order():
     assert "return" not in freeze[freeze.index("s2r_cpu_ask("):freeze.index("s2r_cpu_done(i)")]
     # with a whole cluster down, no read of a core's own registers
     assert "smp_cycle_status" not in freeze and "smp_cycle_is_off" not in freeze
-    assert "whole ? smp_cycle_pmgr_off(i) : smp_cycle_is_off(i)" in src
+    wait = body(src, "static u64 s2r_freeze_wait_off(")
+    assert "smp_cycle_pmgr_off(" in wait and "smp_cycle_is_off(" not in wait
     assert "smp_cycle_status" not in body(src, "static bool s2r_cpu_back(")
 
     # a whole cluster only after a freeze in part, and only with words that are known to answer
@@ -511,9 +512,9 @@ def test_freeze_order():
     whole = attempt.index("s2r_freeze(others, true);")
     assert attempt.count(", true);") == 1
     assert attempt.index("hv_s2r_freeze_decide(") < attempt.index("s2r_freeze_part_ok") < whole
-    # outside of the test (step 0) both hold: `cycled` is false only in a test without single cycles
+    # outside of the test (step 0) both hold: a step of the test does not wait for the others
     assert "step ? step == HV_S2R_TEST_WHOLE : part != others && s2r_freeze_part_ok" in attempt
-    assert "bool cycled = !step || hv_s2r_test_cycles();" in attempt
+    assert "bool cycled = !step;" in attempt
     assert attempt.index("if (!cycled || !(others & ~s2r_cpu_pmgr_ok))") < whole
 
     # the core holds only after it said that it is back

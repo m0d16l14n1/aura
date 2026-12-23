@@ -48,9 +48,10 @@
  *     core then does not go down, all come back.
  * 11. With its last core, a cluster may go off, and a read of a core's own registers then hangs
  *     the bus.  So the freeze first leaves one core up in each cluster without the boot core,
- *     and takes the whole cluster only after that worked.  With a whole cluster down only the
- *     power manager's words are read, and only if they were seen to follow each core's own
- *     status on its way off before.
+ *     and takes the whole cluster only after that worked.  A freeze reads only the power
+ *     manager's words, and in standby takes a whole cluster only if they were seen to follow
+ *     each core's own status on its way off before.  That a core was off is known once it is
+ *     back, by the way it came.
  * 12. Cores started at once hide which of them failed.  They are started one by one, each
  *     waited for, and the others are still started if one is lost.
  * 13. A core that is back would run the guest while others are off, and an interrupt it sends
@@ -58,6 +59,10 @@
  * 14. What a cluster keeps for itself, its clock state for one, may come back different.  Nothing
  *     here checks that.  The cluster words read while all are down are printed, which tells
  *     whether the cluster went off at all.
+ * 15. A core that is off comes back by itself, through its reset, before it is started.  Alone
+ *     it runs the guest on, with its stop request still set, and is started all the same.  If it
+ *     goes off once more in between, it wakes into a context that is used up: it stays at EL2,
+ *     and the session ends.
  *
  * Kept free of other aura headers so the host tests can compile it alone.
  */
@@ -222,6 +227,9 @@ unsigned long long hv_s2r_cpu_cores(void);
 int hv_s2r_cpu_passed(unsigned int step);
 int hv_s2r_cpu_stopped(void);
 void hv_s2r_cpu_test_record(unsigned long *esr, unsigned long *addr);
+/* The attempt an SError meets, or the last one before it (hv_exit_record.h). */
+struct hv_exit_s2r_serror;
+void hv_s2r_cpu_fault(struct hv_exit_s2r_serror *s);
 /* From hv_s2r_idle().  `proven` has the cores whose registers passed the rehearsal. */
 void hv_s2r_cpu_idle(int standby, unsigned long long proven);
 struct hv_s2r_report;
