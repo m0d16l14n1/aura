@@ -156,3 +156,38 @@ def test_a_core_that_gives_up_gets_everything_back():
     tail = down[down.index('cpu_wfi_stateless();'):]
     assert 'reg_set(SYS_IMP_APL_UPMCR0, c->upmcr0 & UPMCR0_IMODE);' in tail
     assert 'write32(debug + ED_EDPRCR, c->edprcr);' in tail
+
+
+def test_the_results_outlive_a_restart_the_guest_asks_for():
+    exit_ = body(HV, 'hv_windows_system_exit')
+    call = exit_[exit_.index('.kind = HV_EXIT_CALL'):]
+    assert call.index('hv_s2r_test_record(&r.esr, &r.addr)') < call.index('hv_s2r_test_rehearsed()') \
+        < call.index('hv_windows_exit_record(&r);') < call.index('hv_exit_step(')
+
+
+def test_why_freezes_were_not_taken(tmp_path):
+    source = r'''
+#include <assert.h>
+#include "hv_s2r_cpu.h"
+int main(void)
+{
+    unsigned int not[HV_S2R_FREEZE_VERDICTS] = {0};
+
+    assert(hv_s2r_freeze_not_byte(not) == 0);
+    not[HV_S2R_FREEZE_OK] = 99; /* never a reason */
+    assert(hv_s2r_freeze_not_byte(not) == 0);
+    not[HV_S2R_FREEZE_TIMER] = 1;
+    assert(hv_s2r_freeze_not_byte(not) == (1 << 3 | HV_S2R_FREEZE_TIMER));
+    not[HV_S2R_FREEZE_AWAKE] = 5999;
+    assert(hv_s2r_freeze_not_byte(not) == (13 << 3 | HV_S2R_FREEZE_AWAKE));
+    not[HV_S2R_FREEZE_PENDING] = ~0u;
+    assert(hv_s2r_freeze_not_byte(not) == (31 << 3 | HV_S2R_FREEZE_PENDING));
+    assert(HV_S2R_FREEZE_VERDICTS <= 8);
+    return 0;
+}
+'''
+    binary = tmp_path / 'not'
+    subprocess.run(['cc', '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function',
+                    '-Wno-unused-parameter', '-I', str(SRC), '-x', 'c', '-', '-o', str(binary)],
+                   input=source, text=True, check=True)
+    subprocess.run([str(binary)], check=True)

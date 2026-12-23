@@ -3333,9 +3333,14 @@ void hv_windows_system_exit(bool reset)
     __atomic_store_n(&hv_windows_trial.ending, true, __ATOMIC_RELEASE);
     if (hv_windows_trial.active)
         wdt_arm_backstop(HV_TRIAL_EXIT_S);
-    if (standalone_mu_active)
-        hv_windows_exit_record(&(struct hv_exit_record){
-            .kind = HV_EXIT_CALL, .cpu = smp_id(), .where = hv_exit_where, .pc = hv_get_elr()});
+    if (standalone_mu_active) {
+        struct hv_exit_record r = {
+            .kind = HV_EXIT_CALL, .cpu = smp_id(), .where = hv_exit_where, .pc = hv_get_elr()};
+        /* The console of a guest that ran is not saved: this is what is left of the test. */
+        if (hv_s2r_test_record(&r.esr, &r.addr))
+            r.spsr = hv_s2r_test_rehearsed();
+        hv_windows_exit_record(&r);
+    }
     /* First of all: an exit that stops while the guest CPUs are collected is not a guest that
      * never asked for one. Disarm S2R/standby immediately so no idle core starts a sleep. */
     hv_s2r_soc_disarm();

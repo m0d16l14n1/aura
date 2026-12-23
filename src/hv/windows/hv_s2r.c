@@ -29,6 +29,7 @@ static bool hv_s2r_standby_locked_off;
 static struct hv_s2r_rehearsal *hv_s2r_rehearsals; /* MAX_CPUS of them */
 static bool hv_s2r_rehearsing;
 static u64 hv_s2r_cpus_ok; /* this epoch, by CPU index */
+static u64 hv_s2r_test_cpus; /* the same of all the test's epochs */
 static u32 hv_s2r_count_ok;
 static u32 hv_s2r_count_refused;
 static u32 hv_s2r_last_refusal;
@@ -224,6 +225,15 @@ bool hv_s2r_test_record(u64 *esr, u64 *addr)
     return true;
 }
 
+u8 hv_s2r_test_rehearsed(void)
+{
+    u64 cpus = __atomic_load_n(&hv_s2r_test_cpus, __ATOMIC_RELAXED) |
+               __atomic_load_n(&hv_s2r_cpus_ok, __ATOMIC_RELAXED);
+
+    return (u8)(__atomic_load_n(&hv_s2r_last_refusal, __ATOMIC_RELAXED) << 4 |
+                (__builtin_popcountll(cpus) & 0xf));
+}
+
 /* What the steps run as: the payload's mode in the test, which the guest does not lower. */
 static enum hv_s2r_mode hv_s2r_run_mode(void)
 {
@@ -272,6 +282,7 @@ void hv_s2r_epoch_end(void)
     u32 ok = __atomic_exchange_n(&hv_s2r_count_ok, 0, __ATOMIC_RELAXED);
     u32 refused = __atomic_exchange_n(&hv_s2r_count_refused, 0, __ATOMIC_RELAXED);
     u64 cpus = __atomic_exchange_n(&hv_s2r_cpus_ok, 0, __ATOMIC_RELAXED);
+    __atomic_or_fetch(&hv_s2r_test_cpus, cpus, __ATOMIC_RELAXED);
     struct hv_s2r_report r = {
         .armed = 1,
         .mode = mode,

@@ -96,6 +96,7 @@ static u32 s2r_freeze_not[HV_S2R_FREEZE_VERDICTS];
 
 /* Not per epoch: for the marks of the attempts and the tick's record (hv_s2r_test.h). */
 static u32 s2r_attempts, s2r_stayed_up, s2r_all_parts, s2r_all_wholes;
+static u32 s2r_all_not[HV_S2R_FREEZE_VERDICTS];
 
 /* The context and an uncached wake stack: read with the MMU off (failure mode 5). */
 static struct s2r_cpu *s2r_cpu_alloc(void)
@@ -193,7 +194,8 @@ void hv_s2r_cpu_test_record(unsigned long *esr, unsigned long *addr)
 {
     *esr = (u64)min(s2r_stayed_up, 15U) << 28 | ((u64)s2r_cpu_last & 0xf) << 24 |
            (u64)(s2r_attempts & 0xfff) << 12 | (s2r_cpu_seen & 0xfff);
-    *addr = (u64)min(s2r_all_parts, 255U) << 16 | (u64)min(s2r_all_wholes, 255U) << 24;
+    *addr = (u64)min(s2r_all_parts, 255U) << 16 | (u64)min(s2r_all_wholes, 255U) << 24 |
+            (u64)hv_s2r_freeze_not_byte(s2r_all_not) << 32;
 }
 
 /*
@@ -856,6 +858,7 @@ static void s2r_freeze_try(enum hv_s2r_test_step step, u64 proven, u64 now)
 
     if (verdict != HV_S2R_FREEZE_OK) {
         s2r_freeze_not[verdict]++;
+        s2r_all_not[verdict]++;
         s2r_cpu_due = now + s.freq / 100; /* the moment may come soon */
         return;
     }

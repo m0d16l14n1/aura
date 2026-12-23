@@ -31,8 +31,11 @@
  * S2R_TICK: ESR has the attempts with a core that stayed up in bits 28..31 (15: or more), the CPU
  * last asked in bits 24..27, the attempts so far in bits 12..23 and the cores that came back whole
  * in bits 0..11; the address has two bits per step from bit 0 (enum
- * hv_s2r_test_result), the step in bits 8..11 and the freezes in part and whole from bits 16
- * and 24.
+ * hv_s2r_test_result), the step in bits 8..11, the freezes in part and whole from bits 16
+ * and 24, and from bit 32 why most others were not taken (hv_s2r_freeze_not_byte()).
+ *
+ * CALL: without the test of the standby steps, ESR, the address and SPSR are zero. After it, the
+ * first two are as in S2R_TICK, and SPSR is hv_s2r_test_rehearsed().
  *
  * S2R_FAIL: ESR is hv_s2r_test_fail_word(); the PC and the address are the value a register had and
  * the one it came back with, or the cores asked and those that came back.

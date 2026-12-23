@@ -135,6 +135,22 @@ struct hv_s2r_freeze_state {
 /* The freeze should take under 20 ms.  This leaves room for a core or two that are slow. */
 #define HV_S2R_FREEZE_HEADROOM_MS 200
 
+/* For a record: the verdict most freezes were not taken for in bits 0..2, and in bits 3..7 how
+ * often that was, as the number of bits of the count.  0: none was refused. */
+static inline unsigned char hv_s2r_freeze_not_byte(const unsigned int not[HV_S2R_FREEZE_VERDICTS])
+{
+    unsigned int most = HV_S2R_FREEZE_OK, bits = 0;
+
+    for (unsigned int v = HV_S2R_FREEZE_OK + 1; v < HV_S2R_FREEZE_VERDICTS; v++)
+        if (not[v] && (most == HV_S2R_FREEZE_OK || not[v] > not[most]))
+            most = v;
+    if (most == HV_S2R_FREEZE_OK)
+        return 0;
+    for (unsigned int n = not[most]; n; n >>= 1)
+        bits++;
+    return (unsigned char)((bits < 31 ? bits : 31) << 3 | most);
+}
+
 static inline enum hv_s2r_freeze_verdict hv_s2r_freeze_decide(const struct hv_s2r_freeze_state *s)
 {
     if (!s->others || (s->others & ~s->proven))

@@ -181,6 +181,8 @@ enum hv_s2r_test_event hv_s2r_test_poll(u64 now, u64 freq);
 void hv_s2r_test_closed(void);
 /* For the tick's record once the first step has started: the counts and results so far. */
 bool hv_s2r_test_record(u64 *esr, u64 *addr);
+/* Bits 0..3 the number of cores that passed the rehearsal, 4..7 its last enum hv_vcpu_refusal. */
+u8 hv_s2r_test_rehearsed(void);
 
 /* hv.c: one attempt of the boot core in the exit record; no-ops outside of a trial. */
 void hv_windows_s2r_mark(u32 step, int cpu, u64 cores, u32 attempt);
