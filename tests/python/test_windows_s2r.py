@@ -483,7 +483,11 @@ def test_power_cycle_order():
     # a lost core stays armed
     assert "disarm" not in back and "s2r_cpu_done" not in back
     boot = body(src, "static void s2r_cpu_power_cycle(")
-    assert re.search(r"if \(!s2r_cpu_back\(cpu, off\)\)\s*return;", boot)
+    assert re.search(r"if \(!s2r_cpu_back\(cpu, off\)\) \{\s*hv_windows_s2r_mark_end\(\);\s*return;",
+                     boot)
+    # and only a core that came back is compared, disarmed and counted
+    assert boot.index("s2r_cpu_back(cpu, off)") < boot.index("s2r_cpu_whole(") < boot.index(
+        "s2r_cpu_done(cpu);") < boot.index("s2r_cpu_ok++;")
 
 
 def test_freeze_order():
@@ -507,7 +511,10 @@ def test_freeze_order():
     whole = attempt.index("s2r_freeze(others, true);")
     assert attempt.count(", true);") == 1
     assert attempt.index("hv_s2r_freeze_decide(") < attempt.index("s2r_freeze_part_ok") < whole
-    assert attempt.index("if (!(others & ~s2r_cpu_pmgr_ok))") < whole
+    # outside of the test (step 0) both hold: `cycled` is false only in a test without single cycles
+    assert "step ? step == HV_S2R_TEST_WHOLE : part != others && s2r_freeze_part_ok" in attempt
+    assert "bool cycled = !step || hv_s2r_test_cycles();" in attempt
+    assert attempt.index("if (!cycled || !(others & ~s2r_cpu_pmgr_ok))") < whole
 
     # the core holds only after it said that it is back
     cycle = body(src, "static void s2r_cpu_cycle(")
@@ -536,9 +543,12 @@ def test_exit_reports_the_last_epoch():
     """Failure modes 8 and 11: what EXIT gives back, and when the word changes."""
     hv = no_comments((WIN / "hv.c").read_text())
     exit_ = body(body(hv, "u64 hv_standby_ctl(u64 op)"), "if (op == HV_STANDBY_CTL_EXIT)")
-    # the epoch ends (and its word is made) before the answer, on every EXIT, epoch or not
-    assert exit_.index("hv_s2r_epoch_end();") < exit_.rindex("return hv_s2r_exit_word();")
+    # the epoch ends (and its word is made) before the answer, on every EXIT, epoch or not; only
+    # the test of the steps, which has its own epochs, keeps the guest from ending one
+    assert re.search(r"if \(!hv_s2r_test_armed\(\)\)\s*hv_standby_leave\(\);", exit_)
+    assert exit_.index("hv_standby_leave();") < exit_.rindex("return hv_s2r_exit_word();")
     assert "return 1;" not in exit_
+    assert body(hv, "static void hv_standby_leave(void)\n{").count("hv_s2r_epoch_end();") == 1
 
     s2r = no_comments((WIN / "hv_s2r.c").read_text())
     word = body(s2r, "u32 hv_s2r_exit_word(void)")

@@ -6,6 +6,7 @@
 #include "hv.h"
 #include "hv_s2r.h"
 #include "hv_s2r_soc.h"
+#include "hv_s2r_test.h"
 #include "hv_soc_sleep.h"
 #include "hv_vcpu_snapshot.h"
 #include "hv_vgic.h"
@@ -33,6 +34,8 @@
 #define ED_EDLAR  0xfb0
 #define ED_KEY    0xc5acce55
 
+#define UPMCR0_IMODE (7ULL << 16)
+
 struct s2r_el2 {
 #define X(name, bits) u64 v_##name;
     HV_S2R_EL2_REGS(X)
@@ -45,6 +48,8 @@ struct s2r_cpu {
     /* Read with the MMU off (failure mode 5). */
     u64 mair, tcr, ttbr0, ttbr1, sctlr;
     u64 sp; /* hv_s2r_ctx_call() */
+    u64 upmcr0; /* put back if the core gives up; its debug hold too */
+    u32 edprcr;
 
     u32 state; /* enum hv_s2r_cpu_state */
     u32 cancel;
@@ -88,6 +93,9 @@ static u8 s2r_freeze_cluster[MAX_CPUS];
 static bool s2r_freeze_part_ok, s2r_freeze_whole_ok, s2r_freeze_no_whole;
 static u32 s2r_freeze_parts, s2r_freeze_wholes, s2r_freeze_undone;
 static u32 s2r_freeze_not[HV_S2R_FREEZE_VERDICTS];
+
+/* Not per epoch: for the marks of the attempts and the tick's record (hv_s2r_test.h). */
+static u32 s2r_attempts, s2r_stayed_up, s2r_all_parts, s2r_all_wholes;
 
 /* The context and an uncached wake stack: read with the MMU off (failure mode 5). */
 static struct s2r_cpu *s2r_cpu_alloc(void)
@@ -153,6 +161,52 @@ void hv_s2r_cpu_limit(int cycle, int freeze)
         s2r_freeze_others = 0;
     if (!cycle)
         __atomic_store_n(&s2r_cpu_on, false, __ATOMIC_RELEASE);
+}
+
+unsigned long long hv_s2r_cpu_cores(void)
+{
+    u64 cores = 0;
+
+    for (int i = 0; i < MAX_CPUS; i++)
+        if (s2r_cpus[i])
+            cores |= BIT(i);
+    return cores;
+}
+
+int hv_s2r_cpu_passed(unsigned int step)
+{
+    u64 cores = hv_s2r_cpu_cores();
+
+    if (step == HV_S2R_TEST_CYCLE)
+        return s2r_cpu_ok_mask == cores && s2r_cpu_ok >= 2 * (u32)__builtin_popcountll(cores);
+    if (step == HV_S2R_TEST_PART)
+        return s2r_freeze_parts >= 5;
+    return step == HV_S2R_TEST_WHOLE && s2r_freeze_wholes >= 5;
+}
+
+int hv_s2r_cpu_stopped(void)
+{
+    return s2r_cpu_armed && !__atomic_load_n(&s2r_cpu_on, __ATOMIC_ACQUIRE);
+}
+
+void hv_s2r_cpu_test_record(unsigned long *esr, unsigned long *addr)
+{
+    *esr = (u64)min(s2r_stayed_up, 15U) << 28 | ((u64)s2r_cpu_last & 0xf) << 24 |
+           (u64)(s2r_attempts & 0xfff) << 12 | (s2r_cpu_seen & 0xfff);
+    *addr = (u64)min(s2r_all_parts, 255U) << 16 | (u64)min(s2r_all_wholes, 255U) << 24;
+}
+
+/*
+ * A core that is not off in time and runs on.  In standby nothing should keep one up, so that is a
+ * failure there.  On the desktop of the test an interrupt may: counted, and tried again.
+ */
+static bool s2r_may_stay_up(void)
+{
+    if (!hv_s2r_test_now())
+        return false;
+    if (!s2r_stayed_up++)
+        printf("HV: s2r: test: a core stayed up; tried again\n");
+    return true;
 }
 
 /* ---- the core that goes down ---- */
@@ -238,9 +292,11 @@ static u64 s2r_cpu_down(void *arg)
     msr(SYS_CNTP_CTL_EL02, S2R_TIMER_MASKED);
     msr(SYS_CNTV_CTL_EL02, S2R_TIMER_MASKED);
     msr(SYS_IMP_APL_PMCR0, 0);
-    reg_clr(SYS_IMP_APL_UPMCR0, 7ULL << 16);
+    c->upmcr0 = mrs(SYS_IMP_APL_UPMCR0);
+    msr(SYS_IMP_APL_UPMCR0, c->upmcr0 & ~UPMCR0_IMODE);
     sysop("isb");
     write32(debug + ED_EDLAR, ED_KEY);
+    c->edprcr = read32(debug + ED_EDPRCR);
     write32(debug + ED_EDPRCR, 0);
     reg_set(SYS_IMP_APL_DEEP_SLEEP_EL1, DEEP_SLEEP_ENABLE);
     s2r_cpu_set(c, HV_S2R_CPU_DOWN);
@@ -252,6 +308,9 @@ static u64 s2r_cpu_down(void *arg)
         cpu_wfi_stateless(); /* a WFI that does return can have lost the registers */
         msr(SYS_IMP_APL_IPI_SR_EL1, IPI_SR_PENDING);
     }
+    /* It stays up: the two that are not among the EL2 registers put back below. */
+    reg_set(SYS_IMP_APL_UPMCR0, c->upmcr0 & UPMCR0_IMODE);
+    write32(debug + ED_EDPRCR, c->edprcr);
     return 0;
 }
 
@@ -495,6 +554,10 @@ static bool s2r_cpu_whole(int cpu, struct s2r_cpu *c)
     else
         printf("HV: s2r: power cycle FAILED on CPU %d: %s did not come back; stopped\n", cpu,
                hv_vcpu_reg_name(c->diff));
+    bool guest = !c->el2_diff && c->diff < HV_VCPU_REG_COUNT;
+    hv_windows_s2r_fail(
+        cpu, hv_s2r_test_fail_word(HV_S2R_FAIL_DIFFERS, c->el2_diff ? 0xffff : (u32)c->diff),
+        guest ? c->guest.reg[c->diff] : c->was, guest ? c->guest_after.reg[c->diff] : c->is, false);
     return false;
 }
 
@@ -556,9 +619,16 @@ static bool s2r_cpu_back(int cpu, bool off)
 
     /* Failure mode 4.  It stays armed: if it is only late, it still comes back whole. */
     s2r_cpu_stop_all();
+
+    bool off_now = smp_cycle_pmgr_off(cpu);
+
+    hv_windows_s2r_fail(cpu,
+                        hv_s2r_test_fail_word(HV_S2R_FAIL_LOST, (c->state & 0xff) | (u32)off << 8 |
+                                                                    (u32)off_now << 9),
+                        BIT(cpu), 0, true);
     printf("HV: s2r: power cycle FAILED: CPU %d did not come back (state %u, off before %d, off "
            "now %d); the guest has lost it\n",
-           cpu, c->state, off, smp_cycle_pmgr_off(cpu));
+           cpu, c->state, off, off_now);
     return false;
 }
 
@@ -574,8 +644,12 @@ static void s2r_cpu_power_cycle(int cpu)
     u64 mhz = mrs(CNTFRQ_EL0) / 1000000;
     bool pmgr_on = !smp_cycle_pmgr_off(cpu);
 
-    if (!s2r_cpu_ask(cpu, false) || !s2r_cpu_going(cpu))
+    hv_windows_s2r_mark(HV_S2R_TEST_CYCLE, cpu, BIT(cpu), ++s2r_attempts);
+    if (!s2r_cpu_ask(cpu, false) || !s2r_cpu_going(cpu)) {
+        hv_windows_s2r_mark_end();
         return;
+    }
+    hv_windows_s2r_phase(HV_S2R_TEST_CYCLE, HV_S2R_PHASE_OFF);
 
     u64 start = hv_host_counter(), timeout = timeout_calculate(S2R_CPU_OFF_US);
     bool off;
@@ -591,19 +665,31 @@ static void s2r_cpu_power_cycle(int cpu)
         pmgr_off = smp_cycle_pmgr_off(cpu);
     }
 
+    hv_windows_s2r_phase(HV_S2R_TEST_CYCLE, HV_S2R_PHASE_START);
+
     u64 restart = hv_host_counter();
 
-    if (!s2r_cpu_back(cpu, off))
+    if (!s2r_cpu_back(cpu, off)) {
+        hv_windows_s2r_mark_end();
         return;
+    }
 
     u64 back = hv_host_counter();
+
+    hv_windows_s2r_phase(HV_S2R_TEST_CYCLE, HV_S2R_PHASE_COMPARE);
+
     u32 state = c->state;
     bool whole = s2r_cpu_whole(cpu, c);
 
     s2r_cpu_done(cpu);
+    hv_windows_s2r_mark_end();
+    if (!off && whole && s2r_may_stay_up())
+        return;
     if (!off || state != HV_S2R_CPU_AWAKE) {
         /* Failure mode 3: it is back, but this proves nothing. */
         s2r_cpu_stop_all();
+        hv_windows_s2r_fail(cpu, hv_s2r_test_fail_word(HV_S2R_FAIL_NOT_OFF, state & 0xff), BIT(cpu),
+                            BIT(cpu), false);
         printf("HV: s2r: CPU %d did not power off (status 0x%lx), it came back as %u; stopped\n",
                cpu, smp_cycle_status(cpu), state);
         return;
@@ -646,7 +732,11 @@ static u64 s2r_freeze_wait_off(u64 cores, bool whole)
 
 static void s2r_freeze(u64 cores, bool whole)
 {
+    const u32 step = whole ? HV_S2R_TEST_WHOLE : HV_S2R_TEST_PART;
     u64 mhz = mrs(CNTFRQ_EL0) / 1000000;
+
+    hv_windows_s2r_mark(step, 0xf, cores, ++s2r_attempts);
+
     u64 start = hv_host_counter();
     u64 asked = 0, down = 0, off = 0, back = 0;
     u32 word[2] = {0, 0};
@@ -662,19 +752,24 @@ static void s2r_freeze(u64 cores, bool whole)
         if ((asked & BIT(i)) && s2r_cpu_going(i))
             down |= BIT(i);
 
+    hv_windows_s2r_phase(step, HV_S2R_PHASE_OFF);
+
     bool frozen = down == cores && (off = s2r_freeze_wait_off(cores, whole)) == cores;
     u64 at = hv_host_counter();
 
     bool slept = false;
 
     if (frozen) {
+        hv_windows_s2r_phase(step, HV_S2R_PHASE_HOLD);
         udelay(S2R_FREEZE_HOLD_US);
         word[0] = smp_cycle_cluster_word(0);
         word[1] = smp_cycle_cluster_word(1);
         /* winsleep=5: the SoC's sleep, before any of them starts again (hv_s2r_soc.h, 4). */
-        if (whole && s2r_boot)
+        if (whole && s2r_boot && !hv_s2r_test_now())
             slept = hv_s2r_soc_try(cores, s2r_freeze_whole_ok);
     }
+
+    hv_windows_s2r_phase(step, HV_S2R_PHASE_START);
 
     /* Failure modes 10 and 12: all of them, whatever became of the one before. */
     u64 restart = hv_host_counter();
@@ -686,6 +781,7 @@ static void s2r_freeze(u64 cores, bool whole)
     u64 end = hv_host_counter();
     bool good = back == down;
 
+    hv_windows_s2r_phase(step, HV_S2R_PHASE_COMPARE);
     for (int i = 0; i < MAX_CPUS; i++) {
         if (!(back & BIT(i)))
             continue;
@@ -700,11 +796,15 @@ static void s2r_freeze(u64 cores, bool whole)
     for (int i = 0; i < MAX_CPUS; i++)
         if (back & BIT(i))
             s2r_cpu_done(i);
+    hv_windows_s2r_mark_end();
 
     if (slept)
         hv_s2r_soc_cpus_back(good); /* hv_s2r_soc.h, 12 */
-    if (!good || (down == cores && !frozen)) {
+    if (!good || (down == cores && !frozen && !s2r_may_stay_up())) {
         s2r_cpu_stop_all();
+        hv_windows_s2r_fail(
+            0xf, hv_s2r_test_fail_word(HV_S2R_FAIL_FREEZE, (down & 0x3ff) | (off & 0x3ff) << 10),
+            cores, back, false);
         printf("HV: s2r: freeze FAILED: wanted cpus 0x%lx, down 0x%lx, off 0x%lx, back 0x%lx; "
                "stopped\n",
                cores, down, off, back);
@@ -717,10 +817,13 @@ static void s2r_freeze(u64 cores, bool whole)
 
     bool *first = whole ? &s2r_freeze_whole_ok : &s2r_freeze_part_ok;
 
-    if (whole)
+    if (whole) {
         s2r_freeze_wholes++;
-    else
+        s2r_all_wholes++;
+    } else {
         s2r_freeze_parts++;
+        s2r_all_parts++;
+    }
     if (*first)
         return;
     *first = true;
@@ -729,12 +832,15 @@ static void s2r_freeze(u64 cores, bool whole)
            cores, (at - start) / mhz, (end - restart) / mhz, word[0], word[1]);
 }
 
-static void s2r_freeze_try(u64 proven, u64 now)
+/* step: the test's, or HV_S2R_TEST_NONE in a standby of the guest's. */
+static void s2r_freeze_try(enum hv_s2r_test_step step, u64 proven, u64 now)
 {
     u64 others = s2r_freeze_others;
+    /* Without single cycles before it, the whole freeze itself tells whether the words follow. */
+    bool cycled = !step || hv_s2r_test_cycles();
     struct hv_s2r_freeze_state s = {
         .others = others,
-        .proven = proven & s2r_cpu_seen,
+        .proven = cycled ? proven & s2r_cpu_seen : proven,
         .in_guest = __atomic_load_n(&hv_cpus_in_guest, __ATOMIC_ACQUIRE),
         .idle = __atomic_load_n(&hv_cpus_idle_el2, __ATOMIC_ACQUIRE),
         .deadline = hv_soc_sleep_nearest_deadline(others | BIT(boot_cpu_idx)),
@@ -742,6 +848,10 @@ static void s2r_freeze_try(u64 proven, u64 now)
         .freq = mrs(CNTFRQ_EL0),
         .pending = mrs(ISR_EL1) != 0,
     };
+
+    if (step && s.deadline < ~0ULL >> 1)
+        s.deadline += s.freq / 1000 * (HV_S2R_FREEZE_HEADROOM_MS - HV_S2R_TEST_HEADROOM_MS);
+
     enum hv_s2r_freeze_verdict verdict = hv_s2r_freeze_decide(&s);
 
     if (verdict != HV_S2R_FREEZE_OK) {
@@ -753,8 +863,8 @@ static void s2r_freeze_try(u64 proven, u64 now)
     u64 part = hv_s2r_freeze_partial(others, s2r_freeze_cluster, MAX_CPUS, boot_cpu_idx);
 
     /* Failure mode 11. */
-    if (part != others && s2r_freeze_part_ok) {
-        if (!(others & ~s2r_cpu_pmgr_ok)) {
+    if (step ? step == HV_S2R_TEST_WHOLE : part != others && s2r_freeze_part_ok) {
+        if (!cycled || !(others & ~s2r_cpu_pmgr_ok)) {
             s2r_freeze(others, true);
             return;
         }
@@ -764,6 +874,8 @@ static void s2r_freeze_try(u64 proven, u64 now)
                    "cluster goes down\n",
                    others & ~s2r_cpu_pmgr_ok);
         }
+        if (step)
+            return;
     }
     s2r_freeze(part, false);
 }
@@ -787,10 +899,16 @@ void hv_s2r_cpu_idle(int standby, unsigned long long proven)
 
     if (!standby || now < s2r_cpu_due)
         return;
+
+    enum hv_s2r_test_step step = hv_s2r_test_now();
+
+    if (step == HV_S2R_TEST_REHEARSE)
+        return;
     s2r_cpu_due = now + mrs(CNTFRQ_EL0);
 
-    if (s2r_freeze_others && !(s2r_freeze_others & ~s2r_cpu_seen)) {
-        s2r_freeze_try(proven, now);
+    if (step ? step >= HV_S2R_TEST_PART
+             : s2r_freeze_others && !(s2r_freeze_others & ~s2r_cpu_seen)) {
+        s2r_freeze_try(step, proven, now);
         return;
     }
 

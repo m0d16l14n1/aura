@@ -331,7 +331,8 @@ def test_allowance_ends_with_the_epoch():
     exit_ = body(fn, "if (op == HV_STANDBY_CTL_EXIT)")
     assert "hv_s2r_soc_allow(0)" in exit_
     # and it is the first thing EXIT does, before the epoch's report is made
-    assert exit_.index("hv_s2r_soc_allow(0)") < exit_.index("hv_s2r_epoch_end()")
+    assert exit_.index("hv_s2r_soc_allow(0)") < exit_.index("hv_standby_leave()")
+    assert "hv_s2r_epoch_end()" in body(hv, "static void hv_standby_leave(void)\n{")
 
 
 def test_reset_path_takes_the_boot_wake_only_when_armed():

@@ -55,6 +55,7 @@
 #include "utils.h"
 #include "wdt.h"
 #include "hv_s2r.h"
+#include "hv_s2r_test.h"
 #include "hv_s2r_mtp.h"
 #include "hv_s2r_soc.h"
 #include "hv_soc_sleep.h"
@@ -1847,6 +1848,7 @@ static bool hv_windows_trial_start(void)
     hv_trial_begin(&hv_windows_trial, mrs(CNTPCT_EL0), mrs(CNTFRQ_EL0), hv_windows_trial_seconds);
     printf("HV: trial: this Windows session ends in a restart after %u s at the latest%s\n",
            hv_windows_trial_seconds, armed ? "" : " (watchdog not read back)");
+    hv_s2r_test_start(mrs(CNTPCT_EL0), mrs(CNTFRQ_EL0));
     return true;
 }
 
@@ -1857,11 +1859,15 @@ bool hv_windows_trial_running(void)
 
 /* The exit record (hv_exit_record.h). A fault is written once and nothing replaces it. */
 static u32 hv_exit_faulted;
+/* A standby step's attempt is under way: its mark must outlive what the other CPUs see of it. */
+static u32 hv_exit_marked;
 
 static void hv_windows_exit_record(const struct hv_exit_record *r)
 {
     u8 raw[HV_EXIT_RECORD_LEN];
-    if (!hv_exit_kind_is_fault(r->kind) && __atomic_load_n(&hv_exit_faulted, __ATOMIC_ACQUIRE))
+    if (!hv_exit_kind_is_fault(r->kind) &&
+        (__atomic_load_n(&hv_exit_faulted, __ATOMIC_ACQUIRE) ||
+         (r->kind != HV_EXIT_S2R && __atomic_load_n(&hv_exit_marked, __ATOMIC_ACQUIRE))))
         return;
     hv_exit_record_encode(r, raw);
     pmu_set_win_detail(0, raw, sizeof(raw));
@@ -1958,6 +1964,46 @@ static bool hv_windows_trial_observing(void)
 {
     return hv_windows_trial.active &&
            !__atomic_load_n(&hv_windows_trial.ending, __ATOMIC_ACQUIRE);
+}
+
+/* hv_s2r_test.h: the boot core's attempts, in any standby of a trial. */
+void hv_windows_s2r_mark(u32 step, int cpu, u64 cores, u32 attempt)
+{
+    if (!hv_windows_trial_observing())
+        return;
+    hv_exit_where = hv_s2r_test_where(step, HV_S2R_PHASE_ASK);
+    __atomic_store_n(&hv_exit_marked, 1, __ATOMIC_RELEASE);
+    hv_windows_exit_record(&(struct hv_exit_record){
+        .kind = HV_EXIT_S2R, .cpu = cpu, .where = hv_exit_where, .pc = cores, .esr = attempt});
+}
+
+void hv_windows_s2r_phase(u32 step, u32 phase)
+{
+    if (!__atomic_load_n(&hv_exit_marked, __ATOMIC_ACQUIRE))
+        return;
+    hv_exit_where = hv_s2r_test_where(step, phase);
+    if (!__atomic_load_n(&hv_exit_faulted, __ATOMIC_ACQUIRE))
+        pmu_set_win_detail(1, &hv_exit_where, 1);
+}
+
+void hv_windows_s2r_mark_end(void)
+{
+    __atomic_store_n(&hv_exit_marked, 0, __ATOMIC_RELEASE);
+}
+
+void hv_windows_s2r_fail(int cpu, u32 word, u64 was, u64 is, bool lost)
+{
+    if (!hv_windows_trial_observing())
+        return;
+    if (!__atomic_exchange_n(&hv_exit_faulted, 1, __ATOMIC_ACQ_REL))
+        hv_windows_exit_record(&(struct hv_exit_record){.kind = HV_EXIT_S2R_FAIL,
+                                                        .cpu = cpu,
+                                                        .where = hv_exit_where,
+                                                        .pc = was,
+                                                        .esr = word,
+                                                        .addr = is});
+    if (lost)
+        __atomic_store_n(&hv_windows_trial.deadline, 0, __ATOMIC_RELEASE);
 }
 
 void hv_windows_trial_lock_wait(void)
@@ -3330,6 +3376,25 @@ void hv_windows_system_exit(bool reset)
     hv_exit_guest();
 }
 
+static void hv_standby_enter(void);
+static void hv_standby_leave(void);
+
+/* The epochs of the test of the standby steps (hv_s2r_test.h), which the guest takes no part in. */
+static void hv_windows_s2r_test_tick(void)
+{
+    switch (hv_s2r_test_poll(mrs(CNTPCT_EL0), mrs(CNTFRQ_EL0))) {
+        case HV_S2R_TEST_OPEN:
+            hv_standby_enter();
+            break;
+        case HV_S2R_TEST_CLOSE:
+            hv_standby_leave();
+            hv_s2r_test_closed();
+            break;
+        case HV_S2R_TEST_NOTHING:
+            break;
+    }
+}
+
 /*
  * From the host tick, under bhl. At the deadline the guest is ended as by a SYSTEM_RESET it did not
  * ask for. If its CPUs cannot be collected, or an exit it did ask for is stuck, nothing re-arms
@@ -3339,14 +3404,18 @@ static void hv_windows_trial_tick(struct exc_info *ctx)
 {
     if (hv_windows_trial_observing()) {
         __atomic_store_n(&hv_trial_last_tick, mrs(CNTPCT_EL0), __ATOMIC_RELEASE);
-        hv_windows_exit_record(&(struct hv_exit_record){
+        struct hv_exit_record r = {
             .kind = HV_EXIT_TICK,
             .cpu = smp_id(),
             .pc = ctx->elr,
             .esr = (u64)(u16)__atomic_load_n(&hv_trial_adopted, __ATOMIC_RELAXED) << 16 |
                    __atomic_load_n(&hv_trial_seen, __ATOMIC_RELAXED),
             .addr = hv_trial_trap[smp_id()].elr,
-            .spsr = ctx->spsr});
+            .spsr = ctx->spsr};
+        if (hv_s2r_test_record(&r.esr, &r.addr))
+            r.kind = HV_EXIT_S2R_TICK;
+        hv_windows_exit_record(&r);
+        hv_windows_s2r_test_tick();
     }
     switch (hv_trial_step(&hv_windows_trial, mrs(CNTPCT_EL0), mrs(CNTFRQ_EL0))) {
         case HV_TRIAL_FEED:
@@ -3672,25 +3741,38 @@ bool hv_standby_wake_supported(void)
            !hv_windows_nested_el2_enabled() && !hv_s2r_standby_disabled();
 }
 
+static void hv_standby_enter(void)
+{
+    if (__atomic_exchange_n(&hv_standby_active, 1, __ATOMIC_ACQ_REL) != 0)
+        return;
+    __atomic_add_fetch(&hv_standby_entries, 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&hv_wfi_wake_interval, mrs(CNTFRQ_EL0) / HV_STANDBY_WFI_WAKE_RATE,
+                     __ATOMIC_RELAXED);
+    printf("HV: standby epoch entered (guest WFI wake %u Hz)\n", HV_STANDBY_WFI_WAKE_RATE);
+}
+
+static void hv_standby_leave(void)
+{
+    if (__atomic_exchange_n(&hv_standby_active, 0, __ATOMIC_ACQ_REL) == 0)
+        return;
+    __atomic_store_n(&hv_wfi_wake_interval, mrs(CNTFRQ_EL0) / HV_WFI_WAKE_RATE, __ATOMIC_RELAXED);
+    printf("HV: standby epoch left (guest WFI wake %u Hz)\n", HV_WFI_WAKE_RATE);
+    hv_soc_sleep_epoch_end();
+    hv_s2r_epoch_end();
+}
+
 /* HV_STANDBY_CTL_*: see hv.h.  Reached from hv_handle_aura_call() on the unlocked fast path. */
 u64 hv_standby_ctl(u64 op)
 {
-    u64 cntfrq = mrs(CNTFRQ_EL0);
-
     if (op == HV_STANDBY_CTL_QUERY)
         return (u64)__atomic_load_n(&hv_standby_active, __ATOMIC_ACQUIRE) |
                ((u64)__atomic_load_n(&hv_standby_entries, __ATOMIC_RELAXED) << 32);
     if (op == HV_STANDBY_CTL_GET_CAPS)
         return hv_s2r_caps_word(hv_windows_hib_active);
     if (op == HV_STANDBY_CTL_ENTER) {
-        if (!hv_standby_wake_supported() || hv_s2r_standby_disabled())
+        if (!hv_standby_wake_supported() || hv_s2r_standby_disabled() || hv_s2r_test_armed())
             return 0;
-        if (__atomic_exchange_n(&hv_standby_active, 1, __ATOMIC_ACQ_REL) == 0) {
-            __atomic_add_fetch(&hv_standby_entries, 1, __ATOMIC_RELAXED);
-            __atomic_store_n(&hv_wfi_wake_interval, cntfrq / HV_STANDBY_WFI_WAKE_RATE,
-                             __ATOMIC_RELAXED);
-            printf("HV: standby epoch entered (guest WFI wake %u Hz)\n", HV_STANDBY_WFI_WAKE_RATE);
-        }
+        hv_standby_enter();
         return 1;
     }
     if (op == HV_STANDBY_CTL_SOC_ALLOW)
@@ -3705,12 +3787,8 @@ u64 hv_standby_ctl(u64 op)
         /* And the MTP's AP on, if the guest idled it and never took it back (hv_s2r_mtp.h, 3). */
         hv_windows_mtp_ap_power(HV_S2R_MTP_WANT_ON);
         /* Never refused, so the full rate always comes back. */
-        if (__atomic_exchange_n(&hv_standby_active, 0, __ATOMIC_ACQ_REL) != 0) {
-            __atomic_store_n(&hv_wfi_wake_interval, cntfrq / HV_WFI_WAKE_RATE, __ATOMIC_RELAXED);
-            printf("HV: standby epoch left (guest WFI wake %u Hz)\n", HV_WFI_WAKE_RATE);
-            hv_soc_sleep_epoch_end();
-            hv_s2r_epoch_end();
-        }
+        if (!hv_s2r_test_armed())
+            hv_standby_leave();
         /* 1, or with winsleep=2 and up the last finished epoch (hv_s2r.h, failure mode 8). */
         return hv_s2r_exit_word();
     }

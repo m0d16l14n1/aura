@@ -25,6 +25,18 @@
  *
  * LOCK and NO_TICK: a trap without an address has the CPU's last breadcrumbs (hv_wdt.c) there.
  *
+ * S2R: `where` is the step and the part of the attempt (hv_s2r_test_where()), the CPU the core
+ * asked, 15 for more than one. The PC has the cores that go down, ESR the attempt's number.
+ *
+ * S2R_TICK: ESR has the attempts with a core that stayed up in bits 28..31 (15: or more), the CPU
+ * last asked in bits 24..27, the attempts so far in bits 12..23 and the cores that came back whole
+ * in bits 0..11; the address has two bits per step from bit 0 (enum
+ * hv_s2r_test_result), the step in bits 8..11 and the freezes in part and whole from bits 16
+ * and 24.
+ *
+ * S2R_FAIL: ESR is hv_s2r_test_fail_word(); the PC and the address are the value a register had and
+ * the one it came back with, or the cores asked and those that came back.
+ *
  * All fields are little endian. The first fault of a session stays; a trial (hv_trial.h) also keeps
  * the record current while the guest runs, so that one that just stops says where it was.
  */
@@ -40,6 +52,9 @@ enum hv_exit_kind {
     HV_EXIT_LOCK,         /* trial: this CPU keeps the hypervisor lock; its last trap */
     HV_EXIT_NO_TICK,      /* trial: this CPU owns the host tick and has none; its last trap */
     HV_EXIT_BUGCHECK,     /* the guest crashed by itself and goes on to write its dump */
+    HV_EXIT_S2R,          /* trial: a standby step's attempt that did not end (hv_s2r_test.h) */
+    HV_EXIT_S2R_TICK,     /* as TICK, once the test of the standby steps has started */
+    HV_EXIT_S2R_FAIL,     /* trial: what a standby step lost */
 };
 
 /* The emulated GIC CPU interface as a resumed guest brings it up again; TICK records. */
@@ -92,7 +107,8 @@ static inline void hv_exit_record_encode(const struct hv_exit_record *r, u8 out[
 
 static inline bool hv_exit_kind_is_fault(u8 kind)
 {
-    return (kind >= HV_EXIT_GUEST_SYNC && kind <= HV_EXIT_RESET) || kind == HV_EXIT_BUGCHECK;
+    return (kind >= HV_EXIT_GUEST_SYNC && kind <= HV_EXIT_RESET) || kind == HV_EXIT_BUGCHECK ||
+           kind == HV_EXIT_S2R_FAIL;
 }
 
 /* The address a lower-EL abort names, 0 for any other syndrome (HPFAR and FAR are stale there). */

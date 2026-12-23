@@ -543,6 +543,9 @@ def test_headroom_is_measured_only_and_printed_once_per_epoch():
     assert end.index("hv_soc_sleep_ready") < end.index("printf(")
 
     hv = no_comments((WIN / "hv.c").read_text())
+    assert hv.count("hv_soc_sleep_epoch_end();") == 1
+    leave = body(hv, "static void hv_standby_leave(void)\n{")
+    assert "hv_soc_sleep_epoch_end();" in leave
     ctl = body(hv, "u64 hv_standby_ctl(u64 op)")
-    assert ctl.count("hv_soc_sleep_epoch_end();") == 1
-    assert ctl.index("if (op == HV_STANDBY_CTL_EXIT)") < ctl.index("hv_soc_sleep_epoch_end();")
+    assert ctl.count("hv_standby_leave();") == 1
+    assert ctl.index("if (op == HV_STANDBY_CTL_EXIT)") < ctl.index("hv_standby_leave();")

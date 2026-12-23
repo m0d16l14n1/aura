@@ -17,6 +17,7 @@
 #if defined(AURA_WINDOWS) && defined(ESP_STAGE2)
 #include "hv/windows/hv.h"
 #include "hv/windows/hv_s2r.h"
+#include "hv/windows/hv_s2r_test.h"
 #include "hv/windows/hv_trial.h"
 #ifdef WINDOWS_TOUCHID
 #include "hv/windows/hv_sep_j804.h"
@@ -301,10 +302,10 @@ static bool config_seen = false;
 static bool config_lost_passed = false;
 
 static const char *const config_names[] = {
-    "chosen.", "chainload=",        "boot=", "nvme.sart=",    "display=", "mitigations=",
-    "tso=",    "m1n1.config-lost=", "hib=",  "dcp.afk-live=",
+    "chosen.", "chainload=",        "boot=",   "nvme.sart=",    "display=",    "mitigations=",
+    "tso=",    "m1n1.config-lost=", "hib=",    "dcp.afk-live=",
 #if defined(AURA_WINDOWS) && defined(ESP_STAGE2)
-    "winmu=",  "winsleep=",        "winhib=", "wintrial=",
+    "winmu=",  "winsleep=",         "winhib=", "wintrial=",     "wins2rtest=",
 #endif
 #ifdef SPTM_VIRT_ESP
     "macos=",
@@ -377,6 +378,9 @@ static bool check_var(u8 **p)
     } else if (IS_VAR("wintrial=")) {
         /* wintrial=<seconds> bounds Windows in an aura-try boot (hv_trial.h); else off. */
         hv_windows_set_trial(hv_trial_parse(val));
+    } else if (IS_VAR("wins2rtest=")) {
+        /* wins2rtest=<seconds>[:<steps>]: such a trial's test of standby (hv_s2r_test.h). */
+        hv_s2r_test_set(val);
 #endif
 #ifdef SPTM_VIRT_ESP
     } else if (IS_VAR("macos=")) {

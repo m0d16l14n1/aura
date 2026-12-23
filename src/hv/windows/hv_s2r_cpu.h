@@ -200,6 +200,12 @@ static inline unsigned long long hv_s2r_freeze_partial(unsigned long long others
 /* hv_s2r_cpu.c, at EL2 */
 void hv_s2r_cpu_init(int freeze);
 void hv_s2r_cpu_limit(int cycle, int freeze);
+/* For the test of the steps (hv_s2r_test.h): the cores that can go down; whether its step has
+ * passed; whether something failed; the counts for the tick's record. */
+unsigned long long hv_s2r_cpu_cores(void);
+int hv_s2r_cpu_passed(unsigned int step);
+int hv_s2r_cpu_stopped(void);
+void hv_s2r_cpu_test_record(unsigned long *esr, unsigned long *addr);
 /* From hv_s2r_idle().  `proven` has the cores whose registers passed the rehearsal. */
 void hv_s2r_cpu_idle(int standby, unsigned long long proven);
 struct hv_s2r_report;

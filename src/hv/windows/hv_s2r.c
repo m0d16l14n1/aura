@@ -6,9 +6,11 @@
 
 #include "hv_s2r.h"
 #include "hv.h"
+#include "hv_exit_record.h"
 #include "hv_platform.h"
 #include "hv_s2r_cpu.h"
 #include "hv_s2r_soc.h"
+#include "hv_s2r_test.h"
 #include "hv_vcpu_snapshot.h"
 #include "malloc.h"
 #include "smp.h"
@@ -64,9 +66,10 @@ unsigned long long hv_s2r_limit_mode(unsigned long long max_mode)
         __atomic_store_n(&hv_s2r_mode, (enum hv_s2r_mode)max_mode, __ATOMIC_RELEASE);
         if (max_mode < HV_S2R_SOC)
             hv_s2r_soc_disarm();
-        if (max_mode < HV_S2R_FREEZE)
+        /* The test runs the steps itself, whatever the guest may do. */
+        if (max_mode < HV_S2R_FREEZE && !hv_s2r_test_armed())
             hv_s2r_cpu_limit(max_mode >= HV_S2R_CYCLE, 0);
-        if (max_mode < HV_S2R_REHEARSE)
+        if (max_mode < HV_S2R_REHEARSE && !hv_s2r_test_armed())
             __atomic_store_n(&hv_s2r_rehearsing, false, __ATOMIC_RELEASE);
         printf("HV: s2r: mode limited %d -> %d by firmware\n", (int)cur, (int)max_mode);
         cur = (enum hv_s2r_mode)max_mode;
@@ -123,6 +126,110 @@ static void hv_s2r_rehearsal_failed(const struct hv_s2r_rehearsal *r, int diff)
     else
         printf("HV: s2r: rehearsal FAILED on CPU %u: %s did not come back; stopped\n", smp_id(),
                hv_vcpu_reg_name(diff));
+    hv_windows_s2r_fail(smp_id(), hv_s2r_test_fail_word(HV_S2R_FAIL_DIFFERS, diff),
+                        diff < HV_VCPU_REG_COUNT ? r->before.reg[diff] : 0,
+                        diff < HV_VCPU_REG_COUNT ? r->after.reg[diff] : 0, false);
+}
+
+/* ---- the test of the steps (hv_s2r_test.h) ---- */
+
+static struct hv_s2r_test hv_s2r_test;
+static u32 hv_s2r_test_open; /* enum hv_s2r_test_step, from before its epoch until after it */
+
+void hv_s2r_test_set(const char *line)
+{
+    if (!hv_s2r_test_parse(line, &hv_s2r_test))
+        hv_s2r_test.start_s = 0;
+}
+
+void hv_s2r_test_start(u64 now, u64 freq)
+{
+    if (!hv_s2r_test.start_s)
+        return;
+    if (!hv_s2r_rehearsals || hv_s2r_payload_mode < HV_S2R_FREEZE) {
+        printf("HV: s2r: test ignored: it needs winsleep=4 and up\n");
+        hv_s2r_test.start_s = 0;
+        return;
+    }
+    hv_s2r_test_begin(&hv_s2r_test, now, freq);
+    printf("HV: s2r: test: steps 0x%x one after the other from %u s\n", hv_s2r_test.steps,
+           hv_s2r_test.start_s);
+}
+
+bool hv_s2r_test_armed(void)
+{
+    return hv_s2r_test.start_s && hv_windows_trial_running();
+}
+
+enum hv_s2r_test_step hv_s2r_test_now(void)
+{
+    return (enum hv_s2r_test_step)__atomic_load_n(&hv_s2r_test_open, __ATOMIC_ACQUIRE);
+}
+
+bool hv_s2r_test_cycles(void)
+{
+    return hv_s2r_test_has(&hv_s2r_test, HV_S2R_TEST_CYCLE);
+}
+
+static bool hv_s2r_test_passed(void)
+{
+    u64 cores = hv_s2r_cpu_cores();
+
+    if (hv_s2r_test.step == HV_S2R_TEST_REHEARSE) {
+        cores |= BIT(boot_cpu_idx);
+        return __atomic_load_n(&hv_s2r_cpus_ok, __ATOMIC_RELAXED) == cores &&
+               __atomic_load_n(&hv_s2r_count_ok, __ATOMIC_RELAXED) >=
+                   3 * (u32)__builtin_popcountll(cores);
+    }
+    return hv_s2r_cpu_passed(hv_s2r_test.step);
+}
+
+enum hv_s2r_test_event hv_s2r_test_poll(u64 now, u64 freq)
+{
+    bool open = hv_s2r_test.open;
+
+    if (!hv_s2r_test_armed())
+        return HV_S2R_TEST_NOTHING;
+
+    enum hv_s2r_test_event e = hv_s2r_test_tick(
+        &hv_s2r_test, now, freq, open && hv_s2r_test_passed(),
+        open && (!__atomic_load_n(&hv_s2r_rehearsing, __ATOMIC_ACQUIRE) || hv_s2r_cpu_stopped()));
+
+    if (e == HV_S2R_TEST_OPEN) {
+        printf("HV: s2r: test: step %u starts\n", hv_s2r_test.step);
+        __atomic_store_n(&hv_s2r_test_open, hv_s2r_test.step, __ATOMIC_RELEASE);
+    }
+    return e;
+}
+
+void hv_s2r_test_closed(void)
+{
+    static const char *const result[] = {"did not run", "passed", "out of time", "FAILED"};
+
+    __atomic_store_n(&hv_s2r_test_open, HV_S2R_TEST_NONE, __ATOMIC_RELEASE);
+    printf("HV: s2r: test: step %u %s\n", hv_s2r_test.step,
+           result[hv_s2r_test.result[hv_s2r_test.step] & 3]);
+}
+
+bool hv_s2r_test_record(u64 *esr, u64 *addr)
+{
+    u32 results = 0;
+
+    if (!hv_s2r_test.step)
+        return false;
+    for (u32 i = 1; i < HV_S2R_TEST_STEPS; i++)
+        results |= (u32)(hv_s2r_test.result[i] & 3) << (2 * (i - 1));
+    hv_s2r_cpu_test_record(esr, addr);
+    *addr |= results | (u64)hv_s2r_test.step << 8;
+    return true;
+}
+
+/* What the steps run as: the payload's mode in the test, which the guest does not lower. */
+static enum hv_s2r_mode hv_s2r_run_mode(void)
+{
+    if (hv_s2r_test_now())
+        return HV_S2R_FREEZE;
+    return __atomic_load_n(&hv_s2r_mode, __ATOMIC_ACQUIRE);
 }
 
 /* From hv_guest_idle_wait(): this core's guest registers are in its frame or still live. */
@@ -157,7 +264,7 @@ void hv_s2r_idle(void)
 /* From hv_standby_ctl() as the epoch ends: one line, then a clean start (failure mode 6). */
 void hv_s2r_epoch_end(void)
 {
-    enum hv_s2r_mode mode = __atomic_load_n(&hv_s2r_mode, __ATOMIC_ACQUIRE);
+    enum hv_s2r_mode mode = hv_s2r_run_mode();
 
     if (!hv_s2r_rehearsals || mode < HV_S2R_REHEARSE)
         return;
