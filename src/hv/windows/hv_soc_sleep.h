@@ -169,9 +169,18 @@ enum hv_soc_sleep_coproc {
 /* A PMGR power-state word: bits 7:4 are the state the domain is in, 3:0 the one asked for. */
 #define HV_SOC_SLEEP_PS_ACTUAL_SHIFT 4
 #define HV_SOC_SLEEP_PS_ACTUAL_MASK  0xfU
+#define HV_SOC_SLEEP_PS_TARGET_MASK  0xfU
+#define HV_SOC_SLEEP_PS_AUTO         (1U << 28)
 
+/*
+ * A domain under AUTO that is asked for on reads off while the hardware idles it, and comes back
+ * by itself: the internal display's CPU does so (0x1000030f) with its firmware still running,
+ * and the sleep engine waits for that domain with no timeout.  So that is not off.
+ */
 static inline int hv_soc_sleep_ps_off(unsigned int ps_word)
 {
+    if ((ps_word & HV_SOC_SLEEP_PS_AUTO) && (ps_word & HV_SOC_SLEEP_PS_TARGET_MASK))
+        return 0;
     return ((ps_word >> HV_SOC_SLEEP_PS_ACTUAL_SHIFT) & HV_SOC_SLEEP_PS_ACTUAL_MASK) == 0;
 }
 

@@ -135,6 +135,8 @@ int main(void)
     assert(hv_soc_sleep_ps_off(0x00000000U));
     assert(hv_soc_sleep_ps_off(0x0000000fU));  /* asked for on, still off */
     assert(!hv_soc_sleep_ps_off(0x000000f0U)); /* asked for off, still on */
+    assert(!hv_soc_sleep_ps_off(0x1000030fU)); /* idled under AUTO, asked for on */
+    assert(hv_soc_sleep_ps_off(0x10000300U));  /* under AUTO, asked for off */
     assert(!hv_soc_sleep_ps_off(0x00000040U)); /* clock-gated is not off */
     assert(!hv_soc_sleep_ps_off(0x000000ffU));
     assert(hv_soc_sleep_ps_off(0x0f00ff0fU));  /* other fields are not the state */

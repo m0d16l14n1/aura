@@ -29,6 +29,7 @@ const struct hv_s2r_t8142_window hv_s2r_t8142_commit_windows[] = {
     {"/arm-io/wdt", 0, 0x3882b0000ULL, 0x0, 0x30},         /* watchdogs */
     {"/arm-io/nub-spmi0", 0, 0x388714000ULL, 0x0, 0x640},  /* the PMU's bus */
     {"/arm-io/nub-spmi-a0", 0, 0x388908000ULL, 0x420, 0x4},
+    {PMGR, 34, 0x380724000ULL, 0x11cc, 0x28},              /* the display's power gate */
 };
 const size_t hv_s2r_t8142_commit_window_count = COUNT_OF(hv_s2r_t8142_commit_windows);
 
@@ -431,7 +432,9 @@ void hv_s2r_t8142_extra_down(struct hv_s2r_t8142_commit *c, const struct hv_s2r_
     /*
      * Match Linux sleep_display_off(): once internal DCP CPU is off, clear dcp_dart
      * ps-wr-dis, write DISP_CPU retention words, and lower DISP_ADMA (left on by iBoot)
-     * plus DISP_FE and DISP_SYS so DISP_SYS does not hold the sleep engine.
+     * plus DISP_FE and DISP_SYS so DISP_SYS does not hold the sleep engine.  DISP_CPU is asked
+     * for off too: taken from AUTO alone it goes back to its target, and the engine waits for
+     * it with no timeout.
      */
     if (!PS_ACTUAL(rd(io, PS_BASE + PS_DISP_CPU))) {
         uint32_t wr_dis = rd(io, PS_BASE + PS_DCP_WR_DIS);
@@ -446,9 +449,12 @@ void hv_s2r_t8142_extra_down(struct hv_s2r_t8142_commit *c, const struct hv_s2r_
         }
         uint32_t dcpu = rd(io, PS_BASE + PS_DISP_CPU);
         if (dcpu & PS_AUTO_ENABLE)
-            wr(io, PS_BASE + PS_DISP_CPU, dcpu & ~(PS_AUTO_ENABLE | 0x30000000U));
+            wr(io, PS_BASE + PS_DISP_CPU, dcpu & ~(PS_AUTO_ENABLE | PS_FLAGS));
         wr(io, PWRGATE_DISP_0, 3);
         wr(io, PWRGATE_DISP_1, 0);
+        ps_lower(io, PS_BASE + PS_DISP_CPU);
+        if (wait_for(io, PS_BASE + PS_DISP_CPU, PS_ACTUAL_MASK, 0, PS_TIMEOUT_US))
+            c->still_on++;
         if (PS_ACTUAL(rd(io, PS_BASE + PS_DISP_FE))) {
             ps_lower(io, PS_BASE + PS_DISP_FE);
             if (wait_for(io, PS_BASE + PS_DISP_FE, PS_ACTUAL_MASK, 0, PS_TIMEOUT_US))

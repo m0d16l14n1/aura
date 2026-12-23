@@ -588,6 +588,30 @@ static void domains_in_trouble(void)
     assert(c.late == 0 && now_us < 1000 && !(*at(PS + 0x330) & 0xff));
 }
 
+/* the internal display: its CPU idles under AUTO, or was powered down by its driver */
+static void display_words(uint32_t cpu)
+{
+    fill();
+    *at(PS + 0x10000) = cpu;
+    *at(PS + 0x290) = *at(PS + 0x318) = AUTO | 0xff;
+    *at(PS + 0x10068) = 0xff;
+    *at(PS + 0x17fdc) = 0xffffffff;
+    *at(0x3807251ccULL) = 0;
+    *at(0x3807251f0ULL) = 1;
+    assert(hv_s2r_t8142_prepare(&c, &io, 40) == HV_S2R_T8142_OK);
+    hv_s2r_t8142_arm(&c, &io);
+    hv_s2r_t8142_match(&c, &io);
+    c.still_on = 0;
+    hv_s2r_t8142_extra_down(&c, &io);
+    assert(!c.still_on && *at(PS + 0x17fdc) == ~(1u << 6));
+    assert(*at(0x3807251ccULL) == 3 && !*at(0x3807251f0ULL));
+    for (int i = 0; i < 4; i++) {
+        static const uint32_t word[] = {0x10000, 0x290, 0x318, 0x10068};
+
+        assert(!(*at(PS + word[i]) & (AUTO | 0xffu)));
+    }
+}
+
 static void alarm_times(void)
 {
     const uint64_t ms[] = {0, 999, 11999, 12000, 12999, 60000, 61999, 3601999, 3602000, 3700000,
@@ -615,6 +639,8 @@ int main(void)
     sleep_and_back(0);
     for (int i = 0; i < 4; i++)
         called_off(i);
+    display_words(AUTO | 0x30f);
+    display_words(0x300);
     refusals();
     slow_pmu();
     quiet_events();
