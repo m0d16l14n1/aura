@@ -13,8 +13,8 @@
  * (hv_trial.h) runs them apart instead: from <seconds> after the guest's start, aura opens an epoch
  * of its own for each step in <steps>, closes it when the step has passed often enough, failed or
  * run out of time, and goes on with the next. After a failure nothing more runs. <steps> has one
- * digit for each step, in the order they run: 1342 leaves the one that is most likely to end the
- * session for last, so that the others have had their turn.
+ * digit for each step, in the order they run: a step that may end the session goes last, so that
+ * the others have had their turn. 5 is such a step, and only runs where the line names it.
  *
  * The guest does not take part: its own requests for an epoch are refused while the line is there,
  * and the SoC never sleeps. Without the line, or in a boot that is not a trial, nothing changes.
@@ -28,6 +28,7 @@ enum hv_s2r_test_step {
     HV_S2R_TEST_CYCLE,    /* 2: one core at a time loses its power */
     HV_S2R_TEST_PART,     /* 3: all but the boot core and one core of each other cluster */
     HV_S2R_TEST_WHOLE,    /* 4: all but the boot core */
+    HV_S2R_TEST_RELEASE,  /* 5: as 2, with debug's hold on the core released first */
     HV_S2R_TEST_STEPS,
 };
 
@@ -36,9 +37,10 @@ enum hv_s2r_test_step {
 /* Between two epochs, and the least time one stays open. */
 #define HV_S2R_TEST_GAP_S 3
 #define HV_S2R_TEST_MIN_S 5
-/* A desktop has more timers than a guest in standby: this much time without one is enough for a
- * freeze that ends by itself after a few milliseconds. */
-#define HV_S2R_TEST_HEADROOM_MS 30
+/* A desktop always has a timer due within its clock tick (15.6 ms). The cores' timers are masked
+ * while they are off, so one that is due then is only late by the few milliseconds a freeze takes;
+ * this is the time the cores need to go down before it would wake one. */
+#define HV_S2R_TEST_HEADROOM_MS 2
 
 enum hv_s2r_test_event {
     HV_S2R_TEST_NOTHING,
@@ -68,7 +70,9 @@ struct hv_s2r_test {
 /* What one step may take, in seconds. */
 static inline u32 hv_s2r_test_budget_s(u32 step)
 {
-    return step == HV_S2R_TEST_REHEARSE ? 20 : step == HV_S2R_TEST_CYCLE ? 45 : 60;
+    return step == HV_S2R_TEST_REHEARSE                            ? 20
+           : step == HV_S2R_TEST_PART || step == HV_S2R_TEST_WHOLE ? 60
+                                                                   : 45;
 }
 
 /* The steps, each at most once: false for anything else. */
@@ -155,6 +159,14 @@ enum hv_s2r_test_phase {
     HV_S2R_PHASE_COMPARE,
 };
 
+/* What HV_S2R_TEST_RELEASE found on the core. */
+enum hv_s2r_debug {
+    HV_S2R_DEBUG_OSLK = 1, /* the guest had the OS lock set, */
+    HV_S2R_DEBUG_DLK = 2,  /* the OS double lock */
+    HV_S2R_DEBUG_HELD = 4, /* debug asked for the core to stay powered */
+    HV_S2R_DEBUG_DONE = 8, /* all of the accesses ended */
+};
+
 static inline u8 hv_s2r_test_where(u32 step, u32 phase)
 {
     return (u8)(0x80 | (step & 7) << 4 | (phase & 0xf));
@@ -185,7 +197,8 @@ enum hv_s2r_test_event hv_s2r_test_poll(u64 now, u64 freq);
 void hv_s2r_test_closed(void);
 /* For the tick's record once the first step has started: the counts and results so far. */
 bool hv_s2r_test_record(u64 *esr, u64 *addr);
-/* Two bits of enum hv_s2r_test_result for each step, HV_S2R_TEST_REHEARSE lowest. */
+/* Two bits of enum hv_s2r_test_result for each step, HV_S2R_TEST_REHEARSE lowest. The records have
+ * room for the first four. */
 u32 hv_s2r_test_results(void);
 /* Whether its first step has begun. */
 bool hv_s2r_test_started(void);

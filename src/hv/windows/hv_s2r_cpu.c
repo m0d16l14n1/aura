@@ -35,6 +35,12 @@
 #define ED_EDLAR  0xfb0
 #define ED_KEY    0xc5acce55
 
+#define DBG_OSLAR_EL1  sys_reg(2, 0, 1, 0, 4)
+#define DBG_OSLSR_EL1  sys_reg(2, 0, 1, 1, 4)
+#define DBG_OSLSR_OSLK BIT(1)
+#define DBG_OSDLR_EL1  sys_reg(2, 0, 1, 3, 4)
+#define DBG_OSDLR_DLK  BIT(0)
+
 #define UPMCR0_IMODE (7ULL << 16)
 
 struct s2r_el2 {
@@ -51,6 +57,8 @@ struct s2r_cpu {
     u64 sp; /* hv_s2r_ctx_call() */
     u64 upmcr0; /* put back if the core gives up; its debug hold too */
     u32 edprcr;
+    u32 release; /* take debug's hold off the core first (HV_S2R_TEST_RELEASE) */
+    u32 debug;   /* what that found: HV_S2R_DEBUG_* */
 
     u32 state; /* enum hv_s2r_cpu_state */
     u32 cancel;
@@ -100,6 +108,7 @@ static u32 s2r_freeze_not[HV_S2R_FREEZE_VERDICTS];
 static u32 s2r_attempts, s2r_stayed_up, s2r_all_parts, s2r_all_wholes;
 static u32 s2r_all_not[HV_S2R_FREEZE_VERDICTS];
 static bool s2r_woke; /* a core came back by itself (failure mode 15) */
+static u32 s2r_debug_seen; /* HV_S2R_DEBUG_*, of the last core that came back */
 
 /* The attempt under way, or the last one. */
 #define S2R_TRY_NONE 0xf
@@ -190,7 +199,7 @@ int hv_s2r_cpu_passed(unsigned int step)
 {
     u64 cores = hv_s2r_cpu_cores();
 
-    if (step == HV_S2R_TEST_CYCLE)
+    if (step == HV_S2R_TEST_CYCLE || step == HV_S2R_TEST_RELEASE)
         return s2r_cpu_ok_mask == cores && s2r_cpu_ok >= 2 * (u32)__builtin_popcountll(cores);
     if (step == HV_S2R_TEST_PART)
         return s2r_freeze_parts >= 5;
@@ -206,8 +215,8 @@ void hv_s2r_cpu_test_record(unsigned long *esr, unsigned long *addr)
 {
     *esr = (u64)min(s2r_stayed_up, 15U) << 28 | ((u64)s2r_cpu_last & 0xf) << 24 |
            (u64)(s2r_attempts & 0xfff) << 12 | (u64)s2r_woke << 10 | (s2r_cpu_seen & 0x3ff);
-    *addr = (u64)min(s2r_all_parts, 255U) << 16 | (u64)min(s2r_all_wholes, 255U) << 24 |
-            (u64)hv_s2r_freeze_not_byte(s2r_all_not) << 32;
+    *addr = (u64)(s2r_debug_seen & 0xf) << 12 | (u64)min(s2r_all_parts, 255U) << 16 |
+            (u64)min(s2r_all_wholes, 255U) << 24 | (u64)hv_s2r_freeze_not_byte(s2r_all_not) << 32;
 }
 
 /* From hv.c, for the record of an SError on this CPU. */
@@ -223,6 +232,8 @@ void hv_s2r_cpu_fault(struct hv_exit_s2r_serror *s)
     if (c) {
         s->state = __atomic_load_n(&c->state, __ATOMIC_RELAXED);
         s->resets = __atomic_load_n(&c->resets, __ATOMIC_RELAXED);
+        s->release = c->release;
+        s->debug = __atomic_load_n(&c->debug, __ATOMIC_RELAXED);
     }
 }
 
@@ -310,10 +321,34 @@ static void s2r_cpu_set(struct s2r_cpu *c, u32 state)
 }
 
 /*
+ * The Linux driver also takes debug's hold off a core before its last WFI.  Under Windows the first
+ * of these accesses ended in an L2 error, which another core of the cluster took as an SError; the
+ * core went off all the same.  So only HV_S2R_TEST_RELEASE does it, with the core's debug locks
+ * open, as they are under Linux.  The guest's come back with its other registers.
+ */
+static void s2r_debug_release(struct s2r_cpu *c, u64 debug)
+{
+    u32 found = (mrs(DBG_OSLSR_EL1) & DBG_OSLSR_OSLK ? HV_S2R_DEBUG_OSLK : 0) |
+                (mrs(DBG_OSDLR_EL1) & DBG_OSDLR_DLK ? HV_S2R_DEBUG_DLK : 0);
+
+    __atomic_store_n(&c->debug, found, __ATOMIC_RELEASE);
+    msr(DBG_OSLAR_EL1, 0);
+    msr(DBG_OSDLR_EL1, 0);
+    sysop("isb");
+    sysop("dsb sy");
+    write32(debug + ED_EDLAR, ED_KEY);
+    c->edprcr = read32(debug + ED_EDPRCR);
+    write32(debug + ED_EDPRCR, 0);
+    sysop("dsb sy");
+    found |= HV_S2R_DEBUG_DONE | (c->edprcr & 1 ? HV_S2R_DEBUG_HELD : 0);
+    __atomic_store_n(&c->debug, found, __ATOMIC_RELEASE);
+}
+
+/*
  * The last steps, on the core's own stack below the kept context.  In the order of the Linux
  * driver's core power-down on this SoC: the stop request, the core's own interrupt sources
- * quiet (a pending one ends the WFI, masked or not), the power-down enables, debug's hold on the
- * core released.  Returns only if it is told to give up.
+ * quiet (a pending one ends the WFI, masked or not), the power-down enables.  Returns only if it
+ * is told to give up.
  */
 static u64 s2r_cpu_down(void *arg)
 {
@@ -338,9 +373,8 @@ static u64 s2r_cpu_down(void *arg)
     c->upmcr0 = mrs(SYS_IMP_APL_UPMCR0);
     msr(SYS_IMP_APL_UPMCR0, c->upmcr0 & ~UPMCR0_IMODE);
     sysop("isb");
-    write32(debug + ED_EDLAR, ED_KEY);
-    c->edprcr = read32(debug + ED_EDPRCR);
-    write32(debug + ED_EDPRCR, 0);
+    if (c->release)
+        s2r_debug_release(c, debug);
     reg_set(SYS_IMP_APL_DEEP_SLEEP_EL1, DEEP_SLEEP_ENABLE);
     s2r_cpu_set(c, HV_S2R_CPU_DOWN);
     /* Writing c->state dirties the cache line holding mair..sp; clean it again before power-off. */
@@ -353,7 +387,8 @@ static u64 s2r_cpu_down(void *arg)
     }
     /* It stays up: the two that are not among the EL2 registers put back below. */
     reg_set(SYS_IMP_APL_UPMCR0, c->upmcr0 & UPMCR0_IMODE);
-    write32(debug + ED_EDPRCR, c->edprcr);
+    if (c->release)
+        write32(debug + ED_EDPRCR, c->edprcr);
     return 0;
 }
 
@@ -629,6 +664,8 @@ static bool s2r_cpu_ask(int cpu, bool hold)
     c->cancel = 0;
     c->resets = 0;
     c->hold = hold;
+    c->release = hv_s2r_test_now() == HV_S2R_TEST_RELEASE;
+    c->debug = 0;
     s2r_cpu_set(c, HV_S2R_CPU_REQUEST);
     hv_kick_cpu(cpu);
     return true;
@@ -701,13 +738,16 @@ static void s2r_cpu_power_cycle(int cpu)
     u64 mhz = mrs(CNTFRQ_EL0) / 1000000;
     bool pmgr_on = !smp_cycle_pmgr_off(cpu);
 
+    const u32 step =
+        hv_s2r_test_now() == HV_S2R_TEST_RELEASE ? HV_S2R_TEST_RELEASE : HV_S2R_TEST_CYCLE;
+
     s2r_attempt_begin(cpu);
-    hv_windows_s2r_mark(HV_S2R_TEST_CYCLE, cpu, BIT(cpu), s2r_attempts);
+    hv_windows_s2r_mark(step, cpu, BIT(cpu), s2r_attempts);
     if (!s2r_cpu_ask(cpu, false) || !s2r_cpu_going(cpu)) {
         hv_windows_s2r_mark_end();
         return;
     }
-    hv_windows_s2r_phase(HV_S2R_TEST_CYCLE, HV_S2R_PHASE_OFF);
+    hv_windows_s2r_phase(step, HV_S2R_PHASE_OFF);
 
     u64 start = hv_host_counter(), timeout = timeout_calculate(S2R_CPU_OFF_US);
     bool off;
@@ -730,7 +770,7 @@ static void s2r_cpu_power_cycle(int cpu)
         pmgr_off = smp_cycle_pmgr_off(cpu);
     }
 
-    hv_windows_s2r_phase(HV_S2R_TEST_CYCLE, HV_S2R_PHASE_START);
+    hv_windows_s2r_phase(step, HV_S2R_PHASE_START);
 
     u64 restart = hv_host_counter();
 
@@ -741,7 +781,8 @@ static void s2r_cpu_power_cycle(int cpu)
 
     u64 back = hv_host_counter();
 
-    hv_windows_s2r_phase(HV_S2R_TEST_CYCLE, HV_S2R_PHASE_COMPARE);
+    hv_windows_s2r_phase(step, HV_S2R_PHASE_COMPARE);
+    s2r_debug_seen = c->debug;
 
     u32 state = c->state;
     bool whole = s2r_cpu_whole(cpu, c);
@@ -977,7 +1018,7 @@ void hv_s2r_cpu_idle(int standby, unsigned long long proven)
         return;
     s2r_cpu_due = now + mrs(CNTFRQ_EL0);
 
-    if (step ? step >= HV_S2R_TEST_PART
+    if (step ? step == HV_S2R_TEST_PART || step == HV_S2R_TEST_WHOLE
              : s2r_freeze_others && !(s2r_freeze_others & ~s2r_cpu_seen)) {
         s2r_freeze_try(step, proven, now);
         return;

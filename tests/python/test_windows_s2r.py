@@ -452,8 +452,8 @@ def test_power_cycle_order():
     # `state` last, as the boot core acts on it
     down = body(src, "static u64 s2r_cpu_down(")
     steps = ["dc_civac_range((void *)sp", "dc_civac_range(c, sizeof(*c));", "smp_cycle_stop_self(",
-             "msr(CNTP_CTL_EL0", "C1_6_POWER_DOWN", "msr(SYS_IMP_APL_PMCR0, 0);", "ED_EDLAR",
-             "ED_EDPRCR", "DEEP_SLEEP_ENABLE", "HV_S2R_CPU_DOWN", "cpu_wfi_stateless();"]
+             "msr(CNTP_CTL_EL0", "C1_6_POWER_DOWN", "msr(SYS_IMP_APL_PMCR0, 0);",
+             "s2r_debug_release(", "DEEP_SLEEP_ENABLE", "HV_S2R_CPU_DOWN", "cpu_wfi_stateless();"]
     at = [down.index(s) for s in steps]
     assert at == sorted(at)
 

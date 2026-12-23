@@ -70,7 +70,7 @@ int main(void)
     assert(hv_s2r_test_parse("300", &t) && t.start_s == 300 && t.order[0] == 1);
     assert(hv_s2r_test_parse("60:13\n", &t) && t.start_s == 60);
     assert(t.order[0] == 1 && t.order[1] == 3 && !t.order[2]);
-    static const char *const wrong[] = {"",       ":",      "0",      "300:",    "300:0",   "300:5",
+    static const char *const wrong[] = {"",       ":",      "0",      "300:",    "300:0",   "300:6",
                                         "300:11", "300:13421", "-1",  "3001",    "300s",    "300:1x",
                                         " 300",   "300:1:1", "99999999999", "300 5", "300:1 3"};
     struct hv_s2r_test kept = t;
@@ -82,15 +82,22 @@ int main(void)
     assert(hv_s2r_test_parse("300", &t));
     hv_s2r_test_begin(&t, 0, F);
     assert(run(&t, 0xf, 0, &opened) < 360 && opened == 1342);
-    for (u32 i = 1; i < HV_S2R_TEST_STEPS; i++)
+    for (u32 i = 1; i < HV_S2R_TEST_RELEASE; i++)
         assert(t.result[i] == HV_S2R_TEST_PASSED);
+    assert(!t.result[HV_S2R_TEST_RELEASE]);
 
     /* none passes or fails: the time of each is up, and the next one still runs */
     assert(hv_s2r_test_parse("300", &t));
     hv_s2r_test_begin(&t, 0, F);
     assert(run(&t, 0, 0, &opened) <= 500 && opened == 1342);
-    for (u32 i = 1; i < HV_S2R_TEST_STEPS; i++)
+    for (u32 i = 1; i < HV_S2R_TEST_RELEASE; i++)
         assert(t.result[i] == HV_S2R_TEST_TIME_UP);
+
+    /* with the one that only runs where it is named, still within the trial's quiet time */
+    assert(hv_s2r_test_parse("300:12345", &t));
+    hv_s2r_test_begin(&t, 0, F);
+    assert(run(&t, 0, 0, &opened) <= 550 && opened == 12345);
+    assert(t.result[HV_S2R_TEST_RELEASE] == HV_S2R_TEST_TIME_UP);
 
     /* a failure ends all of it */
     assert(hv_s2r_test_parse("300", &t));
@@ -161,7 +168,22 @@ def test_a_core_that_gives_up_gets_everything_back():
     down = body(CPU, 's2r_cpu_down')
     tail = down[down.index('cpu_wfi_stateless();'):]
     assert 'reg_set(SYS_IMP_APL_UPMCR0, c->upmcr0 & UPMCR0_IMODE);' in tail
-    assert 'write32(debug + ED_EDPRCR, c->edprcr);' in tail
+    assert re.search(r'if \(c->release\)\s+write32\(debug \+ ED_EDPRCR, c->edprcr\);', tail)
+
+
+def test_only_step_5_touches_the_debug_block():
+    # the first of these accesses ended a session in an L2 error (s2r_debug_release())
+    down = body(CPU, 's2r_cpu_down')
+    assert 'ED_EDLAR' not in down and down.count('ED_EDPRCR') == 1
+    assert re.search(r'if \(c->release\)\s+s2r_debug_release\(c, debug\);', down)
+    release = body(CPU, 's2r_debug_release')
+    # what the guest had is on record, and its locks are open, before the first access
+    assert release.index('__atomic_store_n(&c->debug') < release.index('msr(DBG_OSLAR_EL1, 0);') \
+        < release.index('msr(DBG_OSDLR_EL1, 0);') < release.index('ED_EDLAR')
+    assert 'c->release = hv_s2r_test_now() == HV_S2R_TEST_RELEASE;' in body(CPU, 's2r_cpu_ask')
+    # and the snapshot brings the guest's back on both ways out
+    snapshot = (SRC / 'hv_vcpu_snapshot.c').read_text() + (SRC / 'hv_vcpu_snapshot.h').read_text()
+    assert 'msr(SNAP_OSLAR_EL1, s->oslk ? 1 : 0);' in snapshot and 'X(OSDLR_EL1,' in snapshot
 
 
 def test_a_core_that_comes_through_its_reset_twice_never_resumes_the_guest_again():
@@ -209,6 +231,8 @@ int main(void)
     assert(hv_exit_s2r_serror_word(&s) == 0xfd41f9f3);
     s.resets = ~0u, s.polls = ~0u;
     assert(hv_exit_s2r_serror_word(&s) == 0xff41fff3);
+    s.release = 1, s.debug = 0x15; /* step 5: what it found instead of the attempts */
+    assert(hv_exit_s2r_serror_word(&s) == 0x5f41fff3);
 
     /* the steps that passed never touch a bit that an SPSR of either level can have */
     assert(hv_exit_s2r_passed(0x55) == 0x32 && !hv_exit_s2r_passed(0xaa) &&

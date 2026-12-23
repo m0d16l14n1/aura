@@ -30,10 +30,11 @@
  *
  * S2R_TICK: ESR has the attempts with a core that stayed up in bits 28..31 (15: or more), the CPU
  * last asked in bits 24..27, the attempts so far in bits 12..23, whether a core came back by itself
- * while its power was awaited to go in bit 10 and the cores that came back whole in bits 0..9; the
- * address has two bits per step from bit 0 (enum hv_s2r_test_result), the step in bits 8..11, the
- * freezes in part and whole from bits 16 and 24, and from bit 32 why most others were not taken
- * (hv_s2r_freeze_not_byte()).
+ * while its power was awaited to go in bit 10, whether step 5 passed in bit 11 and the cores that
+ * came back whole in bits 0..9; the address has two bits per step up to 4 from bit 0 (enum
+ * hv_s2r_test_result), the step in bits 8..11, what step 5 found in bits 12..15 (enum
+ * hv_s2r_debug), the freezes in part and whole from bits 16 and 24, and from bit 32 why most others
+ * were not taken (hv_s2r_freeze_not_byte()).
  *
  * CALL: without the test of the standby steps, ESR, the address and SPSR are zero. After it, the
  * first two are as in S2R_TICK, and SPSR is hv_s2r_test_rehearsed().
@@ -133,6 +134,8 @@ struct hv_exit_s2r_serror {
     u32 polls;    /* the looks at whether it was off */
     u32 attempts; /* so far */
     u32 results;  /* hv_s2r_test_results() */
+    u32 release;  /* it was step 5's, */
+    u32 debug;    /* which had found this: enum hv_s2r_debug */
     bool off;     /* it was seen off */
     bool l2c;     /* the L2's error registers could be read: */
     u64 l2c_sts, l2c_adr;
@@ -141,19 +144,19 @@ struct hv_exit_s2r_serror {
 /*
  * Bits 0..3 core, 4..6 state, 7 off, 8..10 resets, 11 l2c, 12 and 13 the L2's recursive and access
  * faults, 14 and 15 bits 40 and 41 of its address, 16..23 results, 24..27 the length of polls in
- * bits, 28..31 attempts. Counts stop at the most their bits can have.
+ * bits, 28..31 attempts, or debug for an attempt of step 5. Counts stop at the most their bits can
+ * have.
  */
 static inline u32 hv_exit_s2r_serror_word(const struct hv_exit_s2r_serror *s)
 {
-    u32 polls = 0;
+    u32 polls = 0, last = s->release ? s->debug & 0xf : s->attempts < 15 ? s->attempts : 15;
 
     while (polls < 15 && s->polls >> polls)
         polls++;
     return (s->core & 0xf) | (s->state & 7) << 4 | (u32)s->off << 7 |
            (s->resets < 7 ? s->resets : 7) << 8 | (u32)s->l2c << 11 |
            (u32)(s->l2c_sts >> 1 & 1) << 12 | (u32)(s->l2c_sts >> 7 & 1) << 13 |
-           (u32)(s->l2c_adr >> 40 & 3) << 14 | (s->results & 0xff) << 16 | polls << 24 |
-           (s->attempts < 15 ? s->attempts : 15) << 28;
+           (u32)(s->l2c_adr >> 40 & 3) << 14 | (s->results & 0xff) << 16 | polls << 24 | last << 28;
 }
 
 /* Bits 1, 4 and 5 of SPSR: steps 1, 3 and 4 passed, by hv_s2r_test_results() (1: passed). */
