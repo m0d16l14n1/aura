@@ -177,6 +177,22 @@ static void generation(void)
     assert(collisions == 0);
 }
 
+/* 24, 5: the detail word, each field in its place and none in its neighbour's */
+static void detail(void)
+{
+    struct hv_s2r_soc_soon n = {0};
+
+    assert(hv_s2r_soc_detail_word(0, 0, &n) == VALID);
+    assert(hv_s2r_soc_detail_word(0x7f01, 0, &n) == (VALID | 0x7f01));
+    assert(hv_s2r_soc_detail_word(~0u, 0, &n) == (VALID | 0xffff));
+    assert(hv_s2r_soc_detail_word(0, 2, &n) == (VALID | (2ULL << 16)));
+    assert(hv_s2r_soc_detail_word(0, ~0u, &n) == (VALID | (0xffULL << 16)));
+    n = (struct hv_s2r_soc_soon){.tries = 3, .near_ms = 1, .far_ms = 9999};
+    assert(hv_s2r_soc_detail_word(0, 0, &n) == (VALID | (3ULL << 24) | (9999ULL << 40)));
+    n = (struct hv_s2r_soc_soon){.tries = ~0u, .far_ms = ~0ULL};
+    assert(hv_s2r_soc_detail_word(~0u, ~0u, &n) == ~0ULL);
+}
+
 /* 5: an epoch's too-soon deadlines, for its report: a driver's poll shows as its period */
 static void soon(void)
 {
@@ -200,6 +216,7 @@ static void soon(void)
 int main(void)
 {
     gates();
+    detail();
     soon();
     generation();
     deadlines();

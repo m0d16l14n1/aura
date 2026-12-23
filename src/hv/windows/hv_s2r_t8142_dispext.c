@@ -26,9 +26,12 @@ static const struct {
     uint32_t adma;    /* a child of SYS (4) */
     uint32_t wr_dis;  /* the port's DART write-disable register and bit (7) */
     uint32_t wr_dis_bit;
+    uint32_t pipe[HV_S2R_T8142_DISPEXT_PIPES]; /* 11: DBE, DPEXT, GP0, GP1, GPL, PPP, DSC */
 } ports[HV_S2R_T8142_DISPEXT_PORTS] = {
-    {{0x428, 0x418, 0x308}, 0x420, 0x17fe8, 15},
-    {{0x3b8, 0x3a8, 0x2b8}, 0x3b0, 0x17fec, 31},
+    {{0x428, 0x418, 0x308}, 0x420, 0x17fe8, 15,
+     {0x528, 0x530, 0x538, 0x540, 0x548, 0x550, 0x570}},
+    {{0x3b8, 0x3a8, 0x2b8}, 0x3b0, 0x17fec, 31,
+     {0x4a8, 0x4b0, 0x4b8, 0x4c0, 0x4c8, 0x4d0, 0x558}},
 };
 /* clang-format on */
 
@@ -53,6 +56,14 @@ int hv_s2r_t8142_dispext_down(struct hv_s2r_t8142_dispext *d, const struct hv_s2
                               uint32_t want)
 {
     *d = (struct hv_s2r_t8142_dispext){0};
+
+    /* 11: before anything is lowered */
+    for (unsigned int j = 0; j < HV_S2R_T8142_DISPEXT_PORTS; j++)
+        for (unsigned int k = 0; k < HV_S2R_T8142_DISPEXT_PIPES; k++)
+            if (PS_ACTUAL(rd(io, PS_BASE + ports[j].pipe[k])))
+                d->pipes |= BIT32(8 * j + k);
+    if (d->pipes)
+        return -1;
 
     for (unsigned int j = 0; j < HV_S2R_T8142_DISPEXT_PORTS; j++) {
         uint32_t val;

@@ -374,6 +374,8 @@ u64 hv_standby_ctl(u64 op);
  */
 #define HV_STANDBY_CTL_LIMIT_MODE       9ULL
 #define HV_STANDBY_CTL_GET_CAPS         10ULL
+/* SOC_DETAIL: what the last epoch's report word has no room for, hv_s2r_soc_detail_word(). */
+#define HV_STANDBY_CTL_SOC_DETAIL       11ULL
 
 /* Vendor HVC for guest deep-retention idle (WFI_MODE=3 with full GPR+SIMD save/restore). */
 #define HV_DEEP_WFI_MAGIC           0x4155524144574649ULL /* "AURADWFI" */

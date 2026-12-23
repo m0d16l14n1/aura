@@ -191,7 +191,7 @@ enum hv_s2r_soc_verdict {
     HV_S2R_SOC_SEP,           /* the SEP cannot be told to sleep, or did not go down (21) */
     HV_S2R_SOC_ANS,           /* the SSD's controller is not shut down for a sleep (22) */
     HV_S2R_SOC_PMP,           /* aura's PMP session cannot be stopped for one (23) */
-    HV_S2R_SOC_DISPEXT,       /* an external display's CPU domain did not go off (24) */
+    HV_S2R_SOC_DISPEXT,       /* an external display's CPU or pipe domain is still on (24) */
     HV_S2R_SOC_VERDICTS,
 };
 
@@ -390,6 +390,27 @@ static inline unsigned long long hv_s2r_soc_boot_tag(unsigned long long seed,
 /* 17: at boot, before the guest runs; hv.c on the M5 */
 void hv_s2r_soc_tag_init(void);
 unsigned long long hv_s2r_soc_generation(void);
+
+/*
+ * HV_STANDBY_CTL_SOC_DETAIL's answer: what the report word has no room for.  Our log is written
+ * before the guest starts, so this is the only way out for it.
+ *   0..15  @pipes: the external displays' own domains that were on at the last refusal for them
+ *          (HV_S2R_SOC_DISPEXT), 8 bits a port, in hv_s2r_t8142_dispext.c's order
+ *   16..23 @stuck: the ports whose CPU word did not go off at that refusal
+ *   24..39 how often the last finished epoch was too soon (HV_S2R_SOC_TOO_SOON), at most 65535
+ *   40..62 the farthest of those timers in ms, at most 8388607
+ *   63     always 1: 0 is an aura without the op
+ */
+static inline unsigned long long hv_s2r_soc_detail_word(unsigned int pipes, unsigned int stuck,
+                                                        const struct hv_s2r_soc_soon *soon)
+{
+    unsigned long long tries = soon->tries > 0xffff ? 0xffff : soon->tries;
+    unsigned long long far = soon->far_ms > 0x7fffff ? 0x7fffff : soon->far_ms;
+
+    return (1ULL << 63) | (pipes & 0xffffu) | ((stuck & 0xffULL) << 16) | (tries << 24) |
+           (far << 40);
+}
+unsigned long long hv_s2r_soc_detail(void);
 /*
  * From the whole freeze's hold window on the boot core, every core in @others off: sleeps if
  * every gate is clear.  Whether the SoC slept; a failure is in the report and stops the rest.

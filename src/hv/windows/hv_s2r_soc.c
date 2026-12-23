@@ -108,6 +108,8 @@ static u64 soc_boot_tag;   /* 17 */
 static u32 soc_dispext_ports; /* 24: the external display ports the commit may lower */
 static u32 soc_tries[HV_S2R_SOC_VERDICTS];
 static struct hv_s2r_soc_soon soc_soon; /* 5 */
+static u32 soc_detail_pipes, soc_detail_stuck; /* 24: hv_s2r_soc_detail_word() */
+static struct hv_s2r_soc_soon soc_detail_soon;
 
 /* 18: the SMC's mailbox and SRAM window from the ADT, the guest's session buffer from op 7 */
 static asc_dev_t *soc_smc_asc;
@@ -1085,6 +1087,12 @@ void hv_s2r_soc_tag_init(void)
     soc_smc_window(&smc_base, &smc_size);
 }
 
+/* The guest asks after EXIT, when no core is in the ladder: nothing writes these then. */
+unsigned long long hv_s2r_soc_detail(void)
+{
+    return hv_s2r_soc_detail_word(soc_detail_pipes, soc_detail_stuck, &soc_detail_soon);
+}
+
 unsigned long long hv_s2r_soc_generation(void)
 {
     return hv_s2r_soc_generation_word(__atomic_load_n(&soc_boot_tag, __ATOMIC_ACQUIRE),
@@ -1404,9 +1412,13 @@ int hv_s2r_soc_try(unsigned long long others, int proven)
         case HV_S2R_CPU_BOOT_REFUSED:
             return soc_not(HV_S2R_SOC_REFUSED, st.now);
         case HV_S2R_CPU_BOOT_NOT_DOWN:
-            if (soc->refused == HV_S2R_SOC_DISPEXT) /* 24 */
-                printf("HV: s2r: soc: dcpext CPU word stayed on (ports 0x%x stuck 0x%x)\n",
-                       soc_dispext_ports, soc->x.stuck);
+            if (soc->refused == HV_S2R_SOC_DISPEXT) { /* 24 */
+                soc_detail_pipes = soc->x.pipes;
+                soc_detail_stuck = soc->x.stuck;
+                printf("HV: s2r: soc: dcpext not down (ports 0x%x, CPU words on 0x%x, pipes on "
+                       "0x%x)\n",
+                       soc_dispext_ports, soc->x.stuck, soc->x.pipes);
+            }
             soc_fail(soc->failure); /* 21: nothing slept, but something was lost on the way */
             return soc_not(soc->refused, st.now);
         case HV_S2R_CPU_BOOT_DIFF:
@@ -1457,6 +1469,7 @@ void hv_s2r_soc_epoch_end(struct hv_s2r_report *r)
     if (soc_soon.tries)
         printf("HV: s2r: soc: too soon %u times this epoch, the nearest timer %lu to %lu ms away\n",
                soc_soon.tries, (u64)soc_soon.near_ms, (u64)soc_soon.far_ms);
+    soc_detail_soon = soc_soon;
     soc_sleeps = 0;
     soc_verdict = HV_S2R_SOC_OK;
     memset(soc_tries, 0, sizeof(soc_tries));

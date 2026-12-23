@@ -290,7 +290,40 @@ static void stuck_cpu(void)
             assert(((*word(j, k) >> 4) & 0xf) == 0xf);
 }
 
-/* 8: a port left out is not touched at all */
+/* 11: a pipe the firmware left on refuses, with nothing written and nothing to give back */
+static void pipes_on(void)
+{
+    static const uint32_t pipe[2][7] = {
+        {0x528, 0x530, 0x538, 0x540, 0x548, 0x550, 0x570},
+        {0x4a8, 0x4b0, 0x4b8, 0x4c0, 0x4c8, 0x4d0, 0x558},
+    };
+
+    for (int j = 0; j < 2; j++)
+        for (int k = 0; k < 7; k++)
+            for (uint32_t want = 0; want < 4; want++) {
+                fresh();
+                *at(PS + pipe[j][k]) = 0x3ff;
+                assert(hv_s2r_t8142_dispext_down(&d, &io, want) == -1);
+                assert(d.pipes == 1u << (8 * j + k) && !d.stuck && !d.lowered);
+                hv_s2r_t8142_dispext_back(&d, &io);
+                for (unsigned int i = 0; i < log_n; i++)
+                    assert(!log_[i].w);
+                assert(!touched(ASC0, 0) && !touched(ASC1, 0));
+            }
+
+    /* off, whatever is asked for: no refusal, and never written */
+    fresh();
+    for (int j = 0; j < 2; j++)
+        for (int k = 0; k < 7; k++)
+            *at(PS + pipe[j][k]) = 0x30f;
+    assert(hv_s2r_t8142_dispext_down(&d, &io, 3) == 0 && !d.pipes);
+    hv_s2r_t8142_dispext_back(&d, &io);
+    for (int j = 0; j < 2; j++)
+        for (int k = 0; k < 7; k++)
+            assert(!writes_to(PS + pipe[j][k], 0));
+}
+
+/* 8: a port left out is only read, and only the firmware's own domains (11) */
 static void missing_port(void)
 {
     fresh();
@@ -305,9 +338,11 @@ static void missing_port(void)
         assert(!touched(PS + words[0][k], 0));
 
     fresh();
-    assert(hv_s2r_t8142_dispext_down(&d, &io, 0) == 0 && log_n == 0);
+    assert(hv_s2r_t8142_dispext_down(&d, &io, 0) == 0 && !d.lowered);
     hv_s2r_t8142_dispext_back(&d, &io);
-    assert(log_n == 0);
+    assert(log_n == 2 * HV_S2R_T8142_DISPEXT_PIPES);
+    for (unsigned int i = 0; i < log_n; i++)
+        assert(!log_[i].w);
 }
 
 /* 7: the write-disable bit cleared and left so; the register's other bits kept */
@@ -377,6 +412,7 @@ int main(void)
     sleep_and_back();
     idle_ports();
     stuck_cpu();
+    pipes_on();
     missing_port();
     write_disable();
     the_way_back();

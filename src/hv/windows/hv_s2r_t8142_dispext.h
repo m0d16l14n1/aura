@@ -57,6 +57,12 @@
  *     the guest driver's, long before.  The two external ports keep macOS's order.  T8142 has
  *     no pmc-dcp word (the Linux T8142 tree has none), so no count of the DCPs powered is
  *     written.
+ * 11. A port's firmware takes its own pipes (blend, timing, compression) down when its driver
+ *     powers it down; lowering the three words does not take them.  One left running without
+ *     that keeps them on, and the commit then hangs until the watchdog resets the Mac (seen on
+ *     a J815 under Linux with 12 of them on).  The words are the firmware's: they are only read
+ *     here, before anything is lowered, and one that is on is a refusal like 5, as in the Linux
+ *     driver's sleep_disp_fw_children_check().  Both ports are looked at, asked for or not (8).
  */
 
 #ifndef HV_S2R_T8142_DISPEXT_H
@@ -65,6 +71,7 @@
 #include "hv_s2r_t8142.h"
 
 #define HV_S2R_T8142_DISPEXT_PORTS 2
+#define HV_S2R_T8142_DISPEXT_PIPES 7 /* 11: a port's domains that are its firmware's */
 
 /*
  * Each port's ASC: /arm-io/dcpext<n> reg[0], whose CPU_CONTROL this file reads and writes.  For
@@ -89,10 +96,14 @@ struct hv_s2r_t8142_dispext {
     uint32_t wr_dis;     /* ports whose DART write-disable bit was set (7) */
     uint32_t adma_stuck; /* ports whose ADMA did not go off */
     uint32_t stuck;      /* ports whose CPU word did not go off (5) */
+    uint32_t pipes;      /* 11: domains still on, 8 bits by port, in the table's order */
     uint32_t late;       /* words that did not come back (6) */
 };
 
-/* Lowers the ports in @ports (bits by port).  0, or -1 when a CPU word stayed on (5). */
+/*
+ * Lowers the ports in @ports (bits by port).  0, or -1 when a CPU word stayed on (5) or, with
+ * nothing lowered, when a port's firmware left its pipes on (11).
+ */
 int hv_s2r_t8142_dispext_down(struct hv_s2r_t8142_dispext *d, const struct hv_s2r_t8142_io *io,
                               uint32_t ports);
 void hv_s2r_t8142_dispext_back(struct hv_s2r_t8142_dispext *d, const struct hv_s2r_t8142_io *io);
