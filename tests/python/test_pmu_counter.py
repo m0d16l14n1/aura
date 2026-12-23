@@ -205,8 +205,12 @@ int main(int argc, char **argv)
         if (ret)
             assert(counts == 0xee && stage == 0xee);
     }
-    /* every bus that was opened is closed again */
-    assert(inits == shutdowns);
+    /* every bus that was opened is closed again, but the one of the Windows note: opened once and
+     * kept, as later notes come from paths that must not allocate */
+    if (!strncmp(op, "win", 3))
+        assert(inits <= 1 && !shutdowns);
+    else
+        assert(inits == shutdowns);
     fprintf(stdout, "ret=%d path=%s counts=%02x stage=%02x after=%02x note=%02x%02x log=%s\n", ret,
             opened, counts, stage, regs[(scrpad + 2) & 0xffff], regs[0x8308], regs[0x8309], log_buf);
     return 0;

@@ -193,7 +193,11 @@ static int pmu_win_io(u16 reg, u8 *buf, u8 len, bool write)
     busy = true;
     /* Ensure NUB_SPMI0 is powered if S2R/S0ix left it auto-gated. */
     (void)pmgr_power_on(0, "NUB_SPMI0");
-    spmi_dev_t *spmi = spmi_init(path);
+    /* Kept from the first access, at the start-up of the one core there is: later ones come from
+     * paths without aura's lock, and its allocator has none of its own. */
+    static spmi_dev_t *spmi;
+    if (!spmi)
+        spmi = spmi_init(path);
     int ret = spmi ? 0 : -1;
     for (u8 done = 0; !ret && done < len;) {
         u8 n = len - done > PMU_SPMI_MAX ? PMU_SPMI_MAX : len - done;
@@ -201,8 +205,6 @@ static int pmu_win_io(u16 reg, u8 *buf, u8 len, bool write)
                     : spmi_ext_read_long(spmi, addr, reg + done, buf + done, n);
         done += n;
     }
-    if (spmi)
-        spmi_shutdown(spmi);
     busy = false;
     spin_unlock(&pmu_note_lock);
     return ret ? -1 : 0;
