@@ -9,6 +9,7 @@
 #include "adt.h"
 #include "ctxr_exec.h"
 #include "hv.h"
+#include "hv_exc_internal.h"
 #include "hv_platform.h"
 #include "hv_s2r_soc.h"
 #include "mtp_handoff.h"
@@ -210,6 +211,11 @@ static unsigned long long hv_soc_sleep_own_deadline(void)
         hv_soc_sleep_timer_deadline(mrs(CNTV_CTL_EL02), mrs(CNTV_CVAL_EL02), mrs(CNTVOFF_EL2));
     unsigned long long p = hv_soc_sleep_timer_deadline(mrs(CNTP_CTL_EL02), mrs(CNTP_CVAL_EL02), 0);
 
+    /* Fired, and nobody waits for it: it would read as due now for the whole epoch. */
+    if (v == 0 && !hv_gic_cpuif_timer_reaches_guest(false))
+        v = HV_SOC_SLEEP_NO_DEADLINE;
+    if (p == 0 && !hv_gic_cpuif_timer_reaches_guest(true))
+        p = HV_SOC_SLEEP_NO_DEADLINE;
     return v < p ? v : p;
 }
 

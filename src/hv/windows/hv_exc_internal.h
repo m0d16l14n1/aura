@@ -462,6 +462,7 @@ int hv_t8152_first_set(const u32 *map);
 bool hv_gic_cpuif_active(void);
 void hv_gic_cpuif_set_pending(u32 intid);
 void hv_gic_cpuif_timer_pend(bool physical);
+bool hv_gic_cpuif_timer_reaches_guest(bool physical);
 void hv_gic_cpuif_clear_pending(u32 intid);
 void hv_gic_cpuif_send_sgi(u64 val);
 void hv_gic_cpuif_sync_vi(void);

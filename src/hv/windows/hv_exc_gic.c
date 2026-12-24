@@ -1593,6 +1593,47 @@ void hv_gic_cpuif_timer_pend(bool physical)
 }
 
 /*
+ * Whether this core's guest still gets the interrupt of that timer, which has fired.  Not for
+ * the deadline inherited from firmware, which hv_gic_cpuif_timer_pend() drops: a guest that
+ * never programs the timer leaves it enabled and expired for good.  And not while the guest has
+ * the timer's PPI off.
+ */
+bool hv_gic_cpuif_timer_reaches_guest(bool physical)
+{
+    u32 intid = physical ? HV_VGIC_TIMER_P_INTID : HV_VGIC_TIMER_V_INTID;
+    u64 cpu = smp_id();
+    bool stale;
+    u64 residue;
+
+    if (cpu >= MAX_CPUS)
+        return true;
+    if (hv_t8152_gic()) {
+        const struct hv_t8152_cpuif_aux *aux = &t8152_cpuif_aux[cpu];
+
+        if (!hv_t8152_gic_owned())
+            return true;
+        stale = physical ? aux->stale_p : aux->stale_v;
+        residue = physical ? aux->stale_cval_p : aux->stale_cval_v;
+    } else {
+        const struct hv_gic_cpuif *s = hv_gic_cpuif_this();
+
+        if (s == NULL || !s->valid)
+            return true;
+        stale = physical ? s->stale_p : s->stale_v;
+        residue = physical ? s->stale_cval_p : s->stale_cval_v;
+    }
+    if (stale && (physical ? mrs(CNTP_CVAL_EL02) : mrs(CNTV_CVAL_EL02)) == residue)
+        return false;
+#ifdef ENABLE_VGIC_MODULE
+    u32 enabled = hv_vgic3_redist_enabled0((int)cpu); /* 0: not known */
+
+    return enabled == 0 || (enabled & BIT(intid)) != 0;
+#else
+    return intid < 32;
+#endif
+}
+
+/*
  * Route the short native-AIC startup compatibility window through one CPU-
  * interface owner, regardless of how the guest access reached EL2.
  *

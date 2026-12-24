@@ -58,6 +58,10 @@
  *       - a timer that has already fired is due now, masked or not: aura's own timer
  *         reflection sets IMASK on a fired guest timer while its interrupt is delivered, so
  *         IMASK alone means "no deadline" only while the condition has not been met;
+ *       - but one whose interrupt never reaches the guest stays fired for good, and would read as
+ *         due now for the whole epoch (J815, 2026-12-25: the firmware's physical timer on every
+ *         core but the boot core refused each freeze).  hv_gic_cpuif_timer_reaches_guest() tells
+ *         them apart, and only a fired timer is asked about: a live one always counts;
  *       - a virtual compare value plus CNTVOFF past the counter's range never fires, and must
  *         not wrap round to look imminent;
  *       - a deadline already passed counts as the nearest bucket, not as far away;
