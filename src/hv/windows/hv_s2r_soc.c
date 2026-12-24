@@ -122,6 +122,9 @@ static u64 soc_smc_base, soc_smc_size;
 static bool soc_smc_ready;
 static u64 soc_smc_shmem;
 static u64 soc_smc_last = HV_S2R_SMC_WORD_ACCEPTED;
+/* 18: AURASTBY op 12's word and the record behind it, and what the ADT calls its bits */
+static u64 soc_wake_last = HV_S2R_SMC_WAKE_VALID, soc_wake_raw;
+static struct hv_s2r_smc_wake_bits soc_wake_bits;
 static bool soc_smc_owed; /* 19 */
 
 /* AP GPIO pin controller state (Linux sleep.c). */
@@ -901,6 +904,23 @@ static enum hv_s2r_smc_window soc_smc_window(u64 *base, u64 *size)
     return have ? w : HV_S2R_SMC_WINDOW_NONE;
 }
 
+/* 18: which bits of the SMC's wake record are the button and the lid (hv_s2r_smc.h, 4) */
+static void soc_smc_wake_names(void)
+{
+    int pmu = adt_path_offset(adt, "/arm-io/smc/iop-smc-nub/smc-pmu");
+    char prop[24];
+
+    memset(&soc_wake_bits, 0, sizeof(soc_wake_bits));
+    for (unsigned int bit = 0; pmu >= 0 && bit < 64; bit++) {
+        u32 len = 0;
+
+        snprintf(prop, sizeof(prop), "event_name-bit%u", bit);
+        hv_s2r_smc_wake_name(&soc_wake_bits, bit, adt_getprop(adt, pmu, prop, &len), len);
+    }
+    printf("HV: s2r: soc: SMC wake record: button 0x%lx, lid 0x%lx\n", soc_wake_bits.button,
+           soc_wake_bits.lid);
+}
+
 /* 18 */
 static bool soc_smc_init(void)
 {
@@ -916,6 +936,7 @@ static bool soc_smc_init(void)
     soc_smc_io.ctx = soc_smc_asc;
     soc_smc_base = base;
     soc_smc_size = size;
+    soc_smc_wake_names();
     __atomic_store_n(&soc_smc_ready, true, __ATOMIC_RELEASE);
     return true;
 }
@@ -1077,6 +1098,17 @@ unsigned long long hv_s2r_soc_smc_buffer(unsigned long long pa)
     return __atomic_load_n(&soc_smc_last, __ATOMIC_ACQUIRE);
 }
 
+/* 18: AURASTBY op 12 */
+unsigned long long hv_s2r_soc_wake_record(void)
+{
+    return __atomic_load_n(&soc_wake_last, __ATOMIC_ACQUIRE);
+}
+
+unsigned long long hv_s2r_soc_wake_raw(void)
+{
+    return __atomic_load_n(&soc_wake_raw, __ATOMIC_ACQUIRE);
+}
+
 void hv_s2r_soc_tag_init(void)
 {
     u64 seed = 0, smc_base = 0, smc_size = 0;
@@ -1178,6 +1210,11 @@ static u64 s2r_soc_down(void *arg)
     /* 21: reads only too */
     if (!hv_sep_soc_save()) {
         s->refused = HV_S2R_SOC_SEP;
+        return 0;
+    }
+    /* 26: reads only; nobody votes for the radio */
+    if (!hv_windows_n1_quiet()) {
+        s->refused = HV_S2R_SOC_RADIO;
         return 0;
     }
     /* 22: reads only; the controller's word, whatever the guest's vote says */
@@ -1351,6 +1388,11 @@ static void s2r_soc_up(void *arg)
     if (word & HV_S2R_SMC_WORD_OWED)
         __atomic_store_n(&soc_smc_owed, true, __ATOMIC_RELEASE); /* 19 */
     __atomic_store_n(&soc_smc_last, word, __ATOMIC_RELEASE);
+    __atomic_store_n(&soc_wake_raw, s->smc.mbsw_valid ? s->smc.mbsw : 0, __ATOMIC_RELEASE);
+    __atomic_store_n(
+        &soc_wake_last,
+        hv_s2r_smc_wake_word(&soc_wake_bits, s->smc.mbsw_valid, s->smc.mbsw, (u32)soc_generation),
+        __ATOMIC_RELEASE);
     hv_s2r_t8142_pcie_up(&s->p, io);
     s2r_soc_phase(HV_S2R_SOC_PHASE_PCIE_UP);
     soc_pins_restore(s); /* right before ANS wake, matching Linux sleep.c */
@@ -1389,7 +1431,7 @@ static bool soc_backs_off(enum hv_s2r_soc_verdict v)
     return v == HV_S2R_SOC_PCIE || v == HV_S2R_SOC_PMU_BUSY || v == HV_S2R_SOC_NO_PMU ||
            v == HV_S2R_SOC_AIC || v == HV_S2R_SOC_SMC_BUSY || v == HV_S2R_SOC_MTP ||
            v == HV_S2R_SOC_SEP || v == HV_S2R_SOC_ANS || v == HV_S2R_SOC_PMP ||
-           v == HV_S2R_SOC_DISPEXT;
+           v == HV_S2R_SOC_DISPEXT || v == HV_S2R_SOC_RADIO;
 }
 
 static int soc_not(enum hv_s2r_soc_verdict v, u64 now)

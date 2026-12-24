@@ -370,8 +370,11 @@ def test_dispatch_fills_x1_x2_only_for_the_query():
     for reg in ("ctx->regs[0]", "ctx->regs[1]", "ctx->regs[2]"):
         assert f"{reg} = " in query
     assert "hv_soc_sleep_query(" in query
-    rest = stby.replace(query, "")
-    # ops 7, 8 and 9 read x2 (hv_s2r_soc.h, 18; hv_s2r_mtp.h; LIMIT_MODE); only the query writes x1 or x2
+    # op 12 gives the SMC's record in x1 (hv_s2r_smc.h, 4)
+    wake = body(stby, "if (ctx->regs[1] == HV_STANDBY_CTL_SOC_WAKE_RECORD)")
+    assert re.fullmatch(r"\{\s*ctx->regs\[1\] = hv_s2r_soc_wake_raw\(\);\s*\}", wake)
+    rest = stby.replace(query, "").replace(wake, "")
+    # ops 7, 8 and 9 read x2 (hv_s2r_soc.h, 18; hv_s2r_mtp.h; LIMIT_MODE); no other op writes x1 or x2
     assert not re.search(r"ctx->regs\[[12]\] = ", rest)
     assert re.findall(r"regs\[2\]", rest) == ["regs[2]", "regs[2]", "regs[2]"]
     assert "hv_s2r_soc_smc_buffer(ctx->regs[2])" in rest

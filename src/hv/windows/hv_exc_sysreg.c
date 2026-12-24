@@ -1345,8 +1345,10 @@ bool hv_handle_aura_call(struct exc_info *ctx) {
             ctx->regs[0] = hv_windows_mtp_ap_power(ctx->regs[2]);
         if (ctx->regs[1] == HV_STANDBY_CTL_LIMIT_MODE)
             ctx->regs[0] = hv_s2r_limit_mode(ctx->regs[2]);
-        /* The one op with more than x0 to say; the others leave x1 and x2 as they were. */
-        if (ctx->regs[1] == HV_STANDBY_CTL_SOC_SLEEP_QUERY) {
+        /* The two ops with more than x0 to say; the others leave x1 and x2 as they were. */
+        if (ctx->regs[1] == HV_STANDBY_CTL_SOC_WAKE_RECORD) {
+            ctx->regs[1] = hv_s2r_soc_wake_raw();
+        } else if (ctx->regs[1] == HV_STANDBY_CTL_SOC_SLEEP_QUERY) {
             struct hv_soc_sleep_answer a = hv_soc_sleep_query();
             ctx->regs[0] = a.reasons;
             ctx->regs[1] = a.coprocs;

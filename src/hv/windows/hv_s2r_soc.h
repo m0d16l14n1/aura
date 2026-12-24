@@ -161,6 +161,12 @@
  *     SoC generation move (16), and restarts the firmware.  A GPU that is not where the ADT has
  *     it is not stopped, and the query keeps blocking on it (hv_soc_sleep.h 15); it does not
  *     keep winsleep=5 off.
+ * 26. The radio (N1) behind the PCIe block, whose firmware is the guest's Wi-Fi and Bluetooth
+ *     drivers'.  It is no coprocessor of the query, and those drivers have no vote: a sleep with
+ *     them running would take the port away under a radio's DMA, and their next poll would read
+ *     a port without a clock.  So the port itself is asked, with the MTP and the SEP, where a
+ *     refusal has nothing to undo (hv_windows_n1_quiet()): its reset pin held, no link, or bus
+ *     mastering off.  Anything else backs off (HV_S2R_SOC_RADIO).
  *
  * Kept free of other aura headers so the host tests can compile it alone.
  */
@@ -196,6 +202,7 @@ enum hv_s2r_soc_verdict {
     HV_S2R_SOC_ANS,           /* the SSD's controller is not shut down for a sleep (22) */
     HV_S2R_SOC_PMP,           /* aura's PMP session cannot be stopped for one (23) */
     HV_S2R_SOC_DISPEXT,       /* an external display's CPU or pipe domain is still on (24) */
+    HV_S2R_SOC_RADIO,         /* the radio may still reach memory (26) */
     HV_S2R_SOC_VERDICTS,
 };
 
@@ -363,6 +370,9 @@ int hv_s2r_soc_pmp_ready(void);
 int hv_s2r_soc_allowed(void);
 /* 18: AURASTBY op 7, x2 = the buffer (0 takes it back); 0 refused, else hv_s2r_smc_word(). */
 unsigned long long hv_s2r_soc_smc_buffer(unsigned long long pa);
+/* 18: AURASTBY op 12, hv_s2r_smc_wake_word() of the last sleep, and the SMC's record itself. */
+unsigned long long hv_s2r_soc_wake_record(void);
+unsigned long long hv_s2r_soc_wake_raw(void);
 
 /*
  * 16, 17: AURASTBY op 6's answer, HV_S2R_SOC_GEN_VALID always set; 0 from a firmware without it.

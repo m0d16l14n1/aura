@@ -507,6 +507,35 @@ static void pure(void)
     assert(HV_S2R_SMC_STEP_PMVC_BACK < 16);
 }
 
+/* 4: the wake record, by the names of a machine's ADT */
+static void wake_record(void)
+{
+    struct hv_s2r_smc_wake_bits b = {0};
+    uint64_t v = HV_S2R_SMC_WAKE_VALID;
+
+    /* no names: nothing is taken for a button */
+    assert(hv_s2r_smc_wake_word(&b, true, 1, 1) == (v | 1 | HV_S2R_SMC_WAKE_OTHER));
+    hv_s2r_smc_wake_name(&b, 0, "pwrbtn", 7);
+    hv_s2r_smc_wake_name(&b, 8, "lid", 4);
+    hv_s2r_smc_wake_name(&b, 11, "charger", 8);
+    hv_s2r_smc_wake_name(&b, 12, NULL, 0);
+    hv_s2r_smc_wake_name(&b, 13, "lid", 3);     /* not ended inside its length */
+    hv_s2r_smc_wake_name(&b, 14, "lidx", 5);
+    hv_s2r_smc_wake_name(&b, 64, "pwrbtn", 7);
+    assert(b.button == 1 && b.lid == 1 << 8);
+    /* before the first sleep, and one whose record could not be read */
+    assert(hv_s2r_smc_wake_word(&b, false, 0, 0) == v);
+    assert(hv_s2r_smc_wake_word(&b, false, 1, 3) == (v | 3 | HV_S2R_SMC_WAKE_UNREAD));
+    /* the PMU's alarm: nothing the SMC watches */
+    assert(hv_s2r_smc_wake_word(&b, true, 0, 4) == (v | 4));
+    assert(hv_s2r_smc_wake_word(&b, true, 1, 5) == (v | 5 | HV_S2R_SMC_WAKE_BUTTON));
+    assert(hv_s2r_smc_wake_word(&b, true, 0x100, 6) == (v | 6 | HV_S2R_SMC_WAKE_LID));
+    assert(hv_s2r_smc_wake_word(&b, true, 1ULL << 48, 7) == (v | 7 | HV_S2R_SMC_WAKE_OTHER));
+    assert(hv_s2r_smc_wake_word(&b, true, 0x901, ~0u) ==
+           (v | 0xffffffffULL | HV_S2R_SMC_WAKE_BUTTON | HV_S2R_SMC_WAKE_LID |
+            HV_S2R_SMC_WAKE_OTHER));
+}
+
 /* /arm-io's ranges, laid out as the M5's ADT has them (child, parent, size); the first two are
  * its own, the third one past the first's end. */
 static const uint32_t arm_io[] = {
@@ -639,6 +668,7 @@ int main(void)
 {
     pure();
     window();
+    wake_record();
     sram_words();
     sleep_and_back_t8142_no_pmvc();
     sleep_and_back();

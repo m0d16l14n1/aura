@@ -376,6 +376,12 @@ u64 hv_standby_ctl(u64 op);
 #define HV_STANDBY_CTL_GET_CAPS         10ULL
 /* SOC_DETAIL: what the last epoch's report word has no room for, hv_s2r_soc_detail_word(). */
 #define HV_STANDBY_CTL_SOC_DETAIL       11ULL
+/*
+ * SOC_WAKE_RECORD: what ended the last sleep of the SoC, hv_s2r_smc_wake_word() (hv_s2r_smc.h),
+ * and in x1 the SMC's record itself (MBSW; 0 when it was not read).  The press or the lid that
+ * woke the Mac reaches the guest only here: aura takes the SMC's events of a sleep.
+ */
+#define HV_STANDBY_CTL_SOC_WAKE_RECORD 12ULL
 
 /* Vendor HVC for guest deep-retention idle (WFI_MODE=3 with full GPR+SIMD save/restore). */
 #define HV_DEEP_WFI_MAGIC           0x4155524144574649ULL /* "AURADWFI" */

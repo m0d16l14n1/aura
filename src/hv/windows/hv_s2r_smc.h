@@ -45,7 +45,9 @@
  *     takes nothing from either.  The guest's driver votes only with nothing in flight.
  *  4. An event (lid, button, battery) arrives during stop(): it is taken from the outbox here and
  *     never reaches the guest.  It is counted (@events, @last_event).  After a sleep the guest
- *     re-reads its state instead of relying on events; @mbsw says what woke it.
+ *     re-reads its state instead of relying on events; @mbsw says what woke it, and AURASTBY
+ *     op 12 passes that on (hv_s2r_smc_wake_word()): a press that woke the Mac may be over
+ *     before the guest can look at the button.
  *  5. A system endpoint waits for its answer (syslog, ioreport) and the SMC does not go idle.
  *     Those are answered as the guest's RTKit would, ahead of anything else, when the inbox takes
  *     them (held meanwhile, up to HV_S2R_SMC_OWED, never waited for); anything else is counted
@@ -282,6 +284,53 @@ static inline uint64_t hv_s2r_smc_word(const struct hv_s2r_smc *s, uint32_t wake
     w |= (uint64_t)(s->next_id & 15) << HV_S2R_SMC_WORD_NEXT_ID;
     w |= (uint64_t)(s->events > 255 ? 255 : s->events) << HV_S2R_SMC_WORD_EVENTS;
     w |= (uint64_t)(s->foreign > 255 ? 255 : s->foreign) << HV_S2R_SMC_WORD_FOREIGN;
+    return w;
+}
+
+/*
+ * 4: AURASTBY op 12's answer (HV_STANDBY_CTL_SOC_WAKE_RECORD, hv.h): what the SMC says woke the AP
+ * from the last sleep.  Which bit of MBSW is which event is the machine's: the ADT's smc-pmu names
+ * them (event_name-bit<n>), and only the button and the lid have a meaning here.  Bits 0..31 are
+ * op 6's count of that sleep.  None of BUTTON, LID, OTHER: nothing the SMC watches, such as the
+ * PMU's alarm.  HV_S2R_SMC_WAKE_VALID is always set, so an aura without the op reads as 0.
+ */
+#define HV_S2R_SMC_WAKE_BUTTON (1ULL << 32)
+#define HV_S2R_SMC_WAKE_LID    (1ULL << 33) /* opened or shut: the guest reads which */
+#define HV_S2R_SMC_WAKE_OTHER  (1ULL << 34)
+#define HV_S2R_SMC_WAKE_UNREAD (1ULL << 35) /* the SMC did not give its record */
+#define HV_S2R_SMC_WAKE_VALID  (1ULL << 63)
+
+struct hv_s2r_smc_wake_bits {
+    uint64_t button, lid; /* masks of MBSW */
+};
+
+/* The property that names @bit, at most @len bytes long, as the ADT has it. */
+static inline void hv_s2r_smc_wake_name(struct hv_s2r_smc_wake_bits *b, unsigned int bit,
+                                        const char *name, uint32_t len)
+{
+    static const char button[] = "pwrbtn", lid[] = "lid";
+
+    if (!name || bit > 63)
+        return;
+    if (len >= sizeof(button) && !__builtin_memcmp(name, button, sizeof(button)))
+        b->button |= 1ULL << bit;
+    if (len >= sizeof(lid) && !__builtin_memcmp(name, lid, sizeof(lid)))
+        b->lid |= 1ULL << bit;
+}
+
+static inline uint64_t hv_s2r_smc_wake_word(const struct hv_s2r_smc_wake_bits *b, bool valid,
+                                            uint64_t mbsw, uint32_t wakes)
+{
+    uint64_t w = HV_S2R_SMC_WAKE_VALID | wakes;
+
+    if (!valid)
+        return wakes ? w | HV_S2R_SMC_WAKE_UNREAD : w;
+    if (mbsw & b->button)
+        w |= HV_S2R_SMC_WAKE_BUTTON;
+    if (mbsw & b->lid)
+        w |= HV_S2R_SMC_WAKE_LID;
+    if (mbsw & ~(b->button | b->lid))
+        w |= HV_S2R_SMC_WAKE_OTHER;
     return w;
 }
 

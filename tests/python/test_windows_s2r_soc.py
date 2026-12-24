@@ -271,7 +271,8 @@ def test_down_in_the_commit_modules_order():
     soc = no_comments((WIN / "hv_s2r_soc.c").read_text())
     down = body(soc, "static u64 s2r_soc_down(void *arg)")
     in_order(down, [
-        "hv_windows_mtp_soc_save(", "hv_sep_soc_save(", "hv_s2r_smc_prepare(", "s2r_soc_clean(",
+        "hv_windows_mtp_soc_save(", "hv_sep_soc_save(", "hv_windows_n1_quiet(",
+        "hv_s2r_smc_prepare(", "s2r_soc_clean(",
         "hv_s2r_cpu_boot_arm(", "hv_s2r_t8142_prepare(", "hv_s2r_aic_save(", "hv_sep_soc_stop(",
         "soc_pins_save(", "hv_s2r_t8142_arm(", "hv_s2r_t8142_match(",
         "hv_s2r_smc_stop(", "hv_s2r_cpu_off(s->others)", "hv_s2r_t8142_extra_down(",
@@ -300,6 +301,64 @@ def test_down_in_the_commit_modules_order():
     # until the SoC has slept
     assert down.rindex("return") < down.index("hv_s2r_t8142_arm(") < down.index("hv_s2r_cpu_off(")
     assert down.count("hv_s2r_smc_stop(") == 1
+
+
+RADIO = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+typedef uint32_t u32;
+typedef uint64_t u64;
+#define PAD  0x10ULL
+#define PORT 0x1000ULL
+#define ECAM 0x2000ULL
+enum { GUARD_OFF, GUARD_ON } exc_guard;
+static bool n1_prepared;
+static u32 pad, link, root;
+static u64 fault;
+static int clean, past_pin;
+static int n1_read(u64 a, unsigned w, u32 *v)
+{
+    (void)w;
+    past_pin += a != PAD;
+    *v = a == PAD ? pad : a == PORT + 0x208 ? link : a == ECAM + 4 ? root : ~0u;
+    return a == fault ? -1 : 0;
+}
+static int n1_endpoints_clean(void) { past_pin++; return clean ? 0 : -1; }
+FN
+int main(void)
+{
+    pad = 3; link = 1; root = 6;
+    assert(hv_windows_n1_quiet() && !past_pin);  /* never the guest's */
+    n1_prepared = true;
+    assert(!hv_windows_n1_quiet());              /* a radio that runs */
+    clean = 1; assert(hv_windows_n1_quiet());    /* cold, as aura hands it over */
+    clean = 0; root = 2; assert(hv_windows_n1_quiet()); root = 6;
+    link = 0; assert(hv_windows_n1_quiet()); link = 1;
+    /* held in reset: the port, which has no clock after a sleep, is not read */
+    pad = 0x402; past_pin = 0; assert(hv_windows_n1_quiet() && !past_pin); pad = 3;
+    clean = 1;                                   /* a read that faults is no answer */
+    fault = PAD; assert(!hv_windows_n1_quiet());
+    fault = PORT + 0x208; assert(!hv_windows_n1_quiet());
+    fault = ECAM + 4; assert(!hv_windows_n1_quiet());
+    fault = 0; exc_guard = GUARD_ON; assert(!hv_windows_n1_quiet());
+    return 0;
+}
+"""
+
+
+def test_radio_must_be_quiet(tmp_path):
+    """26: compiled from the file; the steps after it have the refusal to themselves."""
+    n1 = (WIN / "windows_n1.c").read_text()
+    head = "bool hv_windows_n1_quiet(void)"
+    src = tmp_path / "radio.c"
+    src.write_text(RADIO.replace("FN", head + "\n" + body(n1, head) + "\n"))
+    exe = tmp_path / "radio"
+    subprocess.run([*host_cc(), "-std=gnu11", "-Wall", "-Werror", str(src), "-o", str(exe)],
+                   check=True)
+    subprocess.run([str(exe)], check=True)
+    soc = no_comments((WIN / "hv_s2r_soc.c").read_text())
+    assert "v == HV_S2R_SOC_RADIO" in body(soc, "static bool soc_backs_off(")
 
 
 def test_wake_sets_the_watchdog_first():
@@ -492,7 +551,7 @@ def test_smc_refusals_back_off_and_numbers_stay():
     assert names[14:] == ["HV_S2R_SOC_SMC_NO_BUFFER", "HV_S2R_SOC_SMC_BUSY",
                           "HV_S2R_SOC_SMC_OWED", "HV_S2R_SOC_MTP", "HV_S2R_SOC_SEP",
                           "HV_S2R_SOC_ANS", "HV_S2R_SOC_PMP", "HV_S2R_SOC_DISPEXT",
-                          "HV_S2R_SOC_VERDICTS"]
+                          "HV_S2R_SOC_RADIO", "HV_S2R_SOC_VERDICTS"]
     fails = re.findall(r"(HV_S2R_SOC_[A-Z_]+)", body(h, "enum hv_s2r_soc_failure"))
     assert fails == ["HV_S2R_SOC_WHOLE"] + ["HV_S2R_SOC_FAIL_" + n for n in (
         "CLUSTER", "DOMAIN", "MEMORY", "PCIE", "FABRIC", "ALARM", "CLOCK", "REGS", "CPUS",

@@ -574,6 +574,27 @@ int hv_windows_n1_after_sleep(void)
     return 0;
 }
 
+bool hv_windows_n1_quiet(void)
+{
+    u32 value;
+
+    /* Never handed to the guest, so nothing of the guest's runs behind it. */
+    if (!n1_prepared)
+        return true;
+    if (exc_guard != GUARD_OFF || n1_read(PAD, 4, &value))
+        return false;
+    if ((value & 15) == 2) /* PERST held */
+        return true;
+    if (n1_read(PORT + 0x208, 4, &value))
+        return false;
+    if (!(value & 1)) /* no link */
+        return true;
+    if (n1_read(ECAM + 4, 2, &value))
+        return false;
+    /* The root port passes nothing up, or no function of the N1 may ask it to. */
+    return !(value & 4) || !n1_endpoints_clean();
+}
+
 static int n1_relink(u32 *detail)
 {
     u32 value;
