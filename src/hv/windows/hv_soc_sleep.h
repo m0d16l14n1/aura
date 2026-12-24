@@ -115,6 +115,10 @@
  *     vote wherever the ADT has the node, and only when the commit stops it
  *     (hv_s2r_soc_gpu_stops()): its one power word the one that step lowers.  A GPU with a second
  *     word, or whose registers are not where that step has them, blocks as before.
+ * 16. A driver that keeps polling in standby shows only as exits.  So the epoch's trapped
+ *     accesses are counted by the guest address that made them, and printed at its end.  Its
+ *     risks: it runs on every trapped access, so outside an epoch it costs two loads, and in one
+ *     a short walk of a fixed table; an address past the table is counted as "elsewhere".
  *
  * Kept free of other aura headers so the host tests can compile it alone.
  */
@@ -385,6 +389,7 @@ void hv_soc_sleep_init(void);
 int hv_soc_sleep_supported(void);
 struct hv_soc_sleep_answer hv_soc_sleep_query(void);
 void hv_soc_sleep_sample(void);
+void hv_soc_sleep_note_trap(unsigned long long pc, unsigned long long ipa);
 /* The nearest guest timer deadline recorded by the cores in mask, in the host counter. */
 unsigned long long hv_soc_sleep_nearest_deadline(unsigned long long mask);
 void hv_soc_sleep_epoch_end(void);

@@ -54,6 +54,15 @@ static u64 hv_soc_sleep_next; /* CNTPCT of the idle-path sampler's next sample *
 static unsigned long long hv_soc_sleep_deadline[MAX_CPUS];
 static u32 hv_soc_sleep_headroom[HV_SOC_SLEEP_HEADROOM_COUNT];
 
+/* Failure mode 16: which guest code reached a trapped page in the epoch, by its address. */
+#define HV_SOC_SLEEP_TRAPS 12
+static struct hv_soc_sleep_trap {
+    u64 pc;
+    u64 page;
+    u32 count;
+} hv_soc_sleep_traps[HV_SOC_SLEEP_TRAPS];
+static u32 hv_soc_sleep_traps_more;
+
 /* hv_soc_sleep_gate_words()'s view of the ADT's PMGR table (failure mode 12). */
 static int hv_soc_sleep_pmgr_lookup(void *ctx, unsigned int die, unsigned int id,
                                     struct hv_soc_sleep_gate_view *out)
@@ -265,6 +274,44 @@ void hv_soc_sleep_sample(void)
     hv_soc_sleep_note_headroom();
 }
 
+/* From every trapped access of the guest: a few loads outside a standby epoch. */
+void hv_soc_sleep_note_trap(unsigned long long pc, unsigned long long ipa)
+{
+    if (!__atomic_load_n(&hv_soc_sleep_ready, __ATOMIC_ACQUIRE) || pc == 0 ||
+        !(hv_standby_ctl(HV_STANDBY_CTL_QUERY) & 1))
+        return;
+    for (int i = 0; i < HV_SOC_SLEEP_TRAPS; i++) {
+        struct hv_soc_sleep_trap *t = &hv_soc_sleep_traps[i];
+        u64 seen = 0;
+
+        if (__atomic_compare_exchange_n(&t->pc, &seen, pc, false, __ATOMIC_RELAXED,
+                                        __ATOMIC_RELAXED))
+            __atomic_store_n(&t->page, ipa & ~0xfffUL, __ATOMIC_RELAXED);
+        else if (seen != pc)
+            continue;
+        __atomic_add_fetch(&t->count, 1, __ATOMIC_RELAXED);
+        return;
+    }
+    __atomic_add_fetch(&hv_soc_sleep_traps_more, 1, __ATOMIC_RELAXED);
+}
+
+static void hv_soc_sleep_print_traps(void)
+{
+    u32 more = __atomic_exchange_n(&hv_soc_sleep_traps_more, 0, __ATOMIC_RELAXED);
+
+    for (int i = 0; i < HV_SOC_SLEEP_TRAPS; i++) {
+        struct hv_soc_sleep_trap *t = &hv_soc_sleep_traps[i];
+        u32 count = __atomic_exchange_n(&t->count, 0, __ATOMIC_RELAXED);
+        u64 pc = __atomic_exchange_n(&t->pc, 0, __ATOMIC_RELAXED);
+
+        if (count)
+            printf("HV: soc sleep: epoch trapped accesses: %u to 0x%lx from 0x%lx\n", count,
+                   t->page, pc);
+    }
+    if (more)
+        printf("HV: soc sleep: epoch trapped accesses: %u from elsewhere\n", more);
+}
+
 /* From hv_standby_ctl() as the epoch ends: one line for the whole epoch, then a clean start. */
 void hv_soc_sleep_epoch_end(void)
 {
@@ -279,6 +326,7 @@ void hv_soc_sleep_epoch_end(void)
     }
     for (int i = 0; i < MAX_CPUS; i++)
         __atomic_store_n(&hv_soc_sleep_deadline[i], 0, __ATOMIC_RELAXED);
+    hv_soc_sleep_print_traps();
     if (!total)
         return;
     printf("HV: soc sleep: epoch guest timer headroom <1ms %u <10ms %u <100ms %u <1s %u <10s %u "

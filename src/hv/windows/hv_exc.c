@@ -2188,6 +2188,7 @@ static void hv_guest_diag_note_sync(struct exc_info *ctx, u32 ec)
             d->dabort++;
             if (hv_fb_shadow_contains(ipa))
                 d->dabort_fb++;
+            hv_soc_sleep_note_trap(ctx->elr, ipa);
             break;
         }
         default:
