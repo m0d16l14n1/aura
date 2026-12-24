@@ -230,6 +230,11 @@ static int pmu_write8(const struct hv_s2r_t8142_io *io, uint32_t notify, uint16_
     return pmu_write(io, notify, addr, &val, 1);
 }
 
+int hv_s2r_t8142_note(const struct hv_s2r_t8142_io *io, uint16_t addr, uint8_t val)
+{
+    return pmu_write8(io, NOTIFY_SLEEP, addr, val);
+}
+
 /* The PMU's latched event, which would hold its bus's wake source up. */
 static void src_ack(const struct hv_s2r_t8142_io *io)
 {

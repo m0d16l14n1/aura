@@ -8,7 +8,7 @@
  * sleep and back (drivers/soc/apple/sleep.c, GPL-2.0-only OR MIT), step for step and in its
  * order.  The values put back are the ones this machine had a moment before, never constants.
  *
- * Nothing in aura calls this yet, and it commits nothing.  The caller has every other core off,
+ * It commits nothing.  The caller has every other core stopped, on its way off (hv_s2r_cpu.h),
  * interrupts masked and the coprocessors stopped; the commit, the wake sources, the watchdog, the
  * PMU alarm and PCIe are not here.
  *

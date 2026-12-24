@@ -12,7 +12,7 @@
  * the GPU until it has taken the vote back.  Its firmware keeps running until this stop.
  *
  * The caller's order (hv_s2r_soc.c): after the SEP went down, the last step that can call the
- * sleep off, and before the PMP's stop, with every other core off and interrupts masked.  Nothing
+ * sleep off, and before the PMP's stop, with every other core held and interrupts masked.  Nothing
  * here refuses: past the idle request the firmware cannot carry on, so the sleep goes on whatever
  * it answers.  There is no way back but the reset, and nothing to undo on it.
  *

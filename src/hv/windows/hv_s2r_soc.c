@@ -25,6 +25,7 @@
 #include "hv_s2r_t8142_dispext.h"
 #include "hv_s2r_t8142_gpu.h"
 #include "hv_s2r_t8142_pcie.h"
+#include "hv_s2r_test.h"
 #include "hv_sep_j804.h"
 #include "hv_sleep.h"
 #include "hv_soc_sleep.h"
@@ -32,6 +33,7 @@
 #include "memory.h"
 #include "mtp_handoff.h"
 #include "pmgr.h"
+#include "pmu_counter.h"
 #include "soc.h"
 #include "string.h"
 #include "utils.h"
@@ -49,6 +51,8 @@
 #define S2R_SOC_ED_EDPRCR    0x310
 #define S2R_SOC_ED_EDLAR     0xfb0
 #define S2R_SOC_ED_KEY       0xc5acce55
+#define S2R_SOC_OSLAR_EL1    sys_reg(2, 0, 1, 0, 4)
+#define S2R_SOC_OSDLR_EL1    sys_reg(2, 0, 1, 3, 4)
 
 /* AP GPIO pin controller (Linux sleep.c sleep_pins_save / apple_sleep_restore_pins). */
 #define S2R_SOC_PIN_MAX      256
@@ -76,6 +80,7 @@ struct s2r_soc {
     enum hv_s2r_soc_verdict refused; /* down()'s, when it did not commit */
     enum hv_s2r_soc_failure failure; /* up()'s */
     u64 others;
+    u64 cpus_off; /* of those, what the power manager had as off (hv_s2r_cpu_off()) */
     struct hv_s2r_clock_mark before, after;
     struct hv_s2r_clock k;
     struct hv_s2r_t8142 s;
@@ -1146,8 +1151,17 @@ static void s2r_soc_clean_last(struct s2r_soc *s)
     sysop("dsb sy");
 }
 
+/* 11: into a trial's exit record.  The PMU's bus is the sleep's own from prepare() on. */
+static void s2r_soc_phase(enum hv_s2r_soc_phase phase)
+{
+    u8 where;
+
+    if (hv_windows_s2r_where(HV_S2R_STEP_SOC, phase, &where))
+        (void)hv_s2r_t8142_note(&soc_io, PMU_WIN_DETAIL + 1, where);
+}
+
 /*
- * On the boot core's saved context, every other core off and interrupts masked.  Returns 0 when a
+ * On the boot core's saved context, every other core held and interrupts masked.  Returns 0 when a
  * step refused (s->refused says which), with everything undone; does not return once committed.
  * The order is the Linux driver's apple_sleep_commit() (hv_s2r_t8142_commit.h).
  */
@@ -1238,6 +1252,7 @@ static u64 s2r_soc_down(void *arg)
         return 0;
     }
     /* Past the last refusal: save AP GPIO pins while GPIO domain is active, then arm. */
+    s2r_soc_phase(HV_S2R_SOC_PHASE_ARMED);
     soc_pins_save(s);
     hv_s2r_t8142_arm(&s->c, io);
     /* 25: the GPU, first of the coprocessors, as the Linux driver registers it */
@@ -1246,14 +1261,21 @@ static u64 s2r_soc_down(void *arg)
     soc_pmp_stop(s);
     /* 22: the Linux driver's ANS last stop, before the PCIe block's ANS domains go down */
     soc_ans_stop(s);
+    s2r_soc_phase(HV_S2R_SOC_PHASE_COPROC);
     hv_s2r_t8142_match(&s->c, io);
     /* 18: SMC late notice (slpw + pmVC 0x101) before lowering IO/USB/PCIe/PMP, matching
      * Linux sleep.c's T8142 sequence. */
     hv_s2r_smc_stop(&s->smc, &soc_smc_io);
+    s2r_soc_phase(HV_S2R_SOC_PHASE_SMC);
+    /* They come back only with the SoC's reset (hv_s2r_cpu.h, 1): nothing below may return. */
+    s->cpus_off = hv_s2r_cpu_off(s->others);
+    s2r_soc_phase(HV_S2R_SOC_PHASE_CPUS);
     hv_s2r_t8142_extra_down(&s->c, io);
     hv_s2r_t8142_usb_down(&s->s, io);
     hv_s2r_t8142_pcie_down(&s->p, io);
+    s2r_soc_phase(HV_S2R_SOC_PHASE_IO);
     hv_s2r_t8142_pmp_down(&s->c, io);
+    s2r_soc_phase(HV_S2R_SOC_PHASE_LAST);
     hv_s2r_t8142_last_watchdog(&s->c, io);
     hv_s2r_t8142_memory_down(&s->s, io);
     hv_s2r_t8142_power_down(&s->s, io);
@@ -1265,7 +1287,8 @@ static u64 s2r_soc_down(void *arg)
     udelay(S2R_SOC_BOOT_WFI_US);
 
     /* Linux's sleep_quiet_cpu() and t8142_deep_wfi_arm() on the boot core too: C1_6_POWER_DOWN
-     * and EDPRCR release are required on T8142 so P0/P-cluster power down in WFI. */
+     * and EDPRCR release are required on T8142 so P0/P-cluster power down in WFI.  Under Linux
+     * the debug locks are open then; the guest's come back with its registers. */
     u64 debug = hv_s2r_cpu_debug_base(mrs(MPIDR_EL1));
 
     msr(CNTP_CTL_EL0, S2R_SOC_TIMER_MASKED);
@@ -1276,6 +1299,9 @@ static u64 s2r_soc_down(void *arg)
     msr(SYS_IMP_APL_PMCR0, 0);
     reg_clr(SYS_IMP_APL_UPMCR0, S2R_SOC_UPMCR0_IMODE);
     if (debug) {
+        msr(S2R_SOC_OSLAR_EL1, 0);
+        msr(S2R_SOC_OSDLR_EL1, 0);
+        sysop("isb");
         write32(debug + S2R_SOC_ED_EDLAR, S2R_SOC_ED_KEY);
         write32(debug + S2R_SOC_ED_EDPRCR, 0);
     }
@@ -1314,6 +1340,11 @@ static void s2r_soc_up(void *arg)
     hv_s2r_t8142_up(&s->s, io);
     hv_s2r_t8142_woke(&s->c, io);
     hv_s2r_t8142_restore_early(&s->c, io);
+    s2r_soc_phase(HV_S2R_SOC_PHASE_UP);
+    /* As the Linux driver does, before the PCIe block; they wait with everything saved for the
+     * freeze's word, which comes after the shift below (hv_s2r_cpu.h, 12 and 14). */
+    hv_s2r_cpu_start(s->others);
+    s2r_soc_phase(HV_S2R_SOC_PHASE_START);
     /* 18: under the watchdog; what it leaves is the guest's to finish, not a failure */
     hv_s2r_smc_wake(&s->smc, &soc_smc_io);
     u64 word = hv_s2r_smc_word(&s->smc, (u32)soc_generation);
@@ -1321,16 +1352,20 @@ static void s2r_soc_up(void *arg)
         __atomic_store_n(&soc_smc_owed, true, __ATOMIC_RELEASE); /* 19 */
     __atomic_store_n(&soc_smc_last, word, __ATOMIC_RELEASE);
     hv_s2r_t8142_pcie_up(&s->p, io);
+    s2r_soc_phase(HV_S2R_SOC_PHASE_PCIE_UP);
     soc_pins_restore(s); /* right before ANS wake, matching Linux sleep.c */
     soc_ans_woke(s); /* 22 */
     if (s->p.fabric && !s->p.late)
         a.fabric_ret = hv_windows_n1_after_sleep();
+    s2r_soc_phase(HV_S2R_SOC_PHASE_SSD_UP);
     /* 20: under the watchdog, as the Linux driver's devices come after the SoC's own steps */
     a.mtp_lost = !hv_windows_mtp_soc_woke();
     a.sep_lost = !hv_sep_soc_woke(); /* 21 */
     hv_s2r_t8142_dispext_back(&s->x, io); /* 24: before any core runs the guest */
+    s2r_soc_phase(HV_S2R_SOC_PHASE_COPROC_UP);
     /* 23: warm-restart guest-owned PMP while WD2 is still armed */
     soc_pmp_woke(s);
+    s2r_soc_phase(HV_S2R_SOC_PHASE_DONE);
     hv_s2r_t8142_finish(&s->c, io);
     s->after = soc_mark();
 
@@ -1366,9 +1401,12 @@ static int soc_not(enum hv_s2r_soc_verdict v, u64 now)
     return 0;
 }
 
-int hv_s2r_soc_try(unsigned long long others, int proven)
+/* What there is for or against a sleep now.  Interrupts are masked on this core. */
+static enum hv_s2r_soc_verdict soc_look(u64 others, int proven, struct hv_s2r_soc_state *st)
 {
-    struct hv_s2r_soc_state st = {
+    u64 ms = HV_S2R_SOC_NO_DEADLINE;
+
+    *st = (struct hv_s2r_soc_state){
         .ready = __atomic_load_n(&soc_ready, __ATOMIC_ACQUIRE),
         .stopped = __atomic_load_n(&soc_stopped, __ATOMIC_ACQUIRE),
         .proven = proven,
@@ -1378,23 +1416,36 @@ int hv_s2r_soc_try(unsigned long long others, int proven)
         .smc_buffer = __atomic_load_n(&soc_smc_shmem, __ATOMIC_ACQUIRE) != 0,
         .smc_owed = __atomic_load_n(&soc_smc_owed, __ATOMIC_ACQUIRE),
     };
-    u64 ms = HV_S2R_SOC_NO_DEADLINE;
-
-    /* 4: read here, with every other core off and this one's interrupts masked */
-    if (st.ready && !st.stopped && st.proven && st.allowed) {
+    if (st->ready && !st->stopped && st->proven && st->allowed) {
         u64 deadline = hv_soc_sleep_nearest_deadline(others | BIT(boot_cpu_idx));
 
-        st.reasons = hv_soc_sleep_query().reasons;
-        ms = hv_s2r_soc_ms_left(deadline, st.now, mrs(CNTFRQ_EL0));
-        st.alarm = hv_s2r_t8142_alarm_seconds(ms);
-        st.pending = mrs(ISR_EL1) != 0;
-        st.pcie_ready = hv_s2r_t8142_pcie_ready(&soc_io);
+        st->reasons = hv_soc_sleep_query().reasons;
+        ms = hv_s2r_soc_ms_left(deadline, st->now, mrs(CNTFRQ_EL0));
+        st->alarm = hv_s2r_t8142_alarm_seconds(ms);
+        st->pending = mrs(ISR_EL1) != 0;
+        st->pcie_ready = hv_s2r_t8142_pcie_ready(&soc_io);
     }
 
-    enum hv_s2r_soc_verdict v = hv_s2r_soc_decide(&st);
+    enum hv_s2r_soc_verdict v = hv_s2r_soc_decide(st);
 
     if (v == HV_S2R_SOC_TOO_SOON)
         hv_s2r_soc_soon_note(&soc_soon, ms);
+    return v;
+}
+
+int hv_s2r_soc_due(unsigned long long others)
+{
+    struct hv_s2r_soc_state st;
+    enum hv_s2r_soc_verdict v = soc_look(others, 1, &st);
+
+    return v == HV_S2R_SOC_OK ? 1 : soc_not(v, st.now);
+}
+
+int hv_s2r_soc_try(unsigned long long others, int proven)
+{
+    struct hv_s2r_soc_state st;
+    enum hv_s2r_soc_verdict v = soc_look(others, proven, &st); /* 4: again, with them held */
+
     if (v != HV_S2R_SOC_OK)
         return soc_not(v, st.now);
 
@@ -1402,6 +1453,8 @@ int hv_s2r_soc_try(unsigned long long others, int proven)
     soc->seconds = st.alarm;
     soc->refused = HV_S2R_SOC_OK;
     soc->failure = HV_S2R_SOC_WHOLE;
+
+    hv_windows_s2r_phase(HV_S2R_STEP_SOC, HV_S2R_SOC_PHASE_CHECK);
 
     bool sleep_was_prepared = hv_sleep_pre_s2r();
     enum hv_s2r_cpu_boot br =
@@ -1443,8 +1496,9 @@ int hv_s2r_soc_try(unsigned long long others, int proven)
                soc_dispext_ports, soc->x.stopped, soc->x.wr_dis, soc->x.adma_stuck, soc->x.late);
     if (soc_sleeps == 1)
         printf("HV: s2r: the SoC slept %lu ticks and came back whole (alarm %u s, flags 0x%x, "
-               "AIC events %u)\n",
-               soc->k.slept, soc->seconds, soc->k.flags, soc->aic.taken);
+               "AIC events %u, cores off 0x%lx of 0x%lx)\n",
+               soc->k.slept, soc->seconds, soc->k.flags, soc->aic.taken, soc->cpus_off,
+               soc->others);
     return 1;
 }
 

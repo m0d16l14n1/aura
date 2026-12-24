@@ -167,10 +167,7 @@ int pmu_prepare_shutdown(bool off)
  * tag tells whose note it is, but there is room for one: a Windows boot overwrites the note of a
  * Linux sleep, and the other way round. Read either before the other system runs.
  */
-#define PMU_WIN_NOTE     0x8308
 #define PMU_WIN_NOTE_TAG 0xb7
-
-#define PMU_WIN_DETAIL   (PMU_WIN_NOTE + 2)
 
 /* At most this many bytes in one extended SPMI access. */
 #define PMU_SPMI_MAX 8

@@ -1014,16 +1014,7 @@ static u64 smp_cycle_start_base(int cpu)
 
 bool smp_cycle_arm(int cpu, void *stack_top, void (*fn)(void *arg), void *arg)
 {
-    bool mate = false;
-
     if (chip_id != T8142 || !smp_cpu_valid(cpu) || cpu == boot_cpu_idx || !smp_is_alive(cpu))
-        return false;
-    /* The last core of a cluster takes the registers below with it. */
-    for (int i = 0; i < MAX_CPUS; i++)
-        if (i != cpu && smp_cpu_valid(i) && cpu_info[i].die == cpu_info[cpu].die &&
-            cpu_info[i].cluster == cpu_info[cpu].cluster && (i == boot_cpu_idx || smp_is_alive(i)))
-            mate = true;
-    if (!mate)
         return false;
 
     smp_reset_stacks[cpu].stack = (u64)stack_top;
@@ -1048,20 +1039,9 @@ void smp_cycle_stop_self(int cpu)
     sysop("dsb sy");
 }
 
-u64 smp_cycle_status(int cpu)
-{
-    return read64(cpu_info[cpu].impl_reg + 0x100);
-}
-
-bool smp_cycle_is_off(int cpu)
-{
-    return !(smp_cycle_status(cpu) & 0xff);
-}
-
-/* T8142's power manager: a power-state word per core, the first cluster's six and then the second's,
- * with the state it is in at bits 7:4, and one word per cluster. */
+/* T8142's power manager: a power-state word per core, the first cluster's six and then the
+ * second's, with the state it is in at bits 7:4. */
 #define T8142_PS_CORE(cluster, core) (0x30 * (cluster) + 8 * (core))
-#define T8142_CLUSTER_CTL            0x80000
 
 bool smp_cycle_pmgr_off(int cpu)
 {
@@ -1070,21 +1050,24 @@ bool smp_cycle_pmgr_off(int cpu)
     return !(read32(pmgr + T8142_PS_CORE(cpu_info[cpu].cluster, cpu_info[cpu].core)) & 0xf0);
 }
 
-u32 smp_cycle_cluster_word(int cluster)
+/*
+ * Three writes a core, both cluster words each time, and nothing waited for in between, as the
+ * Linux driver does it: started one after the other, only the first core of each cluster came back.
+ */
+void smp_cycle_start(u64 cores)
 {
-    return read32(cpu_start_base - CPU_START_OFF_T8112 + T8142_CLUSTER_CTL + 4 * cluster);
-}
-
-void smp_cycle_restart(int cpu)
-{
-    u64 base = smp_cycle_start_base(cpu);
-    u32 bit = BIT(cpu_info[cpu].core);
-
     sysop("dsb sy");
-    write32(base + 0x4, cpu_start_bit(cpu, &cpu_info[cpu]));
-    write32(base + 0x8 + 4 * cpu_info[cpu].cluster, bit);
-    /* Write both cluster mask words (matching smp_start_secondaries / Linux). */
-    write32(base + 0x8 + 4 * (1 - cpu_info[cpu].cluster), 0);
+    for (int i = 0; i < MAX_CPUS; i++) {
+        if (!(cores & BIT(i)) || !smp_cpu_valid(i))
+            continue;
+
+        u64 base = smp_cycle_start_base(i);
+        u32 bit = BIT(cpu_info[i].core);
+
+        write32(base + 0x4, cpu_start_bit(i, &cpu_info[i]));
+        write32(base + 0x8, cpu_info[i].cluster == 0 ? bit : 0);
+        write32(base + 0xc, cpu_info[i].cluster == 1 ? bit : 0);
+    }
     sysop("dsb sy");
 }
 

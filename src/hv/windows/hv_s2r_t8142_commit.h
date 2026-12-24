@@ -7,10 +7,11 @@
  * Follows the Linux sleep driver that takes a J815 through a deep sleep and back
  * (drivers/soc/apple/sleep.c, GPL-2.0-only OR MIT).  Nothing in aura calls this yet.
  *
- * The caller's order.  It has every other core off, interrupts masked, the coprocessors stopped,
- * and nobody using either USB-C port: both ports' domains go off here.
+ * The caller's order.  It has every other core held at EL2 (hv_s2r_cpu.h), interrupts masked, the
+ * coprocessors stopped, and nobody using either USB-C port: both ports' domains go off here.
  *
  *     hv_s2r_t8142_prepare()            may refuse, and then nothing has to be undone
+ *       the last refusals, the coprocessors' stops, then the other cores off
  *     hv_s2r_t8142_extra_down()
  *     hv_s2r_t8142_usb_down()
  *       PCIe down
@@ -26,7 +27,8 @@
  *     hv_s2r_t8142_watchdog(30)         first thing: the 5 s still run
  *     hv_s2r_t8142_up()
  *     hv_s2r_t8142_woke()
- *       PCIe up, the other cores, the rest of EL2
+ *     hv_s2r_t8142_restore_early()
+ *       the other cores started, all at once, then PCIe up and the rest of EL2
  *     hv_s2r_t8142_finish()             also the way back from any point after prepare()
  *
  * Ways this can go wrong, and what each part does about it:
@@ -131,6 +133,11 @@ struct hv_s2r_t8142_commit {
  * 0: too close to sleep at all.
  */
 uint32_t hv_s2r_t8142_alarm_seconds(uint64_t ms_left);
+
+/* One byte into the PMU between prepare() and last_watchdog(), or between woke() and finish(): the
+ * exit note's writer (pmu_counter.h) also sets the bus's power word, which is the sleep's then.
+ * 0, or -1 without an answer. */
+int hv_s2r_t8142_note(const struct hv_s2r_t8142_io *io, uint16_t addr, uint8_t val);
 
 /* The SoC's watchdog, @seconds from now.  Also right with the MMU and the caches off. */
 void hv_s2r_t8142_watchdog(const struct hv_s2r_t8142_io *io, uint32_t seconds);

@@ -236,6 +236,36 @@ static void snap_clobber_guest(const struct hv_vcpu_snapshot *s)
     sysop("isb");
 }
 
+/* The host's that only act on the levels below: EL2 runs on without them. */
+static bool snap_host_quiet(enum hv_vcpu_reg reg)
+{
+    switch (reg) {
+        case HV_VCPU_REG_VPIDR_EL2:
+        case HV_VCPU_REG_VMPIDR_EL2:
+        case HV_VCPU_REG_HSTR_EL2:
+        case HV_VCPU_REG_HFGRTR_EL2:
+        case HV_VCPU_REG_HFGWTR_EL2:
+        case HV_VCPU_REG_HFGITR_EL2:
+        case HV_VCPU_REG_HDFGRTR_EL2:
+        case HV_VCPU_REG_HDFGWTR_EL2:
+        case HV_VCPU_REG_VSESR_EL2:
+            return true;
+        default:
+            return false;
+    }
+}
+
+void hv_vcpu_snapshot_clobber(const struct hv_vcpu_snapshot *s)
+{
+    snap_clobber_guest(s);
+#define X(name, op0, op1, crn, crm, op2, needs, bits)                                              \
+    if ((s->has & (needs)) && snap_host_quiet(HV_VCPU_REG_##name))                                 \
+        msr(sys_reg(op0, op1, crn, crm, op2), 0);
+    HV_VCPU_HOST_REGS(X)
+#undef X
+    sysop("isb");
+}
+
 enum hv_vcpu_refusal hv_vcpu_snapshot_rehearse(struct hv_vcpu_snapshot *s,
                                                struct hv_vcpu_snapshot *after, int *diff)
 {

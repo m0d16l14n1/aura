@@ -362,6 +362,8 @@ static inline int hv_vcpu_snapshot_diff(const struct hv_vcpu_snapshot *a,
 enum hv_vcpu_refusal hv_vcpu_snapshot_save(struct hv_vcpu_snapshot *s);
 int hv_vcpu_snapshot_restore_guest(struct hv_vcpu_snapshot *s);
 int hv_vcpu_snapshot_restore_host(const struct hv_vcpu_snapshot *s);
+/* Overwrites what restore_guest() puts back, and the host's registers EL2 can run without. */
+void hv_vcpu_snapshot_clobber(const struct hv_vcpu_snapshot *s);
 /* Save, clobber, restore, save again and compare; -1 if all came back, else what did not. */
 enum hv_vcpu_refusal hv_vcpu_snapshot_rehearse(struct hv_vcpu_snapshot *s,
                                                struct hv_vcpu_snapshot *after, int *diff);

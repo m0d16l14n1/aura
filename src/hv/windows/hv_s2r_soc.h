@@ -3,12 +3,12 @@
  * winsleep=5: the SoC sleeps under Windows' Modern Standby, and Windows only sees a long wait.
  *
  * Windows on Arm knows no S3.  So the sleep goes underneath Modern Standby: once every other core
- * is off in a whole freeze (hv_s2r_cpu.h), the boot core, which waits at EL2 for the guest too,
- * saves itself, steps the SoC down as the Linux sleep driver does on a J815
- * (hv_s2r_t8142_commit.h for the order), commits, and comes back through its reset vector.  The
- * freeze then starts the other cores as it always does.  Windows' devices are Windows' own: aura
- * only sleeps while the guest has said that it stopped them and will start them cold again
- * (HV_STANDBY_CTL_SOC_ALLOW, hv.h).
+ * is held in a freeze (hv_s2r_cpu.h), the boot core, which waits at EL2 for the guest too, saves
+ * itself, steps the SoC down as the Linux sleep driver does on a J815 (hv_s2r_t8142_commit.h for
+ * the order), commits, and comes back through its reset vector.  The other cores stop themselves
+ * on the way, once nothing can call the sleep off, and are started together early on the way
+ * back.  Windows' devices are Windows' own: aura only sleeps while the guest has said that it
+ * stopped them and will start them cold again (HV_STANDBY_CTL_SOC_ALLOW, hv.h).
  *
  * Ways this can go wrong, and what each part does about it:
  *
@@ -17,7 +17,7 @@
  *  1. The machine is not the one the steps were written for.  Every window of the T8142, commit
  *     and PCIe steps is compared with this machine's ADT at boot (hv_s2r_soc_window_ok()); one
  *     that differs leaves winsleep=5 off, and the query says NO_COMMIT.
- *  2. The way back is not proven.  No sleep before a whole freeze came back this boot, and none
+ *  2. The way back is not proven.  No sleep before a freeze came back this boot, and none
  *     after a register, a core, a domain or the clock did not come back from one: such a failure
  *     stops the sleeps until the next boot (hv_s2r_soc_stops()).
  *  3. A device Windows still drives loses its power and its state.  The guest's allowance is
@@ -26,7 +26,9 @@
  *     answer must be HV_SOC_SLEEP_VALID and nothing else.
  *  4. It is checked too early: the guest takes the allowance back, or a core wakes, between the
  *     check and the commit.  Every gate is checked again on the boot core with every other core
- *     off and its own interrupts masked, where no guest code can run until it is done.
+ *     held and its own interrupts masked, where no guest code can run until it is done.  Holding
+ *     them costs the guest a few milliseconds, so the same gates are looked at before
+ *     (hv_s2r_soc_due()), and nothing is held while one of them stands.
  *  5. A guest timer falls due in the sleep and Windows misses it.  The alarm is set for the
  *     nearest one, on the early side (hv_s2r_t8142_alarm_seconds()); with less than its minimum
  *     to go, there is no sleep.  With no timer at all it wakes hourly to look.  Such a timer
@@ -52,12 +54,14 @@
  *     watchdog is set again first thing, before anything that could hang.
  * 11. Something hangs after the commit.  The watchdog behind it resets the machine, which is a
  *     cold boot: Windows is lost.  That is the price of the opt-in, as with Linux.
+ *     In a trial the exit record says how far it got (enum hv_s2r_soc_phase).
  *
  *  After the wake
  *
  * 12. A domain, a cluster or a memory plane did not come back, or the PCIe block came back late.
  *     The sleep is finished all the same (finish() is always the way back), the guest runs, and
- *     no further sleep is tried this boot (2).
+ *     no further sleep is tried this boot (2).  Another core that does not come back cannot be
+ *     had back: the guest misses it, and the session ends in a restart (hv_s2r_cpu.h, 4).
  * 13. The guest's time.  The counter's jump is judged against the PMU's clock
  *     (hv_s2r_clock_judge()).  If the counter has to be corrected, every core's saved timer
  *     compare values and CNTVOFF move with it before any core runs again (hv_s2r_soc_shift(),
@@ -173,7 +177,7 @@ enum hv_s2r_soc_verdict {
     HV_S2R_SOC_OK = 0,
     HV_S2R_SOC_OFF,           /* not winsleep=5, or its set-up failed (1) */
     HV_S2R_SOC_STOPPED,       /* an earlier sleep did not come back whole (2) */
-    HV_S2R_SOC_UNPROVEN,      /* no whole freeze came back yet (2) */
+    HV_S2R_SOC_UNPROVEN,      /* no freeze came back yet (2) */
     HV_S2R_SOC_NOT_ALLOWED,   /* the guest did not give its devices up (3) */
     HV_S2R_SOC_BLOCKED,       /* the query has a reason (3) */
     HV_S2R_SOC_TOO_SOON,      /* a guest timer is too near (5) */
@@ -212,11 +216,11 @@ enum hv_s2r_soc_failure {
     HV_S2R_SOC_FAILURES,
 };
 
-/* Everything a decision is made from, read by the boot core with the others off. */
+/* Everything a decision is made from, read by the boot core with its interrupts masked. */
 struct hv_s2r_soc_state {
     int ready;                     /* winsleep=5 and its set-up passed (1) */
     int stopped;                   /* (2) */
-    int proven;                    /* a whole freeze came back this boot (2) */
+    int proven;                    /* a freeze came back this boot (2) */
     int allowed;                   /* the guest's allowance, this epoch (3) */
     unsigned long long reasons;    /* hv_soc_sleep_query()'s x0 (3) */
     unsigned int alarm;            /* hv_s2r_t8142_alarm_seconds() for the nearest timer (5) */
@@ -411,12 +415,15 @@ static inline unsigned long long hv_s2r_soc_detail_word(unsigned int pipes, unsi
            (far << 40);
 }
 unsigned long long hv_s2r_soc_detail(void);
+/* On the boot core, before it holds @others for a sleep: whether every gate is clear now (4). */
+int hv_s2r_soc_due(unsigned long long others);
 /*
- * From the whole freeze's hold window on the boot core, every core in @others off: sleeps if
- * every gate is clear.  Whether the SoC slept; a failure is in the report and stops the rest.
+ * From the freeze on the boot core, every core in @others held: sleeps if every gate is clear.
+ * Whether the SoC slept, and then @others were started; if not they are still held.  A failure is
+ * in the report and stops the rest.
  */
 int hv_s2r_soc_try(unsigned long long others, int proven);
-/* After a sleep, once the freeze started @others again: whether all came back whole (12). */
+/* After a sleep, once the freeze waited for @others: whether all came back whole (12). */
 void hv_s2r_soc_cpus_back(int whole);
 struct hv_s2r_report;
 void hv_s2r_soc_epoch_end(struct hv_s2r_report *r);

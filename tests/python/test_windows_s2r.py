@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 """Suspend to RAM under a Windows guest: the opt-in and the register snapshot
-(src/hv/windows/hv_s2r.h, hv_vcpu_snapshot.h), and the cores' power cycles (hv_s2r_cpu.h).
+(src/hv/windows/hv_s2r.h, hv_vcpu_snapshot.h), and the cores' way back (hv_s2r_cpu.h).
 
 The decisions are compiled from the headers; the order and the hook are source rules, as they
 only run at EL2.  What the snapshot really brings back is proven on the machine, by the
@@ -160,7 +160,7 @@ static void differences(void)
     assert(!strcmp(hv_vcpu_reg_name(HV_VCPU_DIFF_SHAPE + 1), "nothing"));
 }
 
-static void power_cycle(void)
+static void wakes(void)
 {
     /* every core in turn, whatever the gaps; the same one again only if it is alone */
     assert(hv_s2r_cpu_next(0, -1) == -1);
@@ -174,8 +174,8 @@ static void power_cycle(void)
     /* the wait ends on every way out, and on no step on the way there */
     for (unsigned int i = HV_S2R_CPU_IDLE; i <= HV_S2R_CPU_MMU_ON; i++)
         assert(!hv_s2r_cpu_settled(i));
+    assert(!hv_s2r_cpu_settled(HV_S2R_CPU_HELD));
     assert(hv_s2r_cpu_settled(HV_S2R_CPU_REFUSED));
-    assert(hv_s2r_cpu_settled(HV_S2R_CPU_ABORTED));
     assert(hv_s2r_cpu_settled(HV_S2R_CPU_AWAKE));
 
     /* T8142's cores, and nothing written for an MPIDR that is not one */
@@ -210,14 +210,6 @@ static void freeze(void)
     assert(WITH(s.deadline = s.now + 4799999) == HV_S2R_FREEZE_TIMER);
     assert(WITH(s.deadline = s.now + 4800000) == HV_S2R_FREEZE_OK);
     assert(WITH(s.deadline = ~0ULL) == HV_S2R_FREEZE_OK);
-
-    /* six cores and four: one of the other cluster stays, whichever the boot core is in */
-    static const unsigned char two[10] = {0, 0, 0, 0, 0, 0, 1, 1, 1, 1};
-    static const unsigned char one[4] = {0, 0, 0, 0};
-    assert(hv_s2r_freeze_partial(0x3fe, two, 10, 0) == 0x3be);
-    assert(hv_s2r_freeze_partial(0x3bf, two, 10, 6) == 0x3be);
-    assert(hv_s2r_freeze_partial(0x1fe & ~0x40, two, 10, 0) == 0x13e);
-    assert(hv_s2r_freeze_partial(0xe, one, 4, 0) == 0xe); /* never a whole one to lose */
 }
 
 /* Failure modes 8 to 12: the word EXIT gives back to the guest. */
@@ -258,10 +250,7 @@ static void report(void)
     r.refused = 2;
     assert(hv_s2r_report_word(&r) == (0xbu | (2u << 27)));
     r.refused = 0;
-    r.freezes_part = 1;
-    assert(hv_s2r_report_word(&r) == (0xbu | (1u << 29)));
-    r.freezes_part = 0;
-    r.freezes_whole = 7;
+    r.freezes = 7;
     assert(hv_s2r_report_word(&r) == (0xbu | (1u << 30)));
 
     /* 10: no field reaches its neighbour */
@@ -284,7 +273,7 @@ static void report(void)
     r.armed = 1;
     r.mode = HV_S2R_FREEZE;
     w = hv_s2r_report_word(&r);
-    assert(w == 0x7ffffff3u);
+    assert(w == 0x5ffffff3u);
     assert(!(w & 0x80000000u) && (w & 1));
     assert(HV_S2R_REPORT_CPUS == 10);
 
@@ -310,7 +299,7 @@ static void report(void)
     memset(&r, 0xff, sizeof(r));
     r.armed = 1;
     r.mode = HV_S2R_SOC;
-    assert(hv_s2r_report_word(&r) == 0x7ffffff7u);
+    assert(hv_s2r_report_word(&r) == 0x5ffffff7u);
     /* and below mode 5 the SoC's fields show nowhere */
     memset(&r, 0, sizeof(r));
     r.armed = 1;
@@ -323,7 +312,7 @@ static void report(void)
 int main(void)
 {
     report();
-    power_cycle();
+    wakes();
     freeze();
     modes();
     features();
@@ -347,6 +336,12 @@ def body(text, signature):
 def no_comments(text):
     text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
     return re.sub(r"//[^\n]*", "", text)
+
+
+def in_order(text, items):
+    at = 0
+    for item in items:
+        at = text.index(item, at) + len(item)
 
 
 def table(name):
@@ -444,91 +439,122 @@ def test_hook_is_gated_and_outside_the_idle_window():
     assert wait.index("hv_s2r_idle();") < wait.index("__atomic_or_fetch(&hv_cpus_idle_el2")
 
 
-def test_power_cycle_order():
-    """hv_s2r_cpu.h: what must come before what on the way down and back."""
+def test_wake_order():
+    """hv_s2r_cpu.h: what must come before what on the way to the hold and back."""
     src = no_comments((WIN / "hv_s2r_cpu.c").read_text())
 
-    # way down: memory first (5, 6), the stop request, the sources, and only then the enables;
-    # `state` last, as the boot core acts on it
-    down = body(src, "static u64 s2r_cpu_down(")
-    steps = ["dc_civac_range((void *)sp", "dc_civac_range(c, sizeof(*c));", "smp_cycle_stop_self(",
-             "msr(CNTP_CTL_EL0", "C1_6_POWER_DOWN", "msr(SYS_IMP_APL_PMCR0, 0);",
-             "s2r_debug_release(", "DEEP_SLEEP_ENABLE", "HV_S2R_CPU_DOWN", "cpu_wfi_stateless();"]
-    at = [down.index(s) for s in steps]
-    assert at == sorted(at)
+    # held: memory first (5, 6), then `state`, as the boot core acts on it; the order after that
+    held = body(src, "static u64 s2r_cpu_held(")
+    in_order(held, ["dc_civac_range((void *)sp", "dc_civac_range(c, sizeof(*c));", "dsb sy",
+                    "HV_S2R_CPU_HELD", "HV_S2R_CPU_WAIT", "s2r_cpu_off(c);", "s2r_cpu_reenter(c);",
+                    "return 0;"])
 
     # way back: nothing but the kept registers and the stack before the MMU is on
     wake = body(src, "static void s2r_cpu_wake(")
-    steps = ["msr(DAIF", "msr(MAIR_EL1", "msr(TCR_EL1", "msr(TTBR0_EL1", "msr(TTBR1_EL1",
-             "tlbi alle2", "msr(SCTLR_EL1", "hv_s2r_ctx_resume("]
-    at = [wake.index(s) for s in steps]
-    assert at == sorted(at)
+    in_order(wake, ["msr(DAIF", "msr(MAIR_EL1", "msr(TCR_EL1", "msr(TTBR0_EL1", "msr(TTBR1_EL1",
+                    "tlbi alle2", "msr(SCTLR_EL1", "hv_s2r_ctx_resume("])
     assert "printf" not in wake and "state" not in wake
 
-    # then the hypervisor's registers before the guest's, and both compared
+    # then the hypervisor's registers before the guest's, and both compared; nothing before `go`
     cycle = body(src, "static void s2r_cpu_cycle(")
-    steps = ["__atomic_compare_exchange_n(&c->state", "hv_vcpu_snapshot_save(&c->guest)",
-             "s2r_el2_save(&c->el2)", "hv_s2r_ctx_call(", "hv_vcpu_snapshot_restore_host(",
-             "s2r_el2_restore(", "hv_vcpu_snapshot_restore_guest(", "s2r_el2_diff(",
-             "hv_vcpu_snapshot_diff(", "HV_S2R_CPU_AWAKE", "smp_send_ipi(smp_id());"]
-    at = [cycle.index(s) for s in steps]
-    assert at == sorted(at)
+    in_order(cycle, ["__atomic_compare_exchange_n(&c->state", "hv_vcpu_snapshot_save(&c->guest)",
+                     "s2r_el2_save(&c->el2)", "hv_s2r_ctx_call(", "s2r_cpu_put_back(c);",
+                     "HV_S2R_CPU_AWAKE", "&c->hold", "smp_send_ipi(smp_id());"])
+    in_order(body(src, "static void s2r_cpu_put_back("),
+             ["&c->go", "hv_vcpu_snapshot_restore_host(", "s2r_el2_restore(",
+              "hv_vcpu_snapshot_restore_guest(", "s2r_el2_diff(", "hv_vcpu_snapshot_diff("])
 
-    # the boot core arms the way back before it asks, and starts the core again on every path
-    ask = body(src, "static bool s2r_cpu_ask(")
-    assert ask.index("smp_cycle_arm(") < ask.index("HV_S2R_CPU_REQUEST);") < ask.index(
-        "hv_kick_cpu(")
+    # the boot core arms the way back before it asks
+    in_order(body(src, "static bool s2r_cpu_ask("),
+             ["smp_cycle_arm(", "HV_S2R_CPU_WAIT", "HV_S2R_CPU_REQUEST);", "hv_kick_cpu("])
+    # a lost core stays armed, and only one that came back is compared, disarmed and counted
     back = body(src, "static bool s2r_cpu_back(")
-    assert back.index("&c->cancel, 1") < back.index("smp_cycle_restart(cpu);")
-    # a lost core stays armed
     assert "disarm" not in back and "s2r_cpu_done" not in back
-    boot = body(src, "static void s2r_cpu_power_cycle(")
-    assert re.search(r"if \(!s2r_cpu_back\(cpu, off\)\) \{\s*hv_windows_s2r_mark_end\(\);\s*return;",
-                     boot)
-    # and only a core that came back is compared, disarmed and counted
-    assert boot.index("s2r_cpu_back(cpu, off)") < boot.index("s2r_cpu_whole(") < boot.index(
-        "s2r_cpu_done(cpu);") < boot.index("s2r_cpu_ok++;")
+    turn = body(src, "static void s2r_cpu_turn(")
+    assert re.search(r"if \(!s2r_cpu_back\(cpu, false\)\) \{\s*hv_windows_s2r_mark_end\(\);"
+                     r"\s*return;", turn)
+    in_order(turn, ["s2r_cpu_going(cpu)", "HV_S2R_CPU_REENTER", "s2r_cpu_back(cpu, false)",
+                    "s2r_cpu_whole(cpu, c, 1)", "s2r_cpu_done(cpu);", "s2r_cpu_ok++;"])
+
+
+def test_reentry_finds_what_a_reset_leaves():
+    """hv_s2r_cpu.h: the rehearsal loses the registers, the MMU and the stack, and takes the reset
+    path's own way from there."""
+    src = no_comments((WIN / "hv_s2r_cpu.c").read_text())
+    again = body(src, "s2r_cpu_reenter(struct s2r_cpu *c)")
+    in_order(again, ["hv_vcpu_snapshot_clobber(&c->guest);", "s2r_el2_clobber();",
+                     "hv_s2r_reenter(", "SCTLR_M | SCTLR_C", "c->wake_stack + S2R_CPU_WAKE_STACK",
+                     "smp_cycle_wake)"])
+    asm = (WIN / "hv_asm.S").read_text()
+    asm = no_comments(asm[asm.index("\nhv_s2r_reenter:"):])
+    in_order(asm, ["dsb sy", "msr SCTLR_EL1, x0", "isb", "mov sp, x1", "br x2"])
+    # what EL2 itself runs on is left alone: aura is still on it
+    clobber = body((WIN / "hv_vcpu_snapshot.c").read_text(), "static bool snap_host_quiet(")
+    for reg in ("HCR_EL2", "VTTBR_EL2", "VTCR_EL2", "CPTR_EL2", "MDCR_EL2", "CNTHCTL_EL2",
+                "TPIDR_EL2", "VBAR"):
+        assert f"HV_VCPU_REG_{reg}" not in clobber, reg
+
+
+def test_no_core_goes_off_while_the_soc_stays_up():
+    """hv_s2r_cpu.h, failure mode 1: such a core never comes back.  One place tells them to, and
+    only the sleep calls it, with nothing left that can refuse (test_windows_s2r_soc.py)."""
+    src = no_comments((WIN / "hv_s2r_cpu.c").read_text())
+    off = body(src, "unsigned long long hv_s2r_cpu_off(")
+    # the cores wait for `go` once they are back (14): cleared before they can see the order
+    in_order(off, ["->go = 0;", "s2r_cpu_tell(cores, HV_S2R_CPU_GO_OFF);", "HV_S2R_CPU_DOWN",
+                   "smp_cycle_pmgr_off("])
+    assert src.count("HV_S2R_CPU_GO_OFF") == 2  # and where the held core reads it
+    assert src.count("smp_cycle_stop_self(") == 1
+    in_order(body(src, "s2r_cpu_off(struct s2r_cpu *c)"),
+             ["smp_cycle_stop_self(", "msr(CNTP_CTL_EL0", "C1_6_POWER_DOWN",
+              "msr(SYS_IMP_APL_PMCR0, 0);", "DEEP_SLEEP_ENABLE", "HV_S2R_CPU_DOWN",
+              "dc_civac_range(c, sizeof(*c));", "cpu_wfi_stateless();"])
+    callers = [f.name for f in sorted((REPO / "src").rglob("*.c"))
+               if re.search(r"\bhv_s2r_cpu_(off|start)\(", no_comments(f.read_text()))]
+    assert callers == ["hv_s2r_cpu.c", "hv_s2r_soc.c"]
+    # 12: all of them at once, with nothing read or waited for in between
+    start = body(no_comments((REPO / "src/smp.c").read_text()), "void smp_cycle_start(u64 cores)")
+    assert start.count("write32(") == 3
+    for word in ("read32", "read64", "udelay", "mdelay", "timeout"):
+        assert word not in start, word
 
 
 def test_freeze_order():
-    """hv_s2r_cpu.h, failure modes 10 to 13."""
+    """hv_s2r_cpu.h, failure modes 3, 10, 13 and 14."""
     src = no_comments((WIN / "hv_s2r_cpu.c").read_text())
     freeze = body(src, "static void s2r_freeze(")
-    # every core that went down is started, then compared, and only then let go and disarmed
-    steps = ["s2r_cpu_ask(i, true)", "s2r_cpu_going(i)", "s2r_freeze_wait_off(",
-             "smp_cycle_cluster_word(0)", "if ((down & BIT(i)) && s2r_cpu_back(",
-             "s2r_cpu_whole(i", "->hold, 0", "s2r_cpu_done(i)"]
-    at = [freeze.index(s) for s in steps]
-    assert at == sorted(at)
+    # every core that answered gets its order, is waited for, then compared, and only then let go
+    in_order(freeze, ["s2r_cpu_ask(i, true)", "s2r_cpu_going(i)", "held == cores",
+                      "hv_s2r_soc_try(", "->go, 1", "s2r_cpu_tell(answered, order);",
+                      "s2r_cpu_back(i, slept)", "s2r_cpu_whole(i", "->hold, 0",
+                      "s2r_cpu_done(i)"])
     assert "return" not in freeze[freeze.index("s2r_cpu_ask("):freeze.index("s2r_cpu_done(i)")]
-    # with a whole cluster down, no read of a core's own registers
-    assert "smp_cycle_status" not in freeze and "smp_cycle_is_off" not in freeze
-    wait = body(src, "static u64 s2r_freeze_wait_off(")
-    assert "smp_cycle_pmgr_off(" in wait and "smp_cycle_is_off(" not in wait
-    assert "smp_cycle_status" not in body(src, "static bool s2r_cpu_back(")
+    # one that did not answer in time means nothing is tried: the others run on
+    assert re.search(r"order = HV_S2R_CPU_RUN_ON;", freeze)
+    held = freeze[freeze.index("if (frozen) {"):]
+    assert held.index("hv_s2r_soc_try(") < held.index("order = HV_S2R_CPU_REENTER;") \
+        < held.index("if (slept)")
 
-    # a whole cluster only after a freeze in part, and only with words that are known to answer
     attempt = body(src, "static void s2r_freeze_try(")
-    whole = attempt.index("s2r_freeze(others, true);")
-    assert attempt.count(", true);") == 1
-    assert attempt.index("hv_s2r_freeze_decide(") < attempt.index("s2r_freeze_part_ok") < whole
-    # outside of the test (step 0) both hold: a step of the test does not wait for the others
-    assert "step ? step == HV_S2R_TEST_WHOLE : part != others && s2r_freeze_part_ok" in attempt
-    assert "bool cycled = !step;" in attempt
-    assert attempt.index("if (!cycled || !(others & ~s2r_cpu_pmgr_ok))") < whole
+    assert attempt.count("s2r_freeze(others);") == 1
+    in_order(attempt, ["hv_s2r_freeze_decide(", "HV_S2R_FREEZE_OK", "return;",
+                       "!step && s2r_boot && s2r_freeze_ok && !hv_s2r_soc_due(others)", "return;",
+                       "s2r_freeze(others);"])
+    # outside of the test (step 0) each core has come back on its own first
+    assert ".proven = step ? proven : proven & s2r_cpu_seen," in attempt
 
     # the core holds only after it said that it is back
     cycle = body(src, "static void s2r_cpu_cycle(")
-    assert cycle.index("HV_S2R_CPU_AWAKE") < cycle.index("&c->hold") < cycle.index("smp_send_ipi(")
+    in_order(cycle, ["HV_S2R_CPU_AWAKE", "&c->hold", "smp_send_ipi("])
 
 
-def test_power_cycle_is_its_own_opt_in():
+def test_wakes_are_their_own_opt_in():
     s2r = no_comments((WIN / "hv_s2r.c").read_text())
     init = body(s2r, "void hv_s2r_init(void)")
     assert re.search(r"if \(hv_s2r_mode >= HV_S2R_CYCLE\)\s*hv_s2r_cpu_init\(hv_s2r_mode >= HV_S2R_FREEZE\);", init)
     src = no_comments((WIN / "hv_s2r_cpu.c").read_text())
     assert src.count("&s2r_cpu_on, true") == 1
-    assert re.search(r"if \(freeze && all\) \{[^}]*s2r_freeze_others = others;", src)
+    assert re.search(r"if \(freeze && all\)\s*s2r_freeze_others = others;", src)
     idle = body(src, "void hv_s2r_cpu_idle(")
     assert idle.index("&s2r_cpu_on") < idle.index("return;") < idle.index("smp_id()")
 

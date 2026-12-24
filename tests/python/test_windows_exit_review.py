@@ -49,7 +49,7 @@ def test_nvme_close_has_its_own_watchdog_budget():
 
 def test_every_exit_step_has_its_own_note():
     head = code("src/pmu_counter.h")
-    steps = re.findall(r"#define (PMU_WIN_\w+)\s+(0x[0-9a-f]+)", head)
+    steps = re.findall(r"#define (PMU_WIN_\w+)\s+(0x[0-9a-f]{2})\b", head)
     assert len({v for _, v in steps}) == len(steps) >= 13
     for name, _ in steps:
         if name == "PMU_WIN_PHRA":

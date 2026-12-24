@@ -1,68 +1,73 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * Guest cores through a real power loss and back, during Modern Standby: one at a time
- * (winsleep=3), then all but the boot core together (winsleep=4).
+ * Guest cores through the way back of a power loss, during Modern Standby: one at a time
+ * (winsleep=3), then all but the boot core together (winsleep=4), which is the state a sleep of
+ * the SoC is committed from (winsleep=5, hv_s2r_soc.h).
  *
- * A sleep of the SoC takes every core's registers, caches and EL2 set-up with it.  This does the
- * same to idle cores while the rest of the machine stays up, so that the way back
- * (reset vector, EL2's translation, the hypervisor's registers, the guest's) is proven before a
- * sleep depends on it, and a mistake costs one core's log line and not a dead machine.
+ * A sleep of the SoC takes every core's registers, caches and EL2 set-up with it.  No core can be
+ * made to lose them alone: on this family a core that powers off while the SoC stays up does not
+ * answer the start registers any more; only the reset of the power manager that comes with a sleep
+ * brings it back.  A T8142 core that aura switched off by itself stayed off, and the Linux driver
+ * lets its cores stop themselves only for a sleep, for the same reason.  So an idle core that is
+ * asked saves everything and waits at EL2 with its interrupts masked: it is held.  The boot core
+ * then tells it one of these:
  *
- * The boot core runs it from its own idle hook: it asks an idle core, waits for it to go down,
- * starts it again and reads the result.  The core that goes down only answers.
+ *   run on    nothing was lost, back to the guest;
+ *   re-enter  it overwrites what a power loss would take, turns its MMU off and jumps to where the
+ *             reset path hands over, smp_cycle_wake(), on its wake stack.  From there on it is the
+ *             way back of a real sleep: EL2's translation, the hypervisor's registers, the
+ *             guest's, and everything compared.  Only the reset itself is left unproven, and a
+ *             mistake costs one core and not a sleeping machine;
+ *   go off    from a sleep that nothing can call off any more: it stops itself, and all of them
+ *             are started together once the SoC is up again.
+ *
+ * The boot core runs it from its own idle hook.  The core that is asked only answers.
  *
  * Ways this can go wrong, and what each part does about it:
  *
- *  1. The last core of a cluster takes the cluster's registers and cache along, and the start
- *     registers may not answer.  smp_cycle_arm() refuses without another started core there.
- *     One at a time, the rest of the cluster stays up; together, see 11.
+ *  1. A core is told to go off and the sleep does not follow: it is lost, see above.  Only
+ *     hv_s2r_cpu_off() says it, and that is called past the last step that can refuse.
  *  2. The asked core never answers (it runs the guest, or left standby).  The request is taken
  *     back after a short wait.  Asking and answering are one compare-and-swap each way, so a late
  *     answer cannot meet a request that is already gone.
- *  3. The core does not power off and keeps waiting.  It is told to give up and started all the
- *     same: whichever it did, it comes back through one of the two ways, and both put back what
- *     the last steps changed.
- *  4. The core powers off and does not come back.  The guest has lost a core and will stop in
- *     time.  Nothing at EL2 can repair it, which is why this is an opt-in of its own.  It is
- *     printed with how far the core got, and no other core is asked.
+ *  3. A held core waits for a word that never comes.  Every path of the boot core past the request
+ *     ends in one for each core that answered, also for one that is late.
+ *  4. A core does not come back.  The guest has lost it and will stop in time; nothing at EL2 can
+ *     repair it.  It goes on record with how far the core got, no other core is asked, and the
+ *     session ends in a restart (hv_windows_s2r_fail()).
  *  5. On the way back the MMU is off, and a cached copy is invisible.  What is read then is
  *     cleaned to memory before, and the stack used then is uncached memory of its own: the
- *     core's normal stack holds the frames it returns to.
- *  6. The core's caches may be lost with it.  Its stack and its saved registers are cleaned by
+ *     core's normal stack holds the frames it returns to.  What the boot core still writes next to
+ *     it is read only with the MMU on again.
+ *  6. The core's caches are lost with it.  Its stack and its saved registers are cleaned by
  *     address.  Other dirty lines are the hardware's to write back, as in any core power-down.
  *  7. A register that the snapshot tables do not list comes back with its reset value and is
  *     silent corruption.  After the return everything is saved again and compared, the
  *     hypervisor's registers included; the first difference is printed and stops the rest.
- *     A register in neither list stays invisible here too.
- *  8. An interrupt for the core while it is off is lost with it.  It sends itself one after the
- *     return, so anything pending for the guest is looked at again.
+ *     A register in neither list stays invisible here too, and so does one that the rehearsal
+ *     does not overwrite: EL2's vectors and the parts' own registers.
+ *  8. An interrupt for the core is lost while it is off, or waits while it is held.  It sends
+ *     itself one after the return, so anything pending for the guest is looked at again.
  *  9. A fault on the way back would fault again on an incomplete set-up.  There is nothing to
  *     run then; `state` tells the boot core how far it got.
  *
  * All together (the freeze), also:
  *
  * 10. A core still has work, or will in a moment.  The boot core asks only when every other core
- *     waits at EL2, each came back whole from a power cycle of its own, no guest timer is near
- *     and nothing is pending for the boot core (hv_s2r_freeze_decide()).  A core that aura knows
- *     and the guest does not run would stay awake through a sleep, so it blocks too.  If one
- *     core then does not go down, all come back.
- * 11. With its last core, a cluster may go off, and a read of a core's own registers then hangs
- *     the bus.  So the freeze first leaves one core up in each cluster without the boot core,
- *     and takes the whole cluster only after that worked.  A freeze reads only the power
- *     manager's words, and in standby takes a whole cluster only if they were seen to follow
- *     each core's own status on its way off before.  That a core was off is known once it is
- *     back, by the way it came.
- * 12. Cores started at once hide which of them failed.  They are started one by one, each
- *     waited for, and the others are still started if one is lost.
+ *     waits at EL2, each came back whole on its own, no guest timer is near and nothing is
+ *     pending for the boot core (hv_s2r_freeze_decide()).  A core that aura knows and the guest
+ *     does not run would stay awake through a sleep, so it blocks too.  If one core then does not
+ *     answer, all run on.
+ * 11. With its last core a cluster goes off, and a read of a core's own registers then hangs the
+ *     bus.  From hv_s2r_cpu_off() on only the power manager's words are read.
+ * 12. Cores started one after the other, each waited for, do not come back: only the first of each
+ *     cluster did under Linux.  smp_cycle_start() writes for all of them at once.
  * 13. A core that is back would run the guest while others are off, and an interrupt it sends
  *     them, or a rendezvous, is lost or late.  Each waits at EL2 until all are back.
- * 14. What a cluster keeps for itself, its clock state for one, may come back different.  Nothing
- *     here checks that.  The cluster words read while all are down are printed, which tells
- *     whether the cluster went off at all.
- * 15. A core that is off comes back by itself, through its reset, before it is started.  Alone
- *     it runs the guest on, with its stop request still set, and is started all the same.  If it
- *     goes off once more in between, it wakes into a context that is used up: it stays at EL2,
- *     and the session ends.
+ * 14. A core that is back before the boot core knows how long the sleep was would put the old
+ *     timers back.  It waits for `go` with its registers still saved.
+ * 15. A core comes through its reset once more for the same request.  Its context is used up: it
+ *     stays at EL2, and the session ends.
  *
  * Kept free of other aura headers so the host tests can compile it alone.
  */
@@ -78,17 +83,25 @@ enum hv_s2r_cpu_state {
     HV_S2R_CPU_IDLE = 0,
     HV_S2R_CPU_REQUEST,
     HV_S2R_CPU_SAVING,
-    HV_S2R_CPU_DOWN,    /* everything saved, on its way off */
+    HV_S2R_CPU_DOWN,    /* it stopped itself, on its way off */
     HV_S2R_CPU_MMU_ON,  /* back, on its own stack again */
     HV_S2R_CPU_REFUSED, /* not a core that can be saved now (enum hv_vcpu_refusal) */
-    HV_S2R_CPU_ABORTED, /* gave up before it was off, and runs on */
-    HV_S2R_CPU_AWAKE,   /* was off, and runs on */
+    HV_S2R_CPU_HELD,    /* everything saved, waiting for its order */
+    HV_S2R_CPU_AWAKE,   /* done: everything is back, or was never lost */
+};
+
+/* What the boot core answers a held core. */
+enum hv_s2r_cpu_order {
+    HV_S2R_CPU_WAIT = 0,
+    HV_S2R_CPU_RUN_ON,
+    HV_S2R_CPU_REENTER,
+    HV_S2R_CPU_GO_OFF,
 };
 
 /* The core is done with this one, whatever the outcome. */
 static inline int hv_s2r_cpu_settled(unsigned int state)
 {
-    return state == HV_S2R_CPU_REFUSED || state == HV_S2R_CPU_ABORTED || state == HV_S2R_CPU_AWAKE;
+    return state == HV_S2R_CPU_REFUSED || state == HV_S2R_CPU_AWAKE;
 }
 
 /* The next of `cores` after `last`, round and round; -1 if there is none. */
@@ -116,10 +129,10 @@ static inline unsigned long long hv_s2r_cpu_debug_base(unsigned long long mpidr)
     return 0x210010000ULL + cluster * 0x1000000ULL + core * 0x100000ULL;
 }
 
-/* Why the cores are not all taken down now (failure mode 10). */
+/* Why the cores are not all held now (failure mode 10). */
 enum hv_s2r_freeze_verdict {
     HV_S2R_FREEZE_OK = 0,
-    HV_S2R_FREEZE_NOT_PROVEN, /* a core has not come back from a cycle of its own yet */
+    HV_S2R_FREEZE_NOT_PROVEN, /* a core has not come back on its own yet */
     HV_S2R_FREEZE_NOT_GUEST,  /* a core is up that the guest does not run */
     HV_S2R_FREEZE_AWAKE,      /* a core runs the guest */
     HV_S2R_FREEZE_TIMER,      /* a guest timer is near */
@@ -129,7 +142,7 @@ enum hv_s2r_freeze_verdict {
 
 struct hv_s2r_freeze_state {
     unsigned long long others;   /* every started core but the boot core, by CPU index */
-    unsigned long long proven;   /* passed this epoch's rehearsal and a power cycle */
+    unsigned long long proven;   /* passed this epoch's rehearsal, and came back on its own */
     unsigned long long in_guest; /* running the guest */
     unsigned long long idle;     /* waiting at EL2 for it */
     unsigned long long deadline; /* the nearest guest timer, every core's, host counter */
@@ -137,7 +150,8 @@ struct hv_s2r_freeze_state {
     int pending; /* the boot core's own interrupts */
 };
 
-/* The freeze should take under 20 ms.  This leaves room for a core or two that are slow. */
+/* A freeze without a sleep should take under 5 ms.  This leaves room for a core or two that are
+ * slow. */
 #define HV_S2R_FREEZE_HEADROOM_MS 200
 
 /* For a record: the verdict most freezes were not taken for in bits 0..2, and in bits 3..7 how
@@ -172,26 +186,6 @@ static inline enum hv_s2r_freeze_verdict hv_s2r_freeze_decide(const struct hv_s2
 }
 
 /*
- * Failure mode 11: `others` without one core of each cluster that the boot core is not in.
- * `cluster` has each core's, by CPU index.
- */
-static inline unsigned long long hv_s2r_freeze_partial(unsigned long long others,
-                                                       const unsigned char *cluster,
-                                                       unsigned int ncpus, unsigned int boot)
-{
-    unsigned long long kept = 0;
-
-    for (unsigned int i = 0; i < ncpus && i < 64; i++) {
-        if (!((others >> i) & 1) || cluster[i] == cluster[boot] ||
-            ((kept >> (cluster[i] & 63)) & 1))
-            continue;
-        kept |= 1ULL << (cluster[i] & 63);
-        others &= ~(1ULL << i);
-    }
-    return others;
-}
-
-/*
  * X(name, bits compared): EL2's own live registers on an idle core, past what the snapshot's host
  * table has.  In restore order: a timer's compare value before its control.  ELR and SPSR are the
  * way back to the guest and are read again after the idle wait.
@@ -221,7 +215,7 @@ static inline unsigned long long hv_s2r_freeze_partial(unsigned long long others
 /* hv_s2r_cpu.c, at EL2 */
 void hv_s2r_cpu_init(int freeze);
 void hv_s2r_cpu_limit(int cycle, int freeze);
-/* For the test of the steps (hv_s2r_test.h): the cores that can go down; whether its step has
+/* For the test of the steps (hv_s2r_test.h): the cores that can be asked; whether its step has
  * passed; whether something failed; the counts for the tick's record. */
 unsigned long long hv_s2r_cpu_cores(void);
 int hv_s2r_cpu_passed(unsigned int step);
@@ -233,7 +227,7 @@ void hv_s2r_cpu_fault(struct hv_exit_s2r_serror *s);
 /* From hv_s2r_idle().  `proven` has the cores whose registers passed the rehearsal. */
 void hv_s2r_cpu_idle(int standby, unsigned long long proven);
 struct hv_s2r_report;
-/* Prints the epoch and adds its power cycles and freezes to `r`. */
+/* Prints the epoch and adds its cores and freezes to `r`. */
 void hv_s2r_cpu_epoch_end(struct hv_s2r_report *r);
 
 /* winsleep=5 (hv_s2r_soc.h): the boot core's own context and wake stack, set up at boot. */
@@ -242,6 +236,11 @@ int hv_s2r_cpu_boot_init(void);
 int hv_s2r_cpu_boot_arm(void);
 /* Cleans the boot core's stack from the caller up, and the context, to memory. */
 void hv_s2r_cpu_boot_clean(void);
+/* Past the last refusal of a sleep: the held @cores stop themselves.  Gives them the time to, and
+ * returns those the power manager then has as off.  The sleep goes on either way. */
+unsigned long long hv_s2r_cpu_off(unsigned long long cores);
+/* On the way back, once the clusters and the memory are up: starts them, and does not wait. */
+void hv_s2r_cpu_start(unsigned long long cores);
 /* Moves every saved timer of @cores and the boot core by @add, saturating. */
 void hv_s2r_cpu_shift_saved(unsigned long long cores, unsigned long long add);
 

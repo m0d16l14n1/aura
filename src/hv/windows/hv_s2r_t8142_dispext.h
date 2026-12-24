@@ -14,7 +14,7 @@
  *
  * The caller's order (hv_s2r_soc.c): after every step that refuses without lowering anything,
  * right before the SEP is told (the Linux driver's: displays, the coprocessors' check, the
- * enclave), with every other core off and interrupts masked:
+ * enclave), with every other core held and interrupts masked:
  *
  *     hv_s2r_t8142_dispext_down()       may refuse; then hv_s2r_t8142_dispext_back() at once
  *       the SEP told; a refusal there gives the words back too

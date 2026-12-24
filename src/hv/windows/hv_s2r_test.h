@@ -14,7 +14,8 @@
  * of its own for each step in <steps>, closes it when the step has passed often enough, failed or
  * run out of time, and goes on with the next. After a failure nothing more runs. <steps> has one
  * digit for each step, in the order they run: a step that may end the session goes last, so that
- * the others have had their turn. 5 is such a step, and only runs where the line names it.
+ * the others have had their turn. 5 is such a step, and only runs where the line names it. No core
+ * loses its power in any of them: one that does while the SoC is up stays off (hv_s2r_cpu.h).
  *
  * The guest does not take part: its own requests for an epoch are refused while the line is there,
  * and the SoC never sleeps. Without the line, or in a boot that is not a trial, nothing changes.
@@ -25,21 +26,24 @@
 enum hv_s2r_test_step {
     HV_S2R_TEST_NONE,
     HV_S2R_TEST_REHEARSE, /* 1: save, clobber and restore each core's registers */
-    HV_S2R_TEST_CYCLE,    /* 2: one core at a time loses its power */
-    HV_S2R_TEST_PART,     /* 3: all but the boot core and one core of each other cluster */
-    HV_S2R_TEST_WHOLE,    /* 4: all but the boot core */
-    HV_S2R_TEST_RELEASE,  /* 5: as 2, with debug's hold on the core released first */
+    HV_S2R_TEST_CYCLE,    /* 2: one core at a time is held and goes through its wake */
+    HV_S2R_TEST_NO_STEP,  /* 3: was a freeze of some of the cores; refused */
+    HV_S2R_TEST_WHOLE,    /* 4: all but the boot core together */
+    HV_S2R_TEST_RELEASE,  /* 5: as 2, with debug's hold on the core taken off first */
     HV_S2R_TEST_STEPS,
 };
 
-#define HV_S2R_TEST_ORDER "1342"
+/* Not a step of the test: the SoC's sleep (hv_s2r_soc.h), for hv_s2r_test_where(). */
+#define HV_S2R_STEP_SOC 6
+
+#define HV_S2R_TEST_ORDER "124"
 #define HV_S2R_TEST_MAX_S 3000
 /* Between two epochs, and the least time one stays open. */
 #define HV_S2R_TEST_GAP_S 3
 #define HV_S2R_TEST_MIN_S 5
-/* A desktop always has a timer due within its clock tick (15.6 ms). The cores' timers are masked
- * while they are off, so one that is due then is only late by the few milliseconds a freeze takes;
- * this is the time the cores need to go down before it would wake one. */
+/* A desktop always has a timer due within its clock tick (15.6 ms). A held core has its interrupts
+ * masked, so one that is due then is only late by the few milliseconds a freeze takes; this is the
+ * time the cores need to be held before it would wake one. */
 #define HV_S2R_TEST_HEADROOM_MS 2
 
 enum hv_s2r_test_event {
@@ -70,12 +74,10 @@ struct hv_s2r_test {
 /* What one step may take, in seconds. */
 static inline u32 hv_s2r_test_budget_s(u32 step)
 {
-    return step == HV_S2R_TEST_REHEARSE                            ? 20
-           : step == HV_S2R_TEST_PART || step == HV_S2R_TEST_WHOLE ? 60
-                                                                   : 45;
+    return step == HV_S2R_TEST_REHEARSE ? 20 : step == HV_S2R_TEST_WHOLE ? 60 : 45;
 }
 
-/* The steps, each at most once: false for anything else. */
+/* The steps there are, each at most once: false for anything else. */
 static inline bool hv_s2r_test_order(const char *s, struct hv_s2r_test *t)
 {
     u32 seen = 0, n = 0;
@@ -83,7 +85,8 @@ static inline bool hv_s2r_test_order(const char *s, struct hv_s2r_test *t)
     for (; *s && *s != '\n'; s++) {
         u32 step = (u32)(*s - '0');
 
-        if (step <= HV_S2R_TEST_NONE || step >= HV_S2R_TEST_STEPS || (seen >> step & 1))
+        if (step <= HV_S2R_TEST_NONE || step >= HV_S2R_TEST_STEPS || step == HV_S2R_TEST_NO_STEP ||
+            (seen >> step & 1))
             return false;
         seen |= 1u << step;
         t->order[n++] = (u8)step;
@@ -152,11 +155,30 @@ static inline enum hv_s2r_test_event hv_s2r_test_tick(struct hv_s2r_test *t, u64
 
 /* The parts of one attempt; the `where` byte of its record has the step too. */
 enum hv_s2r_test_phase {
-    HV_S2R_PHASE_ASK = 1, /* the request is out; the cores save and go down */
-    HV_S2R_PHASE_OFF,     /* waiting until they are off */
-    HV_S2R_PHASE_HOLD,    /* they are off */
-    HV_S2R_PHASE_START,   /* started again, waiting for them */
+    HV_S2R_PHASE_ASK = 1, /* the request is out */
+    HV_S2R_PHASE_HELD,    /* waiting until the cores are held */
+    HV_S2R_PHASE_HOLD,    /* they are */
+    HV_S2R_PHASE_START,   /* they have their order, waiting for them */
     HV_S2R_PHASE_COMPARE,
+};
+
+/* Of HV_S2R_STEP_SOC.  None between LAST and UP: a note is a write on the PMU's bus, which the
+ * commit has for itself by then. */
+enum hv_s2r_soc_phase {
+    HV_S2R_SOC_PHASE_CHECK = 1, /* can still be called off */
+    HV_S2R_SOC_PHASE_ARMED,     /* cannot any more */
+    HV_S2R_SOC_PHASE_COPROC,    /* the GPU, the PMP and the SSD stopped */
+    HV_S2R_SOC_PHASE_SMC,       /* the SMC told */
+    HV_S2R_SOC_PHASE_CPUS,      /* the other cores off */
+    HV_S2R_SOC_PHASE_IO,        /* USB and PCIe down */
+    HV_S2R_SOC_PHASE_LAST,      /* right before the last watchdog */
+    HV_S2R_SOC_PHASE_UP = 9,    /* the boot core is back, and the SoC's own steps are done */
+    HV_S2R_SOC_PHASE_START,     /* the other cores started */
+    HV_S2R_SOC_PHASE_PCIE_UP,
+    HV_S2R_SOC_PHASE_SSD_UP,    /* and the N1's fabric */
+    HV_S2R_SOC_PHASE_COPROC_UP, /* the MTP, the SEP and the external displays */
+    HV_S2R_SOC_PHASE_DONE,      /* the PMP, and the PMU given back */
+    HV_S2R_SOC_PHASE_WAIT,      /* waiting for the other cores */
 };
 
 /* What HV_S2R_TEST_RELEASE found on the core. */
@@ -174,11 +196,12 @@ static inline u8 hv_s2r_test_where(u32 step, u32 phase)
 
 /* The low bits of an S2R_FAIL record's syndrome have the details, bits 28..31 one of these. */
 enum hv_s2r_test_fail {
-    HV_S2R_FAIL_LOST = 1, /* a core did not come back: bits 0..7 its state, 8 off, 9 off now */
-    HV_S2R_FAIL_DIFFERS,  /* a register did: bits 0..15 its index, 0xffff for one of EL2's */
-    HV_S2R_FAIL_NOT_OFF,  /* came back, but was never seen off: bits 0..7 its state */
-    HV_S2R_FAIL_FREEZE,   /* not all of the cores: bits 0..9 went down, 10..19 were off */
-    HV_S2R_FAIL_TWICE,    /* through its reset again for one request: bits 0..7 its state */
+    /* a core did not come back: bits 0..7 its state, 8 from a sleep of the SoC, 9 it is off */
+    HV_S2R_FAIL_LOST = 1,
+    HV_S2R_FAIL_DIFFERS, /* a register did: bits 0..15 its index, 0xffff for one of EL2's */
+    HV_S2R_FAIL_NO_WAKE, /* came back another way: bits 0..7 its state, 8..15 times through it */
+    HV_S2R_FAIL_FREEZE,  /* not all of the cores: bits 0..9 were held, 10..19 came back */
+    HV_S2R_FAIL_TWICE,   /* through its wake again for one request: bits 0..7 its state */
 };
 
 static inline u32 hv_s2r_test_fail_word(enum hv_s2r_test_fail what, u32 details)
@@ -208,8 +231,11 @@ u8 hv_s2r_test_rehearsed(void);
 /* hv.c: one attempt of the boot core in the exit record; no-ops outside of a trial. */
 void hv_windows_s2r_mark(u32 step, int cpu, u64 cores, u32 attempt);
 void hv_windows_s2r_phase(u32 step, u32 phase);
+/* As phase(), but the caller writes *where, the record's second byte, itself: whether it should. */
+bool hv_windows_s2r_where(u32 step, u32 phase, u8 *where);
 void hv_windows_s2r_mark_end(void);
-/* The first failure stays in the record. lost: the guest misses a core, so the session ends. */
+/* The first failure stays in the record. lost: the guest misses a core, so the session ends in a
+ * restart, in a trial or not. */
 void hv_windows_s2r_fail(int cpu, u32 word, u64 was, u64 is, bool lost);
 
 #endif

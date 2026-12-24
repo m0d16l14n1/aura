@@ -460,3 +460,20 @@ hv_s2r_ctx_resume:
     mov sp, x9
     mov x0, #1
     b .Lhv_s2r_ctx_back
+
+/*
+ * void hv_s2r_reenter(u64 sctlr, void *stack, void (*fn)(void))
+ *
+ * hv_s2r_cpu.c: from here fn() finds a core as the reset path hands it over: @sctlr has the MMU
+ * and the data cache off, and nothing of the old stack is read again.  Does not return.
+ */
+.globl hv_s2r_reenter
+.type hv_s2r_reenter, @function
+hv_s2r_reenter:
+    dsb sy
+    msr SCTLR_EL1, x0       /* EL2's own, as HCR_EL2.E2H is set */
+    isb
+    mov sp, x1
+    mov x29, xzr
+    mov x30, xzr
+    br x2

@@ -2011,13 +2011,20 @@ void hv_windows_s2r_mark(u32 step, int cpu, u64 cores, u32 attempt)
         .kind = HV_EXIT_S2R, .cpu = cpu, .where = hv_exit_where, .pc = cores, .esr = attempt});
 }
 
-void hv_windows_s2r_phase(u32 step, u32 phase)
+bool hv_windows_s2r_where(u32 step, u32 phase, u8 *where)
 {
     if (!__atomic_load_n(&hv_exit_marked, __ATOMIC_ACQUIRE))
-        return;
-    hv_exit_where = hv_s2r_test_where(step, phase);
-    if (!__atomic_load_n(&hv_exit_faulted, __ATOMIC_ACQUIRE))
-        pmu_set_win_detail(1, &hv_exit_where, 1);
+        return false;
+    *where = hv_exit_where = hv_s2r_test_where(step, phase);
+    return !__atomic_load_n(&hv_exit_faulted, __ATOMIC_ACQUIRE);
+}
+
+void hv_windows_s2r_phase(u32 step, u32 phase)
+{
+    u8 where;
+
+    if (hv_windows_s2r_where(step, phase, &where))
+        pmu_set_win_detail(1, &where, 1);
 }
 
 void hv_windows_s2r_mark_end(void)
@@ -2025,9 +2032,12 @@ void hv_windows_s2r_mark_end(void)
     __atomic_store_n(&hv_exit_marked, 0, __ATOMIC_RELEASE);
 }
 
+/* The guest misses a core: for the next host tick, which ends the session. */
+static bool hv_windows_core_lost;
+
 void hv_windows_s2r_fail(int cpu, u32 word, u64 was, u64 is, bool lost)
 {
-    if (!hv_windows_trial_observing())
+    if (hv_windows_trial.active ? !hv_windows_trial_observing() : !lost || !standalone_mu_active)
         return;
     if (!__atomic_exchange_n(&hv_exit_faulted, 1, __ATOMIC_ACQ_REL))
         hv_windows_exit_record(&(struct hv_exit_record){.kind = HV_EXIT_S2R_FAIL,
@@ -2036,8 +2046,10 @@ void hv_windows_s2r_fail(int cpu, u32 word, u64 was, u64 is, bool lost)
                                                         .pc = was,
                                                         .esr = word,
                                                         .addr = is});
-    if (lost)
+    if (lost && hv_windows_trial.active)
         __atomic_store_n(&hv_windows_trial.deadline, 0, __ATOMIC_RELEASE);
+    else if (lost)
+        __atomic_store_n(&hv_windows_core_lost, true, __ATOMIC_RELEASE);
 }
 
 void hv_windows_trial_lock_wait(void)
@@ -3435,12 +3447,27 @@ static void hv_windows_s2r_test_tick(void)
 }
 
 /*
- * From the host tick, under bhl. At the deadline the guest is ended as by a SYSTEM_RESET it did not
- * ask for. If its CPUs cannot be collected, or an exit it did ask for is stuck, nothing re-arms
- * the watchdog any more and that one resets the Mac.
+ * The guest is ended as by a SYSTEM_RESET it did not ask for. If its CPUs cannot be collected, or
+ * an exit it did ask for is stuck, nothing re-arms the watchdog any more and that one resets the
+ * Mac.
  */
+static void hv_windows_end_guest(u8 flags, const char *why)
+{
+    if (__atomic_exchange_n(&hv_windows_exit_once, 1, __ATOMIC_ACQ_REL) != 0)
+        return;
+    wdt_arm_backstop(HV_TRIAL_WDT_S);
+    hv_s2r_soc_disarm();
+    pmu_win_note_flags(flags);
+    hv_exit_step(PMU_WIN_RESET_CALL);
+    printf("HV: %s, ending the Windows session\n", why);
+    hv_windows_request_exit(2);
+}
+
+/* From the host tick, under bhl. */
 static void hv_windows_trial_tick(struct exc_info *ctx)
 {
+    if (__atomic_load_n(&hv_windows_core_lost, __ATOMIC_ACQUIRE))
+        hv_windows_end_guest(0, "a core did not come back from a standby step");
     if (hv_windows_trial_observing()) {
         __atomic_store_n(&hv_trial_last_tick, mrs(CNTPCT_EL0), __ATOMIC_RELEASE);
         struct hv_exit_record r = {
@@ -3461,14 +3488,7 @@ static void hv_windows_trial_tick(struct exc_info *ctx)
             wdt_arm_backstop(HV_TRIAL_WDT_S);
             break;
         case HV_TRIAL_DEADLINE:
-            if (__atomic_exchange_n(&hv_windows_exit_once, 1, __ATOMIC_ACQ_REL) != 0)
-                break;
-            wdt_arm_backstop(HV_TRIAL_WDT_S);
-            hv_s2r_soc_disarm();
-            pmu_win_note_flags(PMU_WIN_FLAG_DEADLINE);
-            hv_exit_step(PMU_WIN_RESET_CALL);
-            printf("HV: trial: deadline reached, ending the Windows session\n");
-            hv_windows_request_exit(2);
+            hv_windows_end_guest(PMU_WIN_FLAG_DEADLINE, "trial: deadline reached");
             break;
         case HV_TRIAL_NOTHING:
             break;

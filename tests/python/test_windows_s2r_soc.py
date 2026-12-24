@@ -228,6 +228,9 @@ int main(void)
 """
 
 
+LOOK = "static enum hv_s2r_soc_verdict soc_look("
+
+
 def no_comments(text):
     text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
     return re.sub(r"//[^\n]*", "", text)
@@ -271,7 +274,7 @@ def test_down_in_the_commit_modules_order():
         "hv_windows_mtp_soc_save(", "hv_sep_soc_save(", "hv_s2r_smc_prepare(", "s2r_soc_clean(",
         "hv_s2r_cpu_boot_arm(", "hv_s2r_t8142_prepare(", "hv_s2r_aic_save(", "hv_sep_soc_stop(",
         "soc_pins_save(", "hv_s2r_t8142_arm(", "hv_s2r_t8142_match(",
-        "hv_s2r_smc_stop(", "hv_s2r_t8142_extra_down(",
+        "hv_s2r_smc_stop(", "hv_s2r_cpu_off(s->others)", "hv_s2r_t8142_extra_down(",
         "hv_s2r_t8142_usb_down(", "hv_s2r_t8142_pcie_down(", "hv_s2r_t8142_pmp_down(",
         "hv_s2r_t8142_last_watchdog(", "hv_s2r_t8142_memory_down(",
         "hv_s2r_t8142_power_down(", "s2r_soc_clean_last(", "hv_s2r_t8142_go(",
@@ -293,6 +296,9 @@ def test_down_in_the_commit_modules_order():
     smc = down[:down.index("s2r_soc_clean(")]
     assert "return 0" in smc and "hv_s2r_cpu_boot_arm(" not in smc
     assert "return" not in down[down.index("hv_s2r_smc_stop("):]
+    # the other cores last of all but the power (hv_s2r_cpu.h, 1): one that is off stays off
+    # until the SoC has slept
+    assert down.rindex("return") < down.index("hv_s2r_t8142_arm(") < down.index("hv_s2r_cpu_off(")
     assert down.count("hv_s2r_smc_stop(") == 1
 
 
@@ -310,7 +316,8 @@ def test_up_in_order_and_time_fixed_before_any_core_runs():
     soc = no_comments((WIN / "hv_s2r_soc.c").read_text())
     up = body(soc, "static void s2r_soc_up(void *arg)")
     in_order(up, [
-        "hv_s2r_aic_restore(", "hv_s2r_t8142_up(", "hv_s2r_t8142_woke(", "hv_s2r_smc_wake(",
+        "hv_s2r_aic_restore(", "hv_s2r_t8142_up(", "hv_s2r_t8142_woke(",
+        "hv_s2r_t8142_restore_early(", "hv_s2r_cpu_start(s->others)", "hv_s2r_smc_wake(",
         "hv_s2r_smc_word(", "hv_s2r_t8142_pcie_up(",
         "hv_windows_n1_after_sleep(", "hv_windows_mtp_soc_woke(", "hv_sep_soc_woke(",
         "hv_s2r_t8142_finish(", "hv_s2r_clock_judge(",
@@ -320,9 +327,43 @@ def test_up_in_order_and_time_fixed_before_any_core_runs():
     boot = body(cpu, "enum hv_s2r_cpu_boot hv_s2r_cpu_boot_cycle(")
     in_order(boot, ["hv_s2r_ctx_call(", "up(arg)", "hv_vcpu_snapshot_restore_host(",
                     "s2r_el2_restore(", "hv_vcpu_snapshot_restore_guest("])
-    # the other cores are started only after the boot core is back (hold window)
-    freeze = body(cpu, "static void s2r_freeze(u64 cores, bool whole)")
-    in_order(freeze, ["hv_s2r_soc_try(", "s2r_cpu_back("])
+    # the other cores are started by then, but put nothing back before the freeze's word, which
+    # comes after the shift above (hv_s2r_cpu.h, 14)
+    in_order(body(cpu, "static void s2r_cpu_put_back("), ["&c->go", "restore_host("])
+    freeze = body(cpu, "static void s2r_freeze(u64 cores)")
+    in_order(freeze, ["hv_s2r_soc_try(", "->go, 1", "s2r_cpu_back("])
+    assert cpu.count("->go, 1") == 1 and "go" not in body(cpu, "void hv_s2r_cpu_start(")
+
+
+def test_how_far_a_sleep_got_is_on_record():
+    """11: the marks go out as the sleep's own writes, as the generic ones would touch the power
+    of the PMU's bus, and none between the last watchdog and the PMU's return."""
+    soc = no_comments((WIN / "hv_s2r_soc.c").read_text())
+    assert "hv_s2r_t8142_note(" in body(soc, "static void s2r_soc_phase(")
+    for name in ("static u64 s2r_soc_down(void *arg)", "static void s2r_soc_up(void *arg)"):
+        assert "hv_windows_s2r_phase(" not in body(soc, name), name
+    down = body(soc, "static u64 s2r_soc_down(void *arg)")
+    in_order(down, ["hv_s2r_t8142_prepare(", "hv_sep_soc_stop(", "PHASE_ARMED", "PHASE_COPROC",
+                    "PHASE_SMC", "PHASE_CPUS", "PHASE_IO", "PHASE_LAST",
+                    "hv_s2r_t8142_last_watchdog("])
+    assert "PHASE_" not in down[down.index("hv_s2r_t8142_last_watchdog("):]
+    assert "PHASE_" not in down[:down.index("hv_s2r_t8142_prepare(")]
+    up = body(soc, "static void s2r_soc_up(void *arg)")
+    in_order(up, ["hv_s2r_t8142_woke(", "PHASE_UP", "PHASE_START", "PHASE_PCIE_UP",
+                  "PHASE_SSD_UP", "PHASE_COPROC_UP", "PHASE_DONE", "hv_s2r_t8142_finish("])
+    assert "PHASE_" not in up[:up.index("hv_s2r_t8142_woke(")]
+    assert "PHASE_" not in up[up.index("hv_s2r_t8142_finish("):]
+    commit = no_comments((WIN / "hv_s2r_t8142_commit.c").read_text())
+    assert "pmgr_power_on" not in commit
+
+
+def test_every_gate_is_read_again_with_the_cores_held():
+    """4: the look before the cores are held is the same one, and counts for nothing after it."""
+    soc = no_comments((WIN / "hv_s2r_soc.c").read_text())
+    for name in ("int hv_s2r_soc_due(", "int hv_s2r_soc_try("):
+        in_order(body(soc, name), ["soc_look(others, ", "HV_S2R_SOC_OK", "soc_not(v"])
+    assert soc.count("hv_s2r_soc_decide(") == 1
+    in_order(body(soc, "int hv_s2r_soc_try("), ["soc_look(", "hv_s2r_cpu_boot_cycle("])
 
 
 def test_every_window_checked_against_the_adt():
@@ -426,8 +467,7 @@ def test_smc_role_from_the_adt_and_the_guest():
     assert "hv_s2r_smc_sram_in(" in body(soc, "static void soc_smc_sram_read(")
     clean = body(soc, "static void s2r_soc_clean(struct s2r_soc *s)")
     assert "asc_clean(" in clean
-    try_ = body(soc, "int hv_s2r_soc_try(unsigned long long others, int proven)")
-    assert ".smc_buffer" in try_
+    assert ".smc_buffer" in body(soc, LOOK)
     sys = no_comments((WIN / "hv_exc_sysreg.c").read_text())
     i = sys.index("HV_STANDBY_CTL_MAGIC) {")
     stby = sys[i:sys.index("return true;", i)]
@@ -518,8 +558,8 @@ def test_smc_steps_owed_hold_the_next_sleep():
     assert buf.index("soc_smc_owed") < buf.index("return __atomic_load_n(&soc_smc_last")
     # nothing else clears it: not the epoch's end, not a revoke
     assert soc.count("soc_smc_owed, false") == 1
-    try_ = body(soc, "int hv_s2r_soc_try(unsigned long long others, int proven)")
-    assert re.search(r"\.smc_owed = __atomic_load_n\(&soc_smc_owed, __ATOMIC_ACQUIRE\)", try_)
+    assert re.search(r"\.smc_owed = __atomic_load_n\(&soc_smc_owed, __ATOMIC_ACQUIRE\)",
+                     body(soc, LOOK))
     h = no_comments((WIN / "hv_s2r_soc.h").read_text())
     assert "int smc_owed;" in body(h, "struct hv_s2r_soc_state")
 
@@ -530,13 +570,13 @@ def test_too_soon_deadlines_reported_at_the_epochs_end():
     whether a driver's poll or Windows' own timers keep the SoC up."""
     soc = no_comments((WIN / "hv_s2r_soc.c").read_text())
     assert re.search(r"static struct hv_s2r_soc_soon soc_soon;", soc)
-    try_ = body(soc, "int hv_s2r_soc_try(unsigned long long others, int proven)")
+    try_ = body(soc, LOOK)
     assert re.search(r"(\w+) = hv_s2r_soc_ms_left\(", try_)
     ms = re.search(r"(\w+) = hv_s2r_soc_ms_left\(", try_).group(1)
     assert f"hv_s2r_t8142_alarm_seconds({ms})" in try_
     assert re.search(r"if \(v == HV_S2R_SOC_TOO_SOON\)\s*hv_s2r_soc_soon_note\(&soc_soon, "
                      + ms + r"\);", try_)
-    in_order(try_, ["hv_s2r_soc_decide(", "hv_s2r_soc_soon_note(", "soc_not(v"])
+    in_order(try_, ["hv_s2r_soc_decide(", "hv_s2r_soc_soon_note("])
     end = body(soc, "void hv_s2r_soc_epoch_end(struct hv_s2r_report *r)")
     assert re.search(r"if \(soc_soon\.tries\)\s*printf\(\"HV: s2r: soc: too soon", end)
     in_order(end, ["soc_soon.far_ms", "memset(&soc_soon"])

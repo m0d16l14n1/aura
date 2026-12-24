@@ -67,20 +67,19 @@ void smp_set_wfe_mode(bool new_mode);
 void smp_send_ipi(int cpu);
 
 /*
- * Power one running secondary off and on again without its spin-table entry noticing (T8142): the
- * core keeps its work in memory and comes back into fn(arg), on the stack given here, with EL2's
- * exceptions set up and the MMU off.  The boot core arms, waits, restarts and disarms; the core
- * itself stops.  fn does not return.
+ * Take running secondaries through a sleep of the SoC without their spin-table entries noticing
+ * (T8142): a core keeps its work in memory and comes back into fn(arg), on the stack given here,
+ * with EL2's exceptions set up and the MMU off.  The boot core arms, starts and disarms; the core
+ * itself stops, and only for a sleep: one that is off while the SoC stays up does not answer
+ * smp_cycle_start().  fn does not return.
  */
 bool smp_cycle_arm(int cpu, void *stack_top, void (*fn)(void *arg), void *arg);
 void smp_cycle_disarm(int cpu);
 void smp_cycle_stop_self(int cpu);
-u64 smp_cycle_status(int cpu);
-bool smp_cycle_is_off(int cpu);
-/* The power manager's own words, which answer with the core's whole cluster off too. */
+/* From the power manager's own word, which answers with the core's whole cluster off too. */
 bool smp_cycle_pmgr_off(int cpu);
-u32 smp_cycle_cluster_word(int cluster);
-void smp_cycle_restart(int cpu);
+/* All of them at once. */
+void smp_cycle_start(u64 cores);
 /* From the reset path, before smp_secondary_entry(): returns if this core was not armed. */
 void smp_cycle_wake(void);
 /*

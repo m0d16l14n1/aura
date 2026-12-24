@@ -11,7 +11,7 @@
  * and the masks given back after.  Linux takes the masks from its IRQ core's books; aura has no
  * such books for Windows, so the mask words are read before and written back as they were.
  *
- * Nothing in aura calls this yet.  The caller has every other core off.
+ * The caller has every other core held at EL2 (hv_s2r_cpu.h).
  *
  * Ways this can go wrong, and what is done about it:
  *

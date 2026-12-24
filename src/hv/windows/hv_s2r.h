@@ -10,11 +10,12 @@
  *   winsleep=1  Modern Standby only
  *   winsleep=2  and, during standby, each idle core saves, clobbers and restores its registers
  *               and checks that all came back.  The SoC never sleeps.
- *   winsleep=3  and each core that passed that also loses power for real and comes back, one at
- *               a time (hv_s2r_cpu.h).  The SoC never sleeps.
- *   winsleep=4  and, once each core did that, all of them but the boot core lose power together
- *               and come back, which is the state a sleep is committed from.  The SoC never
- *               sleeps.
+ *   winsleep=3  and each core that passed that is also held at EL2 and comes back through the
+ *               reset path's own way, one at a time (hv_s2r_cpu.h).  No core loses its power:
+ *               outside of a sleep it would stay off.  The SoC never sleeps.
+ *   winsleep=4  and, once each core did that, all of them but the boot core are held together
+ *               and come back that way, which is the state a sleep is committed from.  The SoC
+ *               never sleeps.
  *   winsleep=5  and, from such a freeze, the SoC sleeps while the guest allows it
  *               (hv_s2r_soc.h).
  *
@@ -52,7 +53,6 @@
  * 13. winsleep=5 has more to say than there are bits.  With mode 5 the two core masks give way to
  *     the SoC's sleeps, why there was none and what did not come back; the mode bits say which
  *     layout a reader has.  Each freeze proves every core anyway, which is what the masks said.
- *
  * Kept free of other aura headers so the host tests can compile it alone.
  */
 
@@ -92,11 +92,11 @@ struct hv_s2r_report {
     unsigned long long rehearsed; /* cores with a good rehearsal in the epoch */
     unsigned refused;             /* rehearsals a core refused */
     int rehearsal_stopped;        /* a register did not come back: rehearsals are off */
-    unsigned long long cycled;    /* cores that lost power and came back whole (winsleep=3) */
-    int cycle_stopped;            /* a power cycle or a freeze failed: they are off */
-    unsigned freezes_part, freezes_whole; /* freezes that came back (winsleep=4) */
-    unsigned soc_sleeps;                  /* sleeps of the SoC that came back (winsleep=5) */
-    unsigned soc_verdict; /* the last reason there was none (enum hv_s2r_soc_verdict) */
+    unsigned long long cycled;    /* cores that came back whole through their wake (winsleep=3) */
+    int cycle_stopped;            /* one of those or a freeze failed: they are off */
+    unsigned freezes;             /* freezes that came back (winsleep=4) */
+    unsigned soc_sleeps;          /* sleeps of the SoC that came back (winsleep=5) */
+    unsigned soc_verdict;         /* the last reason there was none (enum hv_s2r_soc_verdict) */
     unsigned soc_failure; /* what did not come back (enum hv_s2r_soc_failure), 0 if all did */
     int soc_stopped;      /* a sleep failed: they are off */
 };
@@ -105,11 +105,10 @@ struct hv_s2r_report {
  * The word, bit by bit:
  *   0      always 1 ("accepted", as before)
  *   1      armed                     2..4   mode
- *   5      rehearsals stopped        6      power cycles stopped
- *   7..16  rehearsed cores           17..26 power-cycled cores
- *   27..28 refused, at most 3        29     a freeze in part came back
- *   30     a freeze of whole clusters came back
- *   31     always 0
+ *   5      rehearsals stopped        6      wakes and freezes stopped
+ *   7..16  rehearsed cores           17..26 cores back through their wake
+ *   27..28 refused, at most 3        29     always 0 (was: a freeze of some of the cores)
+ *   30     a freeze came back        31     always 0
  *
  * With mode 5, bits 7..26 are instead (failure mode 13):
  *   7..16  sleeps of the SoC, at most 1023    17..21 the last reason there was none
@@ -136,8 +135,7 @@ static inline unsigned hv_s2r_report_word(const struct hv_s2r_report *r)
         w |= (unsigned)(r->cycled & cpus) << 17;
     }
     w |= (r->refused > 3 ? 3u : r->refused) << 27;
-    w |= (r->freezes_part ? 1u : 0u) << 29;
-    w |= (r->freezes_whole ? 1u : 0u) << 30;
+    w |= (r->freezes ? 1u : 0u) << 30;
     return w;
 }
 

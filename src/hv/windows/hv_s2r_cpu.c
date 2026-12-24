@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-/* Guest cores through a real power loss and back: see hv_s2r_cpu.h. */
+/* Guest cores through the way back of a power loss: see hv_s2r_cpu.h. */
 
 #include "hv_s2r_cpu.h"
 #include "cpu_regs.h"
@@ -22,12 +22,10 @@
 #define S2R_CPU_WAKE_STACK SZ_16K
 
 #define S2R_CPU_ANSWER_US 10000
-#define S2R_CPU_DOWN_US   10000
-#define S2R_CPU_OFF_US    50000
-#define S2R_CPU_SETTLE_US 1000
+#define S2R_CPU_HELD_US   10000
 #define S2R_CPU_BACK_US   100000
-
-#define S2R_FREEZE_HOLD_US 5000
+#define S2R_CPU_DOWN_US   10000
+#define S2R_CPU_SETTLE_US 300 /* the Linux driver's, from the last stop bit to the next step */
 
 #define S2R_TIMER_MASKED BIT(1)
 
@@ -55,16 +53,15 @@ struct s2r_cpu {
     /* Read with the MMU off (failure mode 5). */
     u64 mair, tcr, ttbr0, ttbr1, sctlr;
     u64 sp; /* hv_s2r_ctx_call() */
-    u64 upmcr0; /* put back if the core gives up; its debug hold too */
-    u32 edprcr;
-    u32 release; /* take debug's hold off the core first (HV_S2R_TEST_RELEASE) */
-    u32 debug;   /* what that found: HV_S2R_DEBUG_* */
 
     u32 state; /* enum hv_s2r_cpu_state */
-    u32 cancel;
-    u32 hold; /* stay at EL2 once back, until the boot core clears it (failure mode 13) */
+    u32 order; /* enum hv_s2r_cpu_order */
+    u32 go;    /* put everything back now (failure mode 14) */
+    u32 hold;  /* stay at EL2 once back, until the boot core clears it (failure mode 13) */
     u32 refusal;
-    u32 resets;           /* how often it came through the reset vector since the request */
+    u32 resets;           /* how often it came through s2r_cpu_wake() since the request */
+    u32 release;          /* take debug's hold off the core once (HV_S2R_TEST_RELEASE) */
+    u32 debug;            /* what that found: HV_S2R_DEBUG_* */
     int diff;             /* what did not come back: a snapshot index, or */
     const char *el2_diff; /* the name of an EL2 register */
     u64 was, is;
@@ -81,6 +78,8 @@ struct s2r_cpu {
  * its address in *sp.  Returns what fn returns, or 1 when hv_s2r_ctx_resume(sp) brings it back. */
 u64 hv_s2r_ctx_call(u64 *sp, u64 (*fn)(void *arg), void *arg);
 void hv_s2r_ctx_resume(u64 *sp) __attribute__((noreturn));
+/* The MMU off, onto another stack and into fn(). */
+void hv_s2r_reenter(u64 sctlr, void *stack, void (*fn)(void)) __attribute__((noreturn));
 
 extern u64 hv_cpus_in_guest;
 extern u64 hv_cpus_idle_el2;
@@ -94,20 +93,17 @@ static bool s2r_cpu_armed; /* s2r_cpu_on was set once: a later false is a stop *
 static int s2r_cpu_last = -1;
 static u64 s2r_cpu_due;
 static u64 s2r_cpu_ok_mask, s2r_cpu_seen;
-static u64 s2r_cpu_pmgr_ok; /* whose power-manager word followed it off (failure mode 11) */
 static u32 s2r_cpu_ok, s2r_cpu_unanswered, s2r_cpu_refused, s2r_cpu_last_refusal;
 
 /* The freeze.  `others` is every started core but the boot core, 0 if there is no freeze. */
 static u64 s2r_freeze_others;
-static u8 s2r_freeze_cluster[MAX_CPUS];
-static bool s2r_freeze_part_ok, s2r_freeze_whole_ok, s2r_freeze_no_whole;
-static u32 s2r_freeze_parts, s2r_freeze_wholes, s2r_freeze_undone;
+static bool s2r_freeze_ok;
+static u32 s2r_freezes, s2r_freeze_undone;
 static u32 s2r_freeze_not[HV_S2R_FREEZE_VERDICTS];
 
 /* Not per epoch: for the marks of the attempts and the tick's record (hv_s2r_test.h). */
-static u32 s2r_attempts, s2r_stayed_up, s2r_all_parts, s2r_all_wholes;
+static u32 s2r_attempts, s2r_all_undone, s2r_all_freezes;
 static u32 s2r_all_not[HV_S2R_FREEZE_VERDICTS];
-static bool s2r_woke; /* a core came back by itself (failure mode 15) */
 static u32 s2r_debug_seen; /* HV_S2R_DEBUG_*, of the last core that came back */
 
 /* The attempt under way, or the last one. */
@@ -115,8 +111,7 @@ static u32 s2r_debug_seen; /* HV_S2R_DEBUG_*, of the last core that came back */
 #define S2R_TRY_MANY 0xe
 static struct {
     int core;
-    u32 polls; /* looks at whether it is off */
-    bool off;
+    bool held;
 } s2r_try = {.core = S2R_TRY_NONE};
 
 /* The context and an uncached wake stack: read with the MMU off (failure mode 5). */
@@ -155,7 +150,7 @@ void hv_s2r_cpu_init(int freeze)
         struct s2r_cpu *c = s2r_cpu_alloc();
 
         if (!c) {
-            printf("HV: s2r: no memory to power-cycle CPU %d\n", i);
+            printf("HV: s2r: no memory to save CPU %d\n", i);
             all = false;
             break;
         }
@@ -165,15 +160,11 @@ void hv_s2r_cpu_init(int freeze)
     }
     if (!n)
         return;
-    if (freeze && all) {
-        for (int i = 0; i < MAX_CPUS; i++)
-            if (i == boot_cpu_idx || (others & BIT(i)))
-                s2r_freeze_cluster[i] = (smp_get_mpidr(i) >> 16) & 0xff;
+    if (freeze && all)
         s2r_freeze_others = others;
-    }
     s2r_cpu_armed = true;
     __atomic_store_n(&s2r_cpu_on, true, __ATOMIC_RELEASE);
-    printf("HV: s2r: %d cores power-cycle one at a time during standby%s\n", n,
+    printf("HV: s2r: %d cores go through a wake one at a time during standby%s\n", n,
            s2r_freeze_others ? ", then together" : "");
 }
 
@@ -201,9 +192,7 @@ int hv_s2r_cpu_passed(unsigned int step)
 
     if (step == HV_S2R_TEST_CYCLE || step == HV_S2R_TEST_RELEASE)
         return s2r_cpu_ok_mask == cores && s2r_cpu_ok >= 2 * (u32)__builtin_popcountll(cores);
-    if (step == HV_S2R_TEST_PART)
-        return s2r_freeze_parts >= 5;
-    return step == HV_S2R_TEST_WHOLE && s2r_freeze_wholes >= 5;
+    return step == HV_S2R_TEST_WHOLE && s2r_freezes >= 5;
 }
 
 int hv_s2r_cpu_stopped(void)
@@ -213,10 +202,10 @@ int hv_s2r_cpu_stopped(void)
 
 void hv_s2r_cpu_test_record(unsigned long *esr, unsigned long *addr)
 {
-    *esr = (u64)min(s2r_stayed_up, 15U) << 28 | ((u64)s2r_cpu_last & 0xf) << 24 |
-           (u64)(s2r_attempts & 0xfff) << 12 | (u64)s2r_woke << 10 | (s2r_cpu_seen & 0x3ff);
-    *addr = (u64)(s2r_debug_seen & 0xf) << 12 | (u64)min(s2r_all_parts, 255U) << 16 |
-            (u64)min(s2r_all_wholes, 255U) << 24 | (u64)hv_s2r_freeze_not_byte(s2r_all_not) << 32;
+    *esr = (u64)min(s2r_all_undone, 15U) << 28 | ((u64)s2r_cpu_last & 0xf) << 24 |
+           (u64)(s2r_attempts & 0xfff) << 12 | (s2r_cpu_seen & 0x3ff);
+    *addr = (u64)(s2r_debug_seen & 0xf) << 12 | (u64)min(s2r_all_freezes, 255U) << 24 |
+            (u64)hv_s2r_freeze_not_byte(s2r_all_not) << 32;
 }
 
 /* From hv.c, for the record of an SError on this CPU. */
@@ -227,9 +216,9 @@ void hv_s2r_cpu_fault(struct hv_exit_s2r_serror *s)
 
     s->core = (u32)s2r_try.core;
     s->attempts = s2r_attempts;
-    s->polls = s2r_try.polls;
-    s->off = s2r_try.off;
+    s->held = s2r_try.held;
     if (c) {
+        s->order = __atomic_load_n(&c->order, __ATOMIC_RELAXED);
         s->state = __atomic_load_n(&c->state, __ATOMIC_RELAXED);
         s->resets = __atomic_load_n(&c->resets, __ATOMIC_RELAXED);
         s->release = c->release;
@@ -240,25 +229,11 @@ void hv_s2r_cpu_fault(struct hv_exit_s2r_serror *s)
 static void s2r_attempt_begin(int core)
 {
     s2r_attempts++;
-    s2r_try.polls = 0;
-    s2r_try.off = false;
+    s2r_try.held = false;
     s2r_try.core = core;
 }
 
-/*
- * A core that is not off in time and runs on.  In standby nothing should keep one up, so that is a
- * failure there.  On the desktop of the test an interrupt may: counted, and tried again.
- */
-static bool s2r_may_stay_up(void)
-{
-    if (!hv_s2r_test_now())
-        return false;
-    if (!s2r_stayed_up++)
-        printf("HV: s2r: test: a core stayed up; tried again\n");
-    return true;
-}
-
-/* ---- the core that goes down ---- */
+/* ---- the core that is held ---- */
 
 static void s2r_el2_save(struct s2r_el2 *r)
 {
@@ -279,6 +254,27 @@ static void s2r_el2_restore(const struct s2r_el2 *r)
     for (u32 i = 0; i < hv_vgic3_num_lrs() && i < ARRAY_SIZE(r->lr); i++)
         hv_vgic3_write_lr(i, r->lr[i]);
     msr(ICH_HCR_EL2, r->ich_hcr);
+    sysop("isb");
+}
+
+/* What a power loss takes of them, but for EL2's vectors and the parts' own registers. */
+static void s2r_el2_clobber(void)
+{
+    msr(ICH_HCR_EL2, 0);
+    for (u32 i = 0; i < hv_vgic3_num_lrs(); i++)
+        hv_vgic3_write_lr(i, 0);
+    msr(ICH_VMCR_EL2, 0);
+    msr(ICH_AP0R0_EL2, 0);
+    msr(ICH_AP1R0_EL2, 0);
+    msr(CNTP_CTL_EL0, S2R_TIMER_MASKED);
+    msr(CNTV_CTL_EL0, S2R_TIMER_MASKED);
+    msr(CNTP_CVAL_EL0, 0);
+    msr(CNTV_CVAL_EL0, 0);
+    msr(ESR_EL2, 0);
+    msr(FAR_EL2, 0);
+    msr(HPFAR_EL2, 0);
+    msr(ELR_EL2, 0);
+    msr(SPSR_EL2, 0);
     sysop("isb");
 }
 
@@ -323,11 +319,13 @@ static void s2r_cpu_set(struct s2r_cpu *c, u32 state)
 /*
  * The Linux driver also takes debug's hold off a core before its last WFI.  Under Windows the first
  * of these accesses ended in an L2 error, which another core of the cluster took as an SError; the
- * core went off all the same.  So only HV_S2R_TEST_RELEASE does it, with the core's debug locks
- * open, as they are under Linux.  The guest's come back with its other registers.
+ * core went off all the same.  So no sleep does it to these cores.  HV_S2R_TEST_RELEASE tries it
+ * on a held one, with the core's debug locks open as they are under Linux, and puts back what it
+ * found.  The guest's locks come back with its other registers.
  */
-static void s2r_debug_release(struct s2r_cpu *c, u64 debug)
+static void s2r_debug_release(struct s2r_cpu *c)
 {
+    u64 debug = hv_s2r_cpu_debug_base(mrs(MPIDR_EL1));
     u32 found = (mrs(DBG_OSLSR_EL1) & DBG_OSLSR_OSLK ? HV_S2R_DEBUG_OSLK : 0) |
                 (mrs(DBG_OSDLR_EL1) & DBG_OSDLR_DLK ? HV_S2R_DEBUG_DLK : 0);
 
@@ -337,32 +335,25 @@ static void s2r_debug_release(struct s2r_cpu *c, u64 debug)
     sysop("isb");
     sysop("dsb sy");
     write32(debug + ED_EDLAR, ED_KEY);
-    c->edprcr = read32(debug + ED_EDPRCR);
+
+    u32 edprcr = read32(debug + ED_EDPRCR);
+
     write32(debug + ED_EDPRCR, 0);
     sysop("dsb sy");
-    found |= HV_S2R_DEBUG_DONE | (c->edprcr & 1 ? HV_S2R_DEBUG_HELD : 0);
+    write32(debug + ED_EDPRCR, edprcr);
+    sysop("dsb sy");
+    found |= HV_S2R_DEBUG_DONE | (edprcr & 1 ? HV_S2R_DEBUG_HELD : 0);
     __atomic_store_n(&c->debug, found, __ATOMIC_RELEASE);
 }
 
 /*
- * The last steps, on the core's own stack below the kept context.  In the order of the Linux
- * driver's core power-down on this SoC: the stop request, the core's own interrupt sources
- * quiet (a pending one ends the WFI, masked or not), the power-down enables.  Returns only if it
- * is told to give up.
+ * Failure mode 1: only from a sleep past its last refusal.  In the order of the Linux driver's core
+ * power-down on this SoC: the stop request, the core's own interrupt sources quiet (a pending one
+ * ends the WFI, masked or not), the power-down enables.
  */
-static u64 s2r_cpu_down(void *arg)
+static void __attribute__((noreturn)) s2r_cpu_off(struct s2r_cpu *c)
 {
-    struct s2r_cpu *c = arg;
-    int cpu = smp_id();
-    u64 sp = (u64)__builtin_frame_address(0) & ~(u64)15;
-    u64 debug = hv_s2r_cpu_debug_base(mrs(MPIDR_EL1));
-
-    /* Failure modes 5 and 6.  `state` comes after, so that DOWN means all of this is done. */
-    dc_civac_range((void *)sp, hv_secondary_stack_top(cpu) - sp);
-    dc_civac_range(c, sizeof(*c));
-    sysop("dsb sy");
-
-    smp_cycle_stop_self(cpu);
+    smp_cycle_stop_self(smp_id());
 
     msr(CNTP_CTL_EL0, S2R_TIMER_MASKED);
     msr(CNTV_CTL_EL0, S2R_TIMER_MASKED);
@@ -370,25 +361,51 @@ static u64 s2r_cpu_down(void *arg)
     msr(SYS_CNTP_CTL_EL02, S2R_TIMER_MASKED);
     msr(SYS_CNTV_CTL_EL02, S2R_TIMER_MASKED);
     msr(SYS_IMP_APL_PMCR0, 0);
-    c->upmcr0 = mrs(SYS_IMP_APL_UPMCR0);
-    msr(SYS_IMP_APL_UPMCR0, c->upmcr0 & ~UPMCR0_IMODE);
+    reg_clr(SYS_IMP_APL_UPMCR0, UPMCR0_IMODE);
     sysop("isb");
-    if (c->release)
-        s2r_debug_release(c, debug);
     reg_set(SYS_IMP_APL_DEEP_SLEEP_EL1, DEEP_SLEEP_ENABLE);
     s2r_cpu_set(c, HV_S2R_CPU_DOWN);
-    /* Writing c->state dirties the cache line holding mair..sp; clean it again before power-off. */
+    /* The line that holds mair..sp, written since it was cleaned. */
     dc_civac_range(c, sizeof(*c));
     sysop("dsb sy");
 
-    while (!__atomic_load_n(&c->cancel, __ATOMIC_ACQUIRE)) {
+    while (1) {
         cpu_wfi_stateless(); /* a WFI that does return can have lost the registers */
         msr(SYS_IMP_APL_IPI_SR_EL1, IPI_SR_PENDING);
     }
-    /* It stays up: the two that are not among the EL2 registers put back below. */
-    reg_set(SYS_IMP_APL_UPMCR0, c->upmcr0 & UPMCR0_IMODE);
-    if (c->release)
-        write32(debug + ED_EDPRCR, c->edprcr);
+}
+
+/* Everything a power loss takes, without one, and into the way back. */
+static void __attribute__((noreturn)) s2r_cpu_reenter(struct s2r_cpu *c)
+{
+    hv_vcpu_snapshot_clobber(&c->guest);
+    s2r_el2_clobber();
+    hv_s2r_reenter(mrs(SCTLR_EL1) & ~(u64)(SCTLR_M | SCTLR_C), c->wake_stack + S2R_CPU_WAKE_STACK,
+                   smp_cycle_wake);
+}
+
+/* On the core's own stack, below the kept context.  Returns only to run on. */
+static u64 s2r_cpu_held(void *arg)
+{
+    struct s2r_cpu *c = arg;
+    u64 sp = (u64)__builtin_frame_address(0) & ~(u64)15;
+    u32 order;
+
+    /* Failure modes 5 and 6.  `state` comes after, so that HELD means all of this is done. */
+    dc_civac_range((void *)sp, hv_secondary_stack_top(smp_id()) - sp);
+    dc_civac_range(c, sizeof(*c));
+    sysop("dsb sy");
+    s2r_cpu_set(c, HV_S2R_CPU_HELD);
+
+    while ((order = __atomic_load_n(&c->order, __ATOMIC_ACQUIRE)) == HV_S2R_CPU_WAIT)
+        sysop("yield");
+    if (order == HV_S2R_CPU_GO_OFF)
+        s2r_cpu_off(c);
+    if (order == HV_S2R_CPU_REENTER) {
+        if (c->release)
+            s2r_debug_release(c);
+        s2r_cpu_reenter(c);
+    }
     return 0;
 }
 
@@ -408,8 +425,9 @@ static void __attribute__((noreturn)) s2r_cpu_twice(struct s2r_cpu *c)
 }
 
 /*
- * From the reset vector through smp_cycle_wake(): EL2 with exceptions set up, the MMU off, on the
- * wake stack.  EL2's translation as it was, then back onto the core's own stack.
+ * Through smp_cycle_wake(), from the reset vector or s2r_cpu_reenter(): EL2 with exceptions set up,
+ * the MMU off, on the wake stack.  EL2's translation as it was, then back onto the core's own
+ * stack.
  */
 static void s2r_cpu_wake(void *arg)
 {
@@ -434,6 +452,25 @@ static void s2r_cpu_wake(void *arg)
     hv_s2r_ctx_resume(&c->sp);
 }
 
+/* Back on the core's own stack, with EL2's translation on and nothing else. */
+static void s2r_cpu_put_back(struct s2r_cpu *c)
+{
+    s2r_cpu_set(c, HV_S2R_CPU_MMU_ON);
+    while (!__atomic_load_n(&c->go, __ATOMIC_ACQUIRE)) /* failure mode 14 */
+        sysop("yield");
+
+    hv_vcpu_snapshot_restore_host(&c->guest);
+    s2r_el2_restore(&c->el2);
+    hv_vcpu_snapshot_restore_guest(&c->guest);
+
+    /* Failure mode 7. */
+    s2r_el2_save(&c->el2_after);
+    c->el2_diff = s2r_el2_diff(c);
+    c->diff = HV_VCPU_DIFF_SHAPE;
+    if (hv_vcpu_snapshot_save(&c->guest_after) == HV_VCPU_OK)
+        c->diff = hv_vcpu_snapshot_diff(&c->guest, &c->guest_after);
+}
+
 static void s2r_cpu_cycle(struct s2r_cpu *c)
 {
     u32 want = HV_S2R_CPU_REQUEST;
@@ -455,27 +492,14 @@ static void s2r_cpu_cycle(struct s2r_cpu *c)
     c->ttbr1 = mrs(TTBR1_EL1);
     c->sctlr = mrs(SCTLR_EL1);
 
-    bool was_off = false;
-
-    /* Keep this core marked idle in EL2 while saving, powered off, and held, so hv_soc_sleep_query()
-     * does not count frozen secondary cores as HV_SOC_SLEEP_VCPU_AWAKE. */
+    /* Marked idle in EL2 while saved, off and held, so that hv_soc_sleep_query() does not count
+     * this core as HV_SOC_SLEEP_VCPU_AWAKE. */
     __atomic_or_fetch(&hv_cpus_idle_el2, BIT(smp_id()), __ATOMIC_RELEASE);
-    was_off = hv_s2r_ctx_call(&c->sp, s2r_cpu_down, c);
-
-    if (was_off) {
-        s2r_cpu_set(c, HV_S2R_CPU_MMU_ON);
-        hv_vcpu_snapshot_restore_host(&c->guest);
-    }
-    s2r_el2_restore(&c->el2);
-    hv_vcpu_snapshot_restore_guest(&c->guest);
-
-    /* Failure mode 7. */
-    s2r_el2_save(&c->el2_after);
-    c->el2_diff = s2r_el2_diff(c);
-    c->diff = HV_VCPU_DIFF_SHAPE;
-    if (hv_vcpu_snapshot_save(&c->guest_after) == HV_VCPU_OK)
-        c->diff = hv_vcpu_snapshot_diff(&c->guest, &c->guest_after);
-    s2r_cpu_set(c, was_off ? HV_S2R_CPU_AWAKE : HV_S2R_CPU_ABORTED);
+    c->el2_diff = NULL;
+    c->diff = -1;
+    if (hv_s2r_ctx_call(&c->sp, s2r_cpu_held, c))
+        s2r_cpu_put_back(c);
+    s2r_cpu_set(c, HV_S2R_CPU_AWAKE);
     while (__atomic_load_n(&c->hold, __ATOMIC_ACQUIRE)) /* failure mode 13 */
         sysop("yield");
     __atomic_and_fetch(&hv_cpus_idle_el2, ~BIT(smp_id()), __ATOMIC_RELEASE);
@@ -520,6 +544,41 @@ void hv_s2r_cpu_boot_clean(void)
     dc_civac_range((void *)sp, (u64)_stack_bot - sp);
     dc_civac_range(s2r_boot, sizeof(*s2r_boot));
     sysop("dsb sy");
+}
+
+/* ---- the other cores in that sleep, from the boot core ---- */
+
+static void s2r_cpu_tell(u64 cores, enum hv_s2r_cpu_order order)
+{
+    for (int i = 0; i < MAX_CPUS; i++)
+        if ((cores & BIT(i)) && s2r_cpus[i])
+            __atomic_store_n(&s2r_cpus[i]->order, order, __ATOMIC_RELEASE);
+}
+
+unsigned long long hv_s2r_cpu_off(unsigned long long cores)
+{
+    u64 timeout = timeout_calculate(S2R_CPU_DOWN_US);
+    u64 off = 0;
+
+    for (int i = 0; i < MAX_CPUS; i++)
+        if ((cores & BIT(i)) && s2r_cpus[i])
+            s2r_cpus[i]->go = 0; /* the order below publishes it */
+    s2r_cpu_tell(cores, HV_S2R_CPU_GO_OFF);
+    for (int i = 0; i < MAX_CPUS; i++)
+        while ((cores & BIT(i)) && s2r_cpus[i] &&
+               __atomic_load_n(&s2r_cpus[i]->state, __ATOMIC_ACQUIRE) != HV_S2R_CPU_DOWN &&
+               !timeout_expired(timeout))
+            ;
+    udelay(S2R_CPU_SETTLE_US);
+    for (int i = 0; i < MAX_CPUS; i++)
+        if ((cores & BIT(i)) && smp_cycle_pmgr_off(i))
+            off |= BIT(i);
+    return off;
+}
+
+void hv_s2r_cpu_start(unsigned long long cores)
+{
+    smp_cycle_start(cores);
 }
 
 /* A saved core's timers, for a counter that moved by @add (hv_s2r_soc.h, 13). */
@@ -619,9 +678,9 @@ static bool s2r_cpu_answered(u32 state)
     return state != HV_S2R_CPU_REQUEST;
 }
 
-static bool s2r_cpu_down_or_settled(u32 state)
+static bool s2r_cpu_held_or_settled(u32 state)
 {
-    return state == HV_S2R_CPU_DOWN || hv_s2r_cpu_settled(state);
+    return state == HV_S2R_CPU_HELD || hv_s2r_cpu_settled(state);
 }
 
 static bool s2r_cpu_settled(u32 state)
@@ -629,21 +688,34 @@ static bool s2r_cpu_settled(u32 state)
     return hv_s2r_cpu_settled(state);
 }
 
-/* Failure mode 7.  Whether everything the core compared came back; says what did not. */
-static bool s2r_cpu_whole(int cpu, struct s2r_cpu *c)
+/*
+ * Failure mode 7.  Whether the core came the way it was told to, @resets times through
+ * s2r_cpu_wake(), and everything it compared came back; says what did not.
+ */
+static bool s2r_cpu_whole(int cpu, struct s2r_cpu *c, u32 resets)
 {
+    if (c->resets != resets) {
+        s2r_cpu_stop_all();
+        hv_windows_s2r_fail(
+            cpu,
+            hv_s2r_test_fail_word(HV_S2R_FAIL_NO_WAKE, (c->state & 0xff) | (c->resets & 0xff) << 8),
+            resets, c->resets, false);
+        printf("HV: s2r: CPU %d came back %u times through its wake, not %u; stopped\n", cpu,
+               c->resets, resets);
+        return false;
+    }
     if (!c->el2_diff && c->diff < 0)
         return true;
     s2r_cpu_stop_all();
     if (c->el2_diff)
-        printf("HV: s2r: power cycle FAILED on CPU %d: %s was 0x%lx, came back 0x%lx; stopped\n",
-               cpu, c->el2_diff, c->was, c->is);
+        printf("HV: s2r: way back FAILED on CPU %d: %s was 0x%lx, came back 0x%lx; stopped\n", cpu,
+               c->el2_diff, c->was, c->is);
     else if (c->diff < HV_VCPU_REG_COUNT)
-        printf("HV: s2r: power cycle FAILED on CPU %d: %s was 0x%lx, came back 0x%lx; stopped\n",
-               cpu, hv_vcpu_reg_name(c->diff), (u64)c->guest.reg[c->diff],
+        printf("HV: s2r: way back FAILED on CPU %d: %s was 0x%lx, came back 0x%lx; stopped\n", cpu,
+               hv_vcpu_reg_name(c->diff), (u64)c->guest.reg[c->diff],
                (u64)c->guest_after.reg[c->diff]);
     else
-        printf("HV: s2r: power cycle FAILED on CPU %d: %s did not come back; stopped\n", cpu,
+        printf("HV: s2r: way back FAILED on CPU %d: %s did not come back; stopped\n", cpu,
                hv_vcpu_reg_name(c->diff));
     bool guest = !c->el2_diff && c->diff < HV_VCPU_REG_COUNT;
     hv_windows_s2r_fail(
@@ -652,18 +724,17 @@ static bool s2r_cpu_whole(int cpu, struct s2r_cpu *c)
     return false;
 }
 
-/* Ask one core to go down.  The way back is in place before it can see the request. */
+/* Ask one core to stop at EL2.  The way back is in place before it can see the request. */
 static bool s2r_cpu_ask(int cpu, bool hold)
 {
     struct s2r_cpu *c = s2r_cpus[cpu];
 
-    /* Failure mode 1. */
-    if (!hv_s2r_cpu_debug_base(smp_get_mpidr(cpu)) ||
-        !smp_cycle_arm(cpu, c->wake_stack + S2R_CPU_WAKE_STACK, s2r_cpu_wake, c))
+    if (!smp_cycle_arm(cpu, c->wake_stack + S2R_CPU_WAKE_STACK, s2r_cpu_wake, c))
         return false;
-    c->cancel = 0;
-    c->resets = 0;
+    c->order = HV_S2R_CPU_WAIT;
+    c->go = 1;
     c->hold = hold;
+    c->resets = 0;
     c->release = hv_s2r_test_now() == HV_S2R_TEST_RELEASE;
     c->debug = 0;
     s2r_cpu_set(c, HV_S2R_CPU_REQUEST);
@@ -671,7 +742,10 @@ static bool s2r_cpu_ask(int cpu, bool hold)
     return true;
 }
 
-/* Whether the core asked is on its way down.  If not, it is as it was before the request. */
+/*
+ * Whether the core asked waits for an order (failure mode 3).  Also true for one that is late, so
+ * its state says whether it is held.  If not, it is as it was before the request.
+ */
 static bool s2r_cpu_going(int cpu)
 {
     struct s2r_cpu *c = s2r_cpus[cpu];
@@ -688,8 +762,8 @@ static bool s2r_cpu_going(int cpu)
         }
     }
 
-    s2r_cpu_wait(c, s2r_cpu_down_or_settled, S2R_CPU_DOWN_US);
-    if (c->state != HV_S2R_CPU_REFUSED)
+    s2r_cpu_wait(c, s2r_cpu_held_or_settled, S2R_CPU_HELD_US);
+    if (__atomic_load_n(&c->state, __ATOMIC_ACQUIRE) != HV_S2R_CPU_REFUSED)
         return true;
     s2r_cpu_refused++;
     s2r_cpu_last_refusal = c->refusal;
@@ -698,31 +772,25 @@ static bool s2r_cpu_going(int cpu)
     return false;
 }
 
-/* Failure mode 3: one that may not be off gives up, and is started all the same. */
-static bool s2r_cpu_back(int cpu, bool off)
+/* The core has its order, or was started after a sleep. */
+static bool s2r_cpu_back(int cpu, bool slept)
 {
     struct s2r_cpu *c = s2r_cpus[cpu];
 
-    if (!off)
-        __atomic_store_n(&c->cancel, 1, __ATOMIC_RELEASE);
-    smp_cycle_restart(cpu);
-    if (!off)
-        hv_kick_cpu(cpu);
     if (s2r_cpu_wait(c, s2r_cpu_settled, S2R_CPU_BACK_US))
         return true;
 
-    /* Failure mode 4.  It stays armed: if it is only late, it still comes back whole. */
+    /* Failure mode 4. */
     s2r_cpu_stop_all();
 
-    bool off_now = smp_cycle_pmgr_off(cpu);
+    bool off = smp_cycle_pmgr_off(cpu);
 
     hv_windows_s2r_fail(cpu,
-                        hv_s2r_test_fail_word(HV_S2R_FAIL_LOST, (c->state & 0xff) | (u32)off << 8 |
-                                                                    (u32)off_now << 9),
+                        hv_s2r_test_fail_word(HV_S2R_FAIL_LOST,
+                                              (c->state & 0xff) | (u32)slept << 8 | (u32)off << 9),
                         BIT(cpu), 0, true);
-    printf("HV: s2r: power cycle FAILED: CPU %d did not come back (state %u, off before %d, off "
-           "now %d); the guest has lost it\n",
-           cpu, c->state, off, off_now);
+    printf("HV: s2r: CPU %d did not come back%s (state %u, power %s); the guest has lost it\n", cpu,
+           slept ? " from a sleep" : "", c->state, off ? "off" : "on");
     return false;
 }
 
@@ -732,49 +800,29 @@ static void s2r_cpu_done(int cpu)
     s2r_cpu_set(s2r_cpus[cpu], HV_S2R_CPU_IDLE);
 }
 
-static void s2r_cpu_power_cycle(int cpu)
+static void s2r_cpu_turn(int cpu)
 {
     struct s2r_cpu *c = s2r_cpus[cpu];
     u64 mhz = mrs(CNTFRQ_EL0) / 1000000;
-    bool pmgr_on = !smp_cycle_pmgr_off(cpu);
-
     const u32 step =
         hv_s2r_test_now() == HV_S2R_TEST_RELEASE ? HV_S2R_TEST_RELEASE : HV_S2R_TEST_CYCLE;
 
     s2r_attempt_begin(cpu);
     hv_windows_s2r_mark(step, cpu, BIT(cpu), s2r_attempts);
+
+    u64 start = hv_host_counter();
+
     if (!s2r_cpu_ask(cpu, false) || !s2r_cpu_going(cpu)) {
         hv_windows_s2r_mark_end();
         return;
     }
-    hv_windows_s2r_phase(step, HV_S2R_PHASE_OFF);
-
-    u64 start = hv_host_counter(), timeout = timeout_calculate(S2R_CPU_OFF_US);
-    bool off;
-
-    /* The core's own status, not the power manager's word: the two are compared here. */
-    while (!(off = smp_cycle_is_off(cpu)) && !timeout_expired(timeout)) {
-        u32 now = __atomic_load_n(&c->state, __ATOMIC_ACQUIRE);
-
-        s2r_try.polls++;
-        if (now == HV_S2R_CPU_MMU_ON || now == HV_S2R_CPU_AWAKE)
-            s2r_woke = true; /* failure mode 15 */
-    }
-
-    u64 down = hv_host_counter();
-    bool pmgr_off = false;
-
-    s2r_try.off = off;
-    if (off) {
-        udelay(S2R_CPU_SETTLE_US);
-        pmgr_off = smp_cycle_pmgr_off(cpu);
-    }
-
+    s2r_try.held = true;
     hv_windows_s2r_phase(step, HV_S2R_PHASE_START);
 
-    u64 restart = hv_host_counter();
+    u64 told = hv_host_counter();
 
-    if (!s2r_cpu_back(cpu, off)) {
+    s2r_cpu_tell(BIT(cpu), HV_S2R_CPU_REENTER);
+    if (!s2r_cpu_back(cpu, false)) {
         hv_windows_s2r_mark_end();
         return;
     }
@@ -784,70 +832,36 @@ static void s2r_cpu_power_cycle(int cpu)
     hv_windows_s2r_phase(step, HV_S2R_PHASE_COMPARE);
     s2r_debug_seen = c->debug;
 
-    u32 state = c->state;
-    bool whole = s2r_cpu_whole(cpu, c);
+    bool whole = s2r_cpu_whole(cpu, c, 1);
 
     s2r_cpu_done(cpu);
     hv_windows_s2r_mark_end();
-    if (!off && whole && s2r_may_stay_up())
-        return;
-    if (!off || state != HV_S2R_CPU_AWAKE) {
-        /* Failure mode 3: it is back, but this proves nothing. */
-        s2r_cpu_stop_all();
-        hv_windows_s2r_fail(cpu, hv_s2r_test_fail_word(HV_S2R_FAIL_NOT_OFF, state & 0xff), BIT(cpu),
-                            BIT(cpu), false);
-        printf("HV: s2r: CPU %d did not power off (status 0x%lx), it came back as %u; stopped\n",
-               cpu, smp_cycle_status(cpu), state);
-        return;
-    }
     if (!whole)
         return;
     s2r_cpu_ok++;
     s2r_cpu_ok_mask |= BIT(cpu);
-    if (pmgr_on && pmgr_off)
-        s2r_cpu_pmgr_ok |= BIT(cpu);
-    else
-        s2r_cpu_pmgr_ok &= ~BIT(cpu);
     if (!(s2r_cpu_seen & BIT(cpu))) {
         s2r_cpu_seen |= BIT(cpu);
-        printf("HV: s2r: CPU %d lost power and came back whole (off in %lu us, back in %lu us, "
-               "power word %s)\n",
-               cpu, (down - start) / mhz, (back - restart) / mhz,
-               pmgr_on && pmgr_off ? "follows" : "does NOT follow");
+        printf(
+            "HV: s2r: CPU %d came back whole through its wake (held in %lu us, back in %lu us)\n",
+            cpu, (told - start) / mhz, (back - told) / mhz);
     }
 }
 
 /* ---- all of them together ---- */
 
-/* Failure mode 11: which of `cores` are off, once all are or the time is up. */
-static u64 s2r_freeze_wait_off(u64 cores)
+static void s2r_freeze(u64 cores)
 {
-    u64 timeout = timeout_calculate(S2R_CPU_OFF_US);
-    u64 off = 0;
-
-    for (;;) {
-        bool last = timeout_expired(timeout);
-
-        for (int i = 0; i < MAX_CPUS; i++)
-            if ((cores & ~off & BIT(i)) && smp_cycle_pmgr_off(i))
-                off |= BIT(i);
-        s2r_try.polls++;
-        if (off == cores || last)
-            return off;
-    }
-}
-
-static void s2r_freeze(u64 cores, bool whole)
-{
-    const u32 step = whole ? HV_S2R_TEST_WHOLE : HV_S2R_TEST_PART;
+    const u32 step = HV_S2R_TEST_WHOLE;
+    /* winsleep=5, in a standby of the guest's: the SoC may sleep from here. */
+    const bool soc = s2r_boot && !hv_s2r_test_now();
     u64 mhz = mrs(CNTFRQ_EL0) / 1000000;
 
     s2r_attempt_begin(S2R_TRY_MANY);
     hv_windows_s2r_mark(step, 0xf, cores, s2r_attempts);
 
     u64 start = hv_host_counter();
-    u64 asked = 0, down = 0, off = 0, back = 0;
-    u32 word[2] = {0, 0};
+    u64 asked = 0, answered = 0, held = 0, back = 0;
 
     for (int i = 0; i < MAX_CPUS; i++) {
         if (!(cores & BIT(i)))
@@ -856,52 +870,60 @@ static void s2r_freeze(u64 cores, bool whole)
             break;
         asked |= BIT(i);
     }
-    for (int i = 0; i < MAX_CPUS; i++)
-        if ((asked & BIT(i)) && s2r_cpu_going(i))
-            down |= BIT(i);
-
-    hv_windows_s2r_phase(step, HV_S2R_PHASE_OFF);
-
-    bool frozen = down == cores && (off = s2r_freeze_wait_off(cores)) == cores;
-    u64 at = hv_host_counter();
-
-    s2r_try.off = frozen;
-
-    bool slept = false;
-
-    if (frozen) {
-        hv_windows_s2r_phase(step, HV_S2R_PHASE_HOLD);
-        udelay(S2R_FREEZE_HOLD_US);
-        word[0] = smp_cycle_cluster_word(0);
-        word[1] = smp_cycle_cluster_word(1);
-        /* winsleep=5: the SoC's sleep, before any of them starts again (hv_s2r_soc.h, 4). */
-        if (whole && s2r_boot && !hv_s2r_test_now())
-            slept = hv_s2r_soc_try(cores, s2r_freeze_whole_ok);
+    hv_windows_s2r_phase(step, HV_S2R_PHASE_HELD);
+    for (int i = 0; i < MAX_CPUS; i++) {
+        if (!(asked & BIT(i)) || !s2r_cpu_going(i))
+            continue;
+        answered |= BIT(i);
+        if (__atomic_load_n(&s2r_cpus[i]->state, __ATOMIC_ACQUIRE) == HV_S2R_CPU_HELD)
+            held |= BIT(i);
     }
 
-    hv_windows_s2r_phase(step, HV_S2R_PHASE_START);
+    bool frozen = held == cores;
+    bool slept = false;
+    enum hv_s2r_cpu_order order = HV_S2R_CPU_RUN_ON;
+    u64 at = hv_host_counter();
 
-    /* Failure modes 10 and 12: all of them, whatever became of the one before. */
-    u64 restart = hv_host_counter();
+    s2r_try.held = frozen;
+    if (frozen) {
+        hv_windows_s2r_phase(step, HV_S2R_PHASE_HOLD);
+        if (soc)
+            slept = hv_s2r_soc_try(cores, s2r_freeze_ok);
+        /* Once is proof enough where a sleep is what the cores are held for. */
+        if (!soc || !s2r_freeze_ok)
+            order = HV_S2R_CPU_REENTER;
+    }
 
+    if (slept)
+        hv_windows_s2r_phase(HV_S2R_STEP_SOC, HV_S2R_SOC_PHASE_WAIT);
+    else
+        hv_windows_s2r_phase(step, HV_S2R_PHASE_START);
+
+    u64 told = hv_host_counter();
+
+    /* Failure mode 3; after a sleep, 14: they had their order in it. */
+    if (slept) {
+        for (int i = 0; i < MAX_CPUS; i++)
+            if (answered & BIT(i))
+                __atomic_store_n(&s2r_cpus[i]->go, 1, __ATOMIC_RELEASE);
+    } else {
+        s2r_cpu_tell(answered, order);
+    }
     for (int i = 0; i < MAX_CPUS; i++)
-        if ((down & BIT(i)) && s2r_cpu_back(i, !!(off & BIT(i))))
+        if ((answered & BIT(i)) && s2r_cpu_back(i, slept))
             back |= BIT(i);
 
     u64 end = hv_host_counter();
-    bool good = back == down;
+    bool good = back == answered;
 
     hv_windows_s2r_phase(step, HV_S2R_PHASE_COMPARE);
-    for (int i = 0; i < MAX_CPUS; i++) {
-        if (!(back & BIT(i)))
-            continue;
-        if (frozen && s2r_cpus[i]->state != HV_S2R_CPU_AWAKE)
-            good = false;
-        if (!s2r_cpu_whole(i, s2r_cpus[i]))
-            good = false;
-    }
     for (int i = 0; i < MAX_CPUS; i++)
-        if (down & BIT(i))
+        if ((back & BIT(i)) &&
+            !s2r_cpu_whole(i, s2r_cpus[i], slept || order == HV_S2R_CPU_REENTER ? 1 : 0))
+            good = false;
+    /* Failure mode 13. */
+    for (int i = 0; i < MAX_CPUS; i++)
+        if (answered & BIT(i))
             __atomic_store_n(&s2r_cpus[i]->hold, 0, __ATOMIC_RELEASE);
     for (int i = 0; i < MAX_CPUS; i++)
         if (back & BIT(i))
@@ -910,48 +932,37 @@ static void s2r_freeze(u64 cores, bool whole)
 
     if (slept)
         hv_s2r_soc_cpus_back(good); /* hv_s2r_soc.h, 12 */
-    if (!good || (down == cores && !frozen && !s2r_may_stay_up())) {
+    if (!good) {
         s2r_cpu_stop_all();
         hv_windows_s2r_fail(
-            0xf, hv_s2r_test_fail_word(HV_S2R_FAIL_FREEZE, (down & 0x3ff) | (off & 0x3ff) << 10),
+            0xf, hv_s2r_test_fail_word(HV_S2R_FAIL_FREEZE, (held & 0x3ff) | (back & 0x3ff) << 10),
             cores, back, false);
-        printf("HV: s2r: freeze FAILED: wanted cpus 0x%lx, down 0x%lx, off 0x%lx, back 0x%lx; "
-               "stopped\n",
-               cores, down, off, back);
+        printf("HV: s2r: freeze FAILED: wanted cpus 0x%lx, held 0x%lx, back 0x%lx; stopped\n",
+               cores, held, back);
         return;
     }
     if (!frozen) {
         s2r_freeze_undone++;
+        s2r_all_undone++;
         return;
     }
-
-    bool *first = whole ? &s2r_freeze_whole_ok : &s2r_freeze_part_ok;
-
-    if (whole) {
-        s2r_freeze_wholes++;
-        s2r_all_wholes++;
-    } else {
-        s2r_freeze_parts++;
-        s2r_all_parts++;
-    }
-    if (*first)
+    s2r_freezes++;
+    s2r_all_freezes++;
+    if (s2r_freeze_ok)
         return;
-    *first = true;
-    printf("HV: s2r: cpus 0x%lx lost power together and came back whole (off in %lu us, back in "
-           "%lu us, cluster words 0x%x 0x%x)\n",
-           cores, (at - start) / mhz, (end - restart) / mhz, word[0], word[1]);
+    s2r_freeze_ok = true;
+    printf("HV: s2r: cpus 0x%lx were held together and came back whole through their wake (held in "
+           "%lu us, back in %lu us)\n",
+           cores, (at - start) / mhz, (end - told) / mhz);
 }
 
 /* step: the test's, or HV_S2R_TEST_NONE in a standby of the guest's. */
 static void s2r_freeze_try(enum hv_s2r_test_step step, u64 proven, u64 now)
 {
     u64 others = s2r_freeze_others;
-    /* The test does not count on single cycles before a freeze: whether the power manager's words
-     * follow the cores, the freeze itself tells then. */
-    bool cycled = !step;
     struct hv_s2r_freeze_state s = {
         .others = others,
-        .proven = cycled ? proven & s2r_cpu_seen : proven,
+        .proven = step ? proven : proven & s2r_cpu_seen, /* the test has its own order */
         .in_guest = __atomic_load_n(&hv_cpus_in_guest, __ATOMIC_ACQUIRE),
         .idle = __atomic_load_n(&hv_cpus_idle_el2, __ATOMIC_ACQUIRE),
         .deadline = hv_soc_sleep_nearest_deadline(others | BIT(boot_cpu_idx)),
@@ -972,24 +983,10 @@ static void s2r_freeze_try(enum hv_s2r_test_step step, u64 proven, u64 now)
         return;
     }
 
-    u64 part = hv_s2r_freeze_partial(others, s2r_freeze_cluster, MAX_CPUS, boot_cpu_idx);
-
-    /* Failure mode 11. */
-    if (step ? step == HV_S2R_TEST_WHOLE : part != others && s2r_freeze_part_ok) {
-        if (!cycled || !(others & ~s2r_cpu_pmgr_ok)) {
-            s2r_freeze(others, true);
-            return;
-        }
-        if (!s2r_freeze_no_whole) {
-            s2r_freeze_no_whole = true;
-            printf("HV: s2r: the power words of cpus 0x%lx do not follow them, so no whole "
-                   "cluster goes down\n",
-                   others & ~s2r_cpu_pmgr_ok);
-        }
-        if (step)
-            return;
-    }
-    s2r_freeze(part, false);
+    /* With the freeze proven, only for a sleep that nothing speaks against (hv_s2r_soc.h, 4). */
+    if (!step && s2r_boot && s2r_freeze_ok && !hv_s2r_soc_due(others))
+        return;
+    s2r_freeze(others);
 }
 
 void hv_s2r_cpu_idle(int standby, unsigned long long proven)
@@ -1018,7 +1015,7 @@ void hv_s2r_cpu_idle(int standby, unsigned long long proven)
         return;
     s2r_cpu_due = now + mrs(CNTFRQ_EL0);
 
-    if (step ? step == HV_S2R_TEST_PART || step == HV_S2R_TEST_WHOLE
+    if (step ? step == HV_S2R_TEST_WHOLE
              : s2r_freeze_others && !(s2r_freeze_others & ~s2r_cpu_seen)) {
         s2r_freeze_try(step, proven, now);
         return;
@@ -1036,30 +1033,28 @@ void hv_s2r_cpu_idle(int standby, unsigned long long proven)
     if (cpu < 0)
         return;
     s2r_cpu_last = cpu;
-    s2r_cpu_power_cycle(cpu);
+    s2r_cpu_turn(cpu);
 }
 
 void hv_s2r_cpu_epoch_end(struct hv_s2r_report *r)
 {
     r->cycled = s2r_cpu_ok_mask;
     r->cycle_stopped = s2r_cpu_armed && !__atomic_load_n(&s2r_cpu_on, __ATOMIC_RELAXED);
-    r->freezes_part = s2r_freeze_parts;
-    r->freezes_whole = s2r_freeze_wholes;
+    r->freezes = s2r_freezes;
     if (!s2r_cpu_seen && !s2r_cpu_unanswered && !s2r_cpu_refused)
         return;
-    printf("HV: s2r: epoch power cycles ok %u on cpus 0x%lx, no answer %u, refused %u (last "
-           "reason %u)%s\n",
+    printf("HV: s2r: epoch wakes ok %u on cpus 0x%lx, no answer %u, refused %u (last reason "
+           "%u)%s\n",
            s2r_cpu_ok, s2r_cpu_ok_mask, s2r_cpu_unanswered, s2r_cpu_refused, s2r_cpu_last_refusal,
            __atomic_load_n(&s2r_cpu_on, __ATOMIC_RELAXED) ? "" : ", stopped by a failure");
     if (s2r_freeze_others)
-        printf("HV: s2r: epoch freezes ok %u in part, %u whole, undone %u; not taken: unproven %u, "
-               "not in guest %u, awake %u, timer %u, interrupt %u\n",
-               s2r_freeze_parts, s2r_freeze_wholes, s2r_freeze_undone,
-               s2r_freeze_not[HV_S2R_FREEZE_NOT_PROVEN], s2r_freeze_not[HV_S2R_FREEZE_NOT_GUEST],
-               s2r_freeze_not[HV_S2R_FREEZE_AWAKE], s2r_freeze_not[HV_S2R_FREEZE_TIMER],
-               s2r_freeze_not[HV_S2R_FREEZE_PENDING]);
+        printf("HV: s2r: epoch freezes ok %u, undone %u; not taken: unproven %u, not in guest %u, "
+               "awake %u, timer %u, interrupt %u\n",
+               s2r_freezes, s2r_freeze_undone, s2r_freeze_not[HV_S2R_FREEZE_NOT_PROVEN],
+               s2r_freeze_not[HV_S2R_FREEZE_NOT_GUEST], s2r_freeze_not[HV_S2R_FREEZE_AWAKE],
+               s2r_freeze_not[HV_S2R_FREEZE_TIMER], s2r_freeze_not[HV_S2R_FREEZE_PENDING]);
     s2r_cpu_ok = s2r_cpu_unanswered = s2r_cpu_refused = 0;
     s2r_cpu_ok_mask = 0;
-    s2r_freeze_parts = s2r_freeze_wholes = s2r_freeze_undone = 0;
+    s2r_freezes = s2r_freeze_undone = 0;
     memset(s2r_freeze_not, 0, sizeof(s2r_freeze_not));
 }

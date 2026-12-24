@@ -52,6 +52,9 @@ int pmu_take_win_note(u8 *step);
  * that they belong to a Windows session. `first`..`first + len` must lie inside the 18 bytes.
  */
 #define PMU_NOTE_DETAIL_LEN 18
+/* The PMU registers of the note and of its detail, for a sleep that has the bus for itself. */
+#define PMU_WIN_NOTE   0x8308
+#define PMU_WIN_DETAIL (PMU_WIN_NOTE + 2)
 int pmu_set_win_detail(u8 first, const u8 *detail, u8 len);
 
 #endif

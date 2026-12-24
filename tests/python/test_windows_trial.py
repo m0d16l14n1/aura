@@ -89,7 +89,22 @@ def test_the_flags_never_collide_with_a_step():
 
 def test_the_tick_feeds_with_the_arm_that_started_it():
     tick = body('hv_windows_trial_tick')
-    assert tick.count('wdt_arm_backstop(HV_TRIAL_WDT_S);') == 2 and 'wdt_arm_seconds' not in tick
+    assert tick.count('wdt_arm_backstop(HV_TRIAL_WDT_S);') == 1 and 'wdt_arm_seconds' not in tick
+    # and the watchdog that the end has to beat is the same
+    end = body('hv_windows_end_guest')
+    assert end.index('hv_windows_exit_once, 1') < end.index('wdt_arm_backstop(HV_TRIAL_WDT_S);') \
+        < end.index('hv_exit_step(') < end.index('hv_windows_request_exit(2);')
+
+
+def test_a_lost_core_ends_the_session_with_or_without_a_trial():
+    fail = body('hv_windows_s2r_fail')
+    # outside of a trial nothing else is recorded, and nothing for a guest without its own mu
+    assert re.search(r'hv_windows_trial\.active \? !hv_windows_trial_observing\(\)\s*'
+                     r': !lost \|\| !standalone_mu_active', fail)
+    assert fail.index('hv_windows_exit_record(') < fail.index('hv_windows_core_lost, true')
+    tick = body('hv_windows_trial_tick')
+    assert tick.index('hv_windows_core_lost') < tick.index('hv_windows_end_guest(') \
+        < tick.index('hv_windows_trial_observing()')
 
 
 def test_power_off_restarts_in_a_trial_only():
