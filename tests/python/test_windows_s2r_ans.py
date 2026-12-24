@@ -245,8 +245,9 @@ int main(void)
     control &= ~HV_S2R_ANS_CPU_CONTROL_RUN;
     assert(hv_s2r_ans_check(&s, &io, true) == HV_S2R_ANS_NOT_RUNNING && !s.checked);
     reset();
-    status = HV_S2R_ANS_CPU_STATUS_DOWN;
-    assert(hv_s2r_ans_check(&s, &io, true) == HV_S2R_ANS_NOT_RUNNING);
+    status = 0x6e; /* a running one that waits for work */
+    assert(hv_s2r_ans_check(&s, &io, true) == HV_S2R_ANS_OK && s.checked);
+    assert(s.status == 0x6e && (s.control & HV_S2R_ANS_CPU_CONTROL_RUN));
 
     /* 5 */
     reset();

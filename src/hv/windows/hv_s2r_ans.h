@@ -32,8 +32,10 @@
  *     SHN are checked too, since here the driver is another system.  No sleep (NOT_SHUT,
  *     FATAL).  This is checked whatever the guest's vote says: the vote is the guest's word,
  *     this is the controller's.
- *  4. The coprocessor is not running (RUN clear) or reads stopped: the driver's RTKit is down,
- *     and the idle request would never be answered.  No sleep (NOT_RUNNING).
+ *  4. The coprocessor is not running (RUN clear): the driver's RTKit is down, and the idle
+ *     request would never be answered.  No sleep (NOT_RUNNING).  The status word does not
+ *     tell: a coprocessor that only waits for work reads stopped and idle too (0x6e with RUN
+ *     set in 88 of 100 reads of a J815's ANS under a running Linux).
  *  5. A message from the coprocessor waits in the mailbox: it is the guest's, and the polled
  *     stop would take it (6).  Or there is no room to send.  No sleep (BUSY), and it is looked
  *     at again right before the SEP is told.
@@ -175,7 +177,8 @@ struct hv_s2r_ans {
     /* for the caller's report */
     enum hv_s2r_ans_stop_error stop_error;
     uint32_t cc, csts; /* as the last check read them */
-    uint32_t status;   /* CPU status after the stop */
+    uint32_t control;  /* the CPU's, as the last check read it */
+    uint32_t status;   /* the CPU's, in the last check and after the stop */
     uint32_t ap_state; /* the last acknowledged states */
     uint32_t iop_state;
     uint32_t stop_us;        /* time spent waiting in the stop */

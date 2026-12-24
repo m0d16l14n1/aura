@@ -32,9 +32,9 @@ enum hv_s2r_ans_check hv_s2r_ans_check(struct hv_s2r_ans *s, const struct hv_s2r
     status = io->cpu_r32(io->ctx, HV_S2R_ANS_CPU_STATUS);
     if (io->faulted(io->ctx))
         return HV_S2R_ANS_FAULT; /* 6 */
+    s->control = control;
     s->status = status;
-    if (!(control & HV_S2R_ANS_CPU_CONTROL_RUN) ||
-        (status & HV_S2R_ANS_CPU_STATUS_DOWN) == HV_S2R_ANS_CPU_STATUS_DOWN)
+    if (!(control & HV_S2R_ANS_CPU_CONTROL_RUN))
         return HV_S2R_ANS_NOT_RUNNING; /* 4 */
 
     if (io->can_recv(io->ctx) || !io->can_send(io->ctx))

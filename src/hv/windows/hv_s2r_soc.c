@@ -385,8 +385,8 @@ static bool hv_s2r_soc_ans_check(struct s2r_soc *s)
     s->refused = HV_S2R_SOC_ANS;
     s->ans_refused = r;
     printf("HV: s2r: soc: no sleep: the SSD is not shut down for one (%u: CC 0x%x CSTS 0x%x CPU "
-           "0x%x)\n",
-           r, s->ans.cc, s->ans.csts, s->ans.status);
+           "control 0x%x status 0x%x)\n",
+           r, s->ans.cc, s->ans.csts, s->ans.control, s->ans.status);
     return false;
 }
 
