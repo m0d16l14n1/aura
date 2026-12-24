@@ -1253,6 +1253,13 @@ static u64 s2r_soc_down(void *arg)
         s->refused = HV_S2R_SOC_AIC;
         return 0;
     }
+    /* 4: no line can come any more; one that came to a held core is the guest's to see first */
+    if (hv_s2r_cpu_stirred(s->others)) {
+        hv_s2r_aic_restore(&s->aic, io);
+        hv_s2r_t8142_finish(&s->c, io);
+        s->refused = HV_S2R_SOC_PENDING;
+        return 0;
+    }
     /* 22: the SSD again, after the AIC's mask: an I/O started since the first look calls it off */
     if (!hv_s2r_soc_ans_check(s)) {
         hv_s2r_aic_restore(&s->aic, io);
@@ -1477,6 +1484,8 @@ int hv_s2r_soc_try(unsigned long long others, int proven)
     struct hv_s2r_soc_state st;
     enum hv_s2r_soc_verdict v = soc_look(others, proven, &st); /* 4: again, with them held */
 
+    if (v == HV_S2R_SOC_TOO_SOON && soc_tries[v] < 4) /* 5: it was not when they were asked */
+        hv_soc_sleep_print_nearest(others | BIT(boot_cpu_idx));
     if (v != HV_S2R_SOC_OK)
         return soc_not(v, st.now);
 

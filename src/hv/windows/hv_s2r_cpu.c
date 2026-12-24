@@ -49,6 +49,7 @@ struct s2r_cpu {
     u32 order; /* enum hv_s2r_cpu_order */
     u32 go;    /* put everything back now (failure mode 14) */
     u32 hold;  /* stay at EL2 once back, until the boot core clears it (failure mode 13) */
+    u32 stirred; /* an interrupt came while it was held (failure mode 17) */
     u32 refusal;
     u32 resets;           /* how often it came through s2r_cpu_wake() since the request */
     int diff;             /* what did not come back: a snapshot index, or */
@@ -72,6 +73,10 @@ void hv_s2r_reenter(u64 sctlr, void *stack, void (*fn)(void)) __attribute__((nor
 
 extern u64 hv_cpus_in_guest;
 extern u64 hv_cpus_idle_el2;
+extern u64 hv_rendezvous_pending;
+void hv_gic_cpuif_sync_vi(void);
+
+#define S2R_ISR_IRQ BIT(7)
 
 static struct s2r_cpu *s2r_cpus[MAX_CPUS];
 static struct s2r_cpu *s2r_boot; /* winsleep=5: the boot core's, apart from the others' */
@@ -353,8 +358,12 @@ static u64 s2r_cpu_held(void *arg)
     sysop("dsb sy");
     s2r_cpu_set(c, HV_S2R_CPU_HELD);
 
-    while ((order = __atomic_load_n(&c->order, __ATOMIC_ACQUIRE)) == HV_S2R_CPU_WAIT)
+    while ((order = __atomic_load_n(&c->order, __ATOMIC_ACQUIRE)) == HV_S2R_CPU_WAIT) {
+        /* Failure mode 17.  Not any FIQ: aura's own tick falls due here too. */
+        if ((mrs(ISR_EL1) & S2R_ISR_IRQ) || (mrs(SYS_IMP_APL_IPI_SR_EL1) & IPI_SR_PENDING))
+            __atomic_store_n(&c->stirred, 1, __ATOMIC_RELAXED);
         sysop("yield");
+    }
     if (order == HV_S2R_CPU_GO_OFF)
         s2r_cpu_off(c);
     if (order == HV_S2R_CPU_REENTER)
@@ -459,6 +468,29 @@ static void s2r_cpu_cycle(struct s2r_cpu *c)
     smp_send_ipi(smp_id()); /* failure mode 8 */
 }
 
+/* Failure mode 16. */
+void hv_s2r_cpu_waited(void)
+{
+    int me = smp_id();
+    struct s2r_cpu *c = s2r_cpus[me];
+
+    if (!c || me == boot_cpu_idx || !__atomic_load_n(&s2r_cpu_on, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&c->state, __ATOMIC_ACQUIRE) != HV_S2R_CPU_REQUEST)
+        return;
+
+    /* The kick, then what may have come with it: an interrupt that another core sends the guest
+     * is marked before its kick, so it shows here or kicks again. */
+    msr(SYS_IMP_APL_IPI_SR_EL1, IPI_SR_PENDING);
+    sysop("isb");
+    hv_gic_cpuif_sync_vi();
+    if (mrs(ISR_EL1) || (mrs(HCR_EL2) & (HCR_VI | HCR_VF)) ||
+        __atomic_load_n(&hv_rendezvous_pending, __ATOMIC_ACQUIRE)) {
+        smp_send_ipi(me); /* the kick that was taken here */
+        return;
+    }
+    s2r_cpu_cycle(c);
+}
+
 /* ---- the boot core's own power loss, in a sleep of the SoC (winsleep=5) ---- */
 
 extern u8 _stack_bot[];
@@ -527,6 +559,17 @@ unsigned long long hv_s2r_cpu_off(unsigned long long cores)
         if ((cores & BIT(i)) && smp_cycle_pmgr_off(i))
             off |= BIT(i);
     return off;
+}
+
+unsigned long long hv_s2r_cpu_stirred(unsigned long long cores)
+{
+    u64 stirred = 0;
+
+    for (int i = 0; i < MAX_CPUS; i++)
+        if ((cores & BIT(i)) && s2r_cpus[i] &&
+            __atomic_load_n(&s2r_cpus[i]->stirred, __ATOMIC_RELAXED))
+            stirred |= BIT(i);
+    return stirred;
 }
 
 void hv_s2r_cpu_start(unsigned long long cores)
@@ -684,6 +727,7 @@ static bool s2r_cpu_ask(int cpu)
     c->go = 1;
     c->hold = 1;
     c->resets = 0;
+    c->stirred = 0;
     s2r_cpu_set(c, HV_S2R_CPU_REQUEST);
     hv_kick_cpu(cpu);
     return true;

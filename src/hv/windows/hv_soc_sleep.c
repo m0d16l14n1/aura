@@ -52,6 +52,10 @@ static u64 hv_soc_sleep_next; /* CNTPCT of the idle-path sampler's next sample *
  * due now, so a missing record can only understate the headroom.
  */
 static unsigned long long hv_soc_sleep_deadline[MAX_CPUS];
+/* What it was made of, for hv_soc_sleep_print_nearest(). */
+static struct {
+    u64 at, vctl, vcval, voff, pctl, pcval;
+} hv_soc_sleep_timers[MAX_CPUS];
 static u32 hv_soc_sleep_headroom[HV_SOC_SLEEP_HEADROOM_COUNT];
 
 /* Failure mode 16: which guest code reached a trapped page in the epoch, by its address. */
@@ -216,9 +220,13 @@ struct hv_soc_sleep_answer hv_soc_sleep_query(void)
 /* This core's next guest timer deadline, from its own EL02 timers (failure mode 11). */
 static unsigned long long hv_soc_sleep_own_deadline(void)
 {
-    unsigned long long v =
-        hv_soc_sleep_timer_deadline(mrs(CNTV_CTL_EL02), mrs(CNTV_CVAL_EL02), mrs(CNTVOFF_EL2));
-    unsigned long long p = hv_soc_sleep_timer_deadline(mrs(CNTP_CTL_EL02), mrs(CNTP_CVAL_EL02), 0);
+    u64 vctl = mrs(CNTV_CTL_EL02), vcval = mrs(CNTV_CVAL_EL02), voff = mrs(CNTVOFF_EL2);
+    u64 pctl = mrs(CNTP_CTL_EL02), pcval = mrs(CNTP_CVAL_EL02);
+    unsigned long long v = hv_soc_sleep_timer_deadline(vctl, vcval, voff);
+    unsigned long long p = hv_soc_sleep_timer_deadline(pctl, pcval, 0);
+
+    hv_soc_sleep_timers[smp_id()] =
+        (typeof(hv_soc_sleep_timers[0])){hv_host_counter(), vctl, vcval, voff, pctl, pcval};
 
     /* Fired, and nobody waits for it: it would read as due now for the whole epoch. */
     if (v == 0 && !hv_gic_cpuif_timer_reaches_guest(false))
@@ -231,6 +239,25 @@ static unsigned long long hv_soc_sleep_own_deadline(void)
 unsigned long long hv_soc_sleep_nearest_deadline(unsigned long long mask)
 {
     return hv_soc_sleep_min_deadline(hv_soc_sleep_deadline, MAX_CPUS, mask);
+}
+
+void hv_soc_sleep_print_nearest(unsigned long long mask)
+{
+    u64 nearest = hv_soc_sleep_nearest_deadline(mask);
+    u64 now = hv_host_counter(), mhz = mrs(CNTFRQ_EL0) / 1000000;
+
+    for (int i = 0; i < MAX_CPUS; i++) {
+        if (!(mask & BIT(i)) || hv_soc_sleep_deadline[i] != nearest)
+            continue;
+        printf(
+            "HV: soc sleep: nearest timer: CPU %d, recorded %lu us ago as %lu us away; virtual "
+            "ctl %lu cval 0x%lx offset 0x%lx, physical ctl %lu cval 0x%lx, now 0x%lx\n",
+            i, (now - hv_soc_sleep_timers[i].at) / mhz,
+            nearest > hv_soc_sleep_timers[i].at ? (nearest - hv_soc_sleep_timers[i].at) / mhz : 0,
+            hv_soc_sleep_timers[i].vctl, hv_soc_sleep_timers[i].vcval, hv_soc_sleep_timers[i].voff,
+            hv_soc_sleep_timers[i].pctl, hv_soc_sleep_timers[i].pcval, now);
+        return;
+    }
 }
 
 /* One sample's headroom: the nearest deadline of the idle cores and this one, unless another

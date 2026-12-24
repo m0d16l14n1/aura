@@ -1,17 +1,18 @@
 /* SPDX-License-Identifier: MIT */
 
 #include "fb.h"
-#include "hv_platform.h"
-#include "hv_s2r.h"
-#include "hv_soc_sleep.h"
-#include "hv_exc_internal.h"
-#include "hv_borealis_j804.h"
 #include "hv_ane_j804.h"
 #include "hv_avd_j804.h"
 #include "hv_ave_j804.h"
+#include "hv_borealis_j804.h"
+#include "hv_exc_internal.h"
 #include "hv_isp_j804.h"
+#include "hv_platform.h"
+#include "hv_s2r.h"
+#include "hv_s2r_cpu.h"
 #include "hv_sep_j804.h"
 #include "hv_sleep.h"
+#include "hv_soc_sleep.h"
 
 #ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
 /*
@@ -2707,6 +2708,7 @@ void hv_guest_idle_wait(void)
         cpu_wfi_stateless();
 #endif
         __atomic_and_fetch(&hv_cpus_idle_el2, ~BIT(smp_id()), __ATOMIC_RELEASE);
+        hv_s2r_cpu_waited();
     }
 }
 

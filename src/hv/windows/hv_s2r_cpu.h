@@ -71,6 +71,13 @@
  *     timers back.  It waits for `go` with its registers still saved.
  * 15. A core comes through its reset once more for the same request.  Its context is used up: it
  *     stays at EL2, and the session ends.
+ * 16. The request itself wakes the core, and a guest that is let go for that leaves its idle state
+ *     and comes back to it with other timers than the ones the boot core looked at.  On a T8142
+ *     every try to sleep ended there, with a timer due at once.  A core with nothing for the
+ *     guest is held right from its wait (hv_s2r_cpu_waited()); one with an interrupt goes the
+ *     long way, and the look with all of them held then sees its new timers.
+ * 17. An interrupt for the guest comes to a core that is held already, and would wait for the
+ *     whole sleep.  The core says so, and the sleep is called off (hv_s2r_cpu_stirred()).
  *
  * Kept free of other aura headers so the host tests can compile it alone.
  */
@@ -216,6 +223,10 @@ struct hv_exit_s2r_serror;
 void hv_s2r_cpu_fault(struct hv_exit_s2r_serror *s);
 /* From hv_s2r_idle().  `proven` has the cores whose registers passed the rehearsal. */
 void hv_s2r_cpu_idle(int standby, unsigned long long proven);
+/* From hv_guest_idle_wait(), right after the wait (16). */
+void hv_s2r_cpu_waited(void);
+/* Those of the held @cores that got an interrupt since (17). */
+unsigned long long hv_s2r_cpu_stirred(unsigned long long cores);
 struct hv_s2r_report;
 /* Prints the epoch and adds its cores and freezes to `r`. */
 void hv_s2r_cpu_epoch_end(struct hv_s2r_report *r);

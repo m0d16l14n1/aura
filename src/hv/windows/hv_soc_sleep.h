@@ -392,6 +392,8 @@ void hv_soc_sleep_sample(void);
 void hv_soc_sleep_note_trap(unsigned long long pc, unsigned long long ipa);
 /* The nearest guest timer deadline recorded by the cores in mask, in the host counter. */
 unsigned long long hv_soc_sleep_nearest_deadline(unsigned long long mask);
+/* Whose that is, and its core's timers as they were recorded. */
+void hv_soc_sleep_print_nearest(unsigned long long mask);
 void hv_soc_sleep_epoch_end(void);
 
 #endif
