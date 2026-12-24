@@ -234,8 +234,10 @@ void hv_windows_s2r_phase(u32 step, u32 phase);
 /* As phase(), but the caller writes *where, the record's second byte, itself: whether it should. */
 bool hv_windows_s2r_where(u32 step, u32 phase, u8 *where);
 void hv_windows_s2r_mark_end(void);
-/* The first failure stays in the record. lost: the guest misses a core, so the session ends in a
- * restart, in a trial or not. */
+/* The SoC slept: a host tick that is late by that is not a stuck one. */
+void hv_windows_trial_slept(void);
+/* The first failure stays in the record. lost: the guest misses a core, or must not have it back,
+ * so the session ends in a restart, in a trial or not. */
 void hv_windows_s2r_fail(int cpu, u32 word, u64 was, u64 is, bool lost);
 
 #endif

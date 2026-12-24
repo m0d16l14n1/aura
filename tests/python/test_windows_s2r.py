@@ -489,7 +489,8 @@ def test_wake_order():
     assert re.search(r"if \(!s2r_cpu_back\(cpu, false\)\) \{\s*hv_windows_s2r_mark_end\(\);"
                      r"\s*return;", turn)
     in_order(turn, ["s2r_cpu_going(cpu)", "HV_S2R_CPU_REENTER", "s2r_cpu_back(cpu, false)",
-                    "s2r_cpu_whole(cpu, c, 1)", "s2r_cpu_done(cpu);", "s2r_cpu_ok++;"])
+                    "s2r_cpu_whole(cpu, c, 1)", "s2r_cpu_release(cpu);", "s2r_cpu_done(cpu);",
+                    "if (!whole)", "return;", "s2r_cpu_ok++;"])
 
 
 def test_reentry_finds_what_a_reset_leaves():
@@ -539,9 +540,9 @@ def test_freeze_order():
     src = no_comments((WIN / "hv_s2r_cpu.c").read_text())
     freeze = body(src, "static void s2r_freeze(")
     # every core that answered gets its order, is waited for, then compared, and only then let go
-    in_order(freeze, ["s2r_cpu_ask(i, true)", "s2r_cpu_going(i)", "held == cores",
+    in_order(freeze, ["s2r_cpu_ask(i)", "s2r_cpu_going(i)", "held == cores",
                       "hv_s2r_soc_try(", "->go, 1", "s2r_cpu_tell(answered, order);",
-                      "s2r_cpu_back(i, slept)", "s2r_cpu_whole(i", "->hold, 0",
+                      "s2r_cpu_back(i, slept)", "s2r_cpu_whole(i", "s2r_cpu_release(i)",
                       "s2r_cpu_done(i)"])
     assert "return" not in freeze[freeze.index("s2r_cpu_ask("):freeze.index("s2r_cpu_done(i)")]
     # one that did not answer in time means nothing is tried: the others run on
@@ -561,6 +562,28 @@ def test_freeze_order():
     # the core holds only after it said that it is back
     cycle = body(src, "static void s2r_cpu_cycle(")
     in_order(cycle, ["HV_S2R_CPU_AWAKE", "&c->hold", "smp_send_ipi("])
+
+
+def test_a_core_that_is_not_the_same_never_runs_the_guest_again():
+    """hv_s2r_cpu.h, failure mode 7: it stays at EL2, and the session ends as for a lost one."""
+    src = no_comments((WIN / "hv_s2r_cpu.c").read_text())
+    # every asked core waits once it is back, and only one place lets it go
+    assert "c->hold = 1;" in body(src, "static bool s2r_cpu_ask(")
+    assert src.count("->hold, 0") == body(src, "static void s2r_cpu_release(").count("->hold, 0") == 1
+    turn = body(src, "static void s2r_cpu_turn(")
+    in_order(body(turn, "if (whole)"), ["s2r_cpu_release(cpu);", "s2r_cpu_done(cpu);"])
+    assert turn.count("s2r_cpu_release(") == 1
+    freeze = body(src, "static void s2r_freeze(")
+    assert len(re.findall(r"if \(whole & BIT\(i\)\)\s*s2r_cpu_(?:release|done)\(i\);", freeze)) == 2
+    assert freeze.count("s2r_cpu_release(") == freeze.count("s2r_cpu_done(") == 1
+    assert "bool good = whole == answered;" in freeze
+    # none of these leaves the session running
+    fails = re.findall(r"hv_windows_s2r_fail\((?:[^;]*?),\s*(true|false)\);", src)
+    assert len(fails) == src.count("hv_windows_s2r_fail(") and set(fails) == {"true"}
+    # the boot core compares after a refusal too, and has no one to end it
+    boot = body(src, "enum hv_s2r_cpu_boot hv_s2r_cpu_boot_cycle(")
+    assert re.search(r"if \(!s2r_cpu_same\(smp_id\(\), c\)\)\s*reboot\(\);", boot)
+    assert boot.index("reboot();") < boot.index("HV_S2R_CPU_BOOT_NOT_DOWN")
 
 
 def test_wakes_are_their_own_opt_in():

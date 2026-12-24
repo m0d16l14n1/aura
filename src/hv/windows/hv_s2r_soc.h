@@ -167,6 +167,12 @@
  *     a port without a clock.  So the port itself is asked, with the MTP and the SEP, where a
  *     refusal has nothing to undo (hv_windows_n1_quiet()): its reset pin held, no link, or bus
  *     mastering off.  Anything else backs off (HV_S2R_SOC_RADIO).
+ * 27. The commit's writes to the boot core's debug block.  The one time a core of this family made
+ *     them under Windows, with its debug locks shut, they ended in an L2 error.  In the last WFI
+ *     the SError would be masked and pending, no WFI would wait, and all that is left to see is
+ *     a restart by the watchdog.  So the same writes are made once first thing on the way down: an
+ *     error that shows there refuses and stops the sleeps (HV_S2R_SOC_FAIL_DEBUG), and its SError
+ *     is taken, and put on record, once the interrupts are unmasked.
  *
  * Kept free of other aura headers so the host tests can compile it alone.
  */
@@ -216,7 +222,7 @@ enum hv_s2r_soc_failure {
     HV_S2R_SOC_FAIL_FABRIC,  /* the PCIe block's set-up after the sleep failed */
     HV_S2R_SOC_FAIL_ALARM,   /* the PMU's alarm was not given back: it may wake the Mac later */
     HV_S2R_SOC_FAIL_CLOCK,   /* the guest's time could not be made right (13) */
-    HV_S2R_SOC_FAIL_REGS,    /* the boot core's registers did not come back */
+    HV_S2R_SOC_FAIL_DEBUG,   /* the boot core's debug block answers with an error (27) */
     HV_S2R_SOC_FAIL_CPUS,    /* another core did not come back whole */
     HV_S2R_SOC_FAIL_MTP,     /* the MTP's DART lost its state: no keyboard, no trackpad (20) */
     HV_S2R_SOC_FAIL_SEP,     /* the SEP did not go down, or did not wake: no Touch ID (21) */

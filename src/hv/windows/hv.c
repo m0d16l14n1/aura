@@ -1893,6 +1893,8 @@ static void hv_windows_exit_serror(struct hv_exit_record *r)
     msr(FAR_EL2, far);
 
     hv_s2r_cpu_fault(&s);
+    /* The core keeps the mark of its last attempt: it counts only while step 5's is open. */
+    s.release = s.release && (r->where & 0xf0) == hv_s2r_test_where(HV_S2R_TEST_RELEASE, 0);
     if (!(r->esr & HV_EXIT_SERROR_ISS) && (s.attempts || hv_s2r_test_started())) {
         r->kind = HV_EXIT_S2R_SERROR;
         r->esr = hv_exit_s2r_serror_word(&s);
@@ -2025,6 +2027,12 @@ void hv_windows_s2r_phase(u32 step, u32 phase)
 
     if (hv_windows_s2r_where(step, phase, &where))
         pmu_set_win_detail(1, &where, 1);
+}
+
+void hv_windows_trial_slept(void)
+{
+    if (__atomic_load_n(&hv_trial_last_tick, __ATOMIC_ACQUIRE))
+        __atomic_store_n(&hv_trial_last_tick, mrs(CNTPCT_EL0), __ATOMIC_RELEASE);
 }
 
 void hv_windows_s2r_mark_end(void)

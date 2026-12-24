@@ -43,7 +43,9 @@
  *     address.  Other dirty lines are the hardware's to write back, as in any core power-down.
  *  7. A register that the snapshot tables do not list comes back with its reset value and is
  *     silent corruption.  After the return everything is saved again and compared, the
- *     hypervisor's registers included; the first difference is printed and stops the rest.
+ *     hypervisor's registers included, while the core still waits at EL2.  One that differs
+ *     never runs the guest again: the first difference goes on record, and the session ends as
+ *     for a lost core (4).  The boot core, whose tick would end it, restarts the Mac itself.
  *     A register in neither list stays invisible here too, and so does one that the rehearsal
  *     does not overwrite: EL2's vectors and the parts' own registers.
  *  8. An interrupt for the core is lost while it is off, or waits while it is held.  It sends
@@ -63,7 +65,8 @@
  * 12. Cores started one after the other, each waited for, do not come back: only the first of each
  *     cluster did under Linux.  smp_cycle_start() writes for all of them at once.
  * 13. A core that is back would run the guest while others are off, and an interrupt it sends
- *     them, or a rendezvous, is lost or late.  Each waits at EL2 until all are back.
+ *     them, or a rendezvous, is lost or late.  Each waits at EL2 until all are back and it was
+ *     found whole.
  * 14. A core that is back before the boot core knows how long the sleep was would put the old
  *     timers back.  It waits for `go` with its registers still saved.
  * 15. A core comes through its reset once more for the same request.  Its context is used up: it
@@ -247,7 +250,6 @@ void hv_s2r_cpu_shift_saved(unsigned long long cores, unsigned long long add);
 enum hv_s2r_cpu_boot {
     HV_S2R_CPU_BOOT_NOT_DOWN, /* down() returned: nothing was committed */
     HV_S2R_CPU_BOOT_WHOLE,    /* slept, and every register came back */
-    HV_S2R_CPU_BOOT_DIFF,     /* slept, and one did not */
     HV_S2R_CPU_BOOT_REFUSED,  /* the guest's registers cannot be saved now */
 };
 enum hv_s2r_cpu_boot hv_s2r_cpu_boot_cycle(unsigned long (*down)(void *arg),

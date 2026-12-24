@@ -168,6 +168,8 @@ def test_an_attempt_is_marked_before_a_core_is_asked():
     # a core that is lost is on record before anything is printed about it
     back = body(CPU, 's2r_cpu_back')
     assert back.index('hv_windows_s2r_fail(') < back.index('printf(')
+    same = body(CPU, 's2r_cpu_same')
+    assert same.index('hv_windows_s2r_fail(') < same.index('printf(')
 
 
 def test_only_step_5_touches_the_debug_block():

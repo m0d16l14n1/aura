@@ -574,14 +574,11 @@ int hv_windows_n1_after_sleep(void)
     return 0;
 }
 
-bool hv_windows_n1_quiet(void)
+static bool n1_quiet_now(void)
 {
     u32 value;
 
-    /* Never handed to the guest, so nothing of the guest's runs behind it. */
-    if (!n1_prepared)
-        return true;
-    if (exc_guard != GUARD_OFF || n1_read(PAD, 4, &value))
+    if (n1_read(PAD, 4, &value))
         return false;
     if ((value & 15) == 2) /* PERST held */
         return true;
@@ -593,6 +590,26 @@ bool hv_windows_n1_quiet(void)
         return false;
     /* The root port passes nothing up, or no function of the N1 may ask it to. */
     return !(value & 4) || !n1_endpoints_clean();
+}
+
+bool hv_windows_n1_quiet(void)
+{
+    /* Never handed to the guest, so nothing of the guest's runs behind it. */
+    if (!n1_prepared)
+        return true;
+    if (exc_guard != GUARD_OFF || (mrs(ISR_EL1) & BIT(8)))
+        return false;
+
+    /* The caller has SErrors masked: a read's own would reach the guest, as nobody's. */
+    u64 daif = mrs(DAIF);
+
+    msr(DAIF, daif & ~BIT(8));
+    sysop("isb");
+
+    bool quiet = n1_quiet_now();
+
+    msr(DAIF, daif);
+    return quiet;
 }
 
 static int n1_relink(u32 *detail)
