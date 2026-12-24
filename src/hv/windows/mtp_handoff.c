@@ -503,11 +503,15 @@ static void mtp_ap_tick(void)
     hv_s2r_mtp_tick(&mtp.ap, &mtp_ap_io, __atomic_load_n(&mtp.ap_want, __ATOMIC_ACQUIRE));
     w = hv_s2r_mtp_word(&mtp.ap);
     __atomic_store_n(&mtp.ap_word, w, __ATOMIC_RELEASE);
-    if ((w ^ before) & shown)
-        printf("mtp-handoff: AP power word %#lx (%s%s%s)\n", (unsigned long)w,
-               w & HV_S2R_MTP_WORD_IDLE ? "idle" : "on",
+    if ((w ^ before) & shown) {
+        struct rtkit_notification_counts n = {0};
+
+        rtkit_get_notification_counts(mtp.rtkit, &n);
+        printf("mtp-handoff: AP power word %#lx (%s%s%s), %lu log counts echoed\n",
+               (unsigned long)w, w & HV_S2R_MTP_WORD_IDLE ? "idle" : "on",
                w & HV_S2R_MTP_WORD_WAITING ? ", waiting" : "",
-               w & HV_S2R_MTP_WORD_PENDING ? ", pending: no sleep" : "");
+               w & HV_S2R_MTP_WORD_PENDING ? ", pending: no sleep" : "", n.oslog_notifications);
+    }
 }
 
 /*

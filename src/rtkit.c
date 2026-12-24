@@ -800,10 +800,14 @@ static bool rtkit_windows_message(rtkit_dev_t *rtk, const struct asc_message *wi
         case RTKIT_EP_OSLOG:
             if (FIELD_GET(OSLOG_TYPE, msg.msg) == OSLOG_TYPE_BUFFER_REQUEST)
                 return rtkit_handle_oslog_request(rtk, &msg);
-            /* Public Aura/Linux ignore every non-buffer OSLog message without
-             * replying. The payload is opaque; never interpret it as a grant. */
+            /* Never a grant: the payload is not read. */
             if (rtk->notifications.oslog_notifications != UINT64_MAX)
                 rtk->notifications.oslog_notifications++;
+            /* The cumulative count of log writes is echoed as in rtkit_recv(): with one
+             * outstanding the MTP leaves the next AP power notice unanswered, and the SoC
+             * can't sleep (hv_s2r_mtp.h, 1). Every other message is only counted. */
+            if (FIELD_GET(OSLOG_TYPE, msg.msg) == OSLOG_TYPE_LOG && !(msg.msg & OSLOG_LOG_RESERVED))
+                return asc_send(rtk->asc, wire);
             return true;
         default:
             return rtkit_windows_reject(rtk, wire, RTKIT_REJECT_SYSTEM_ENDPOINT);
