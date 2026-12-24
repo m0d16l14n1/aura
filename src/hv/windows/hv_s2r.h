@@ -53,6 +53,13 @@
  * 13. winsleep=5 has more to say than there are bits.  With mode 5 the two core masks give way to
  *     the SoC's sleeps, why there was none and what did not come back; the mode bits say which
  *     layout a reader has.  Each freeze proves every core anyway, which is what the masks said.
+ * 14. A core that waits elsewhere is never gathered.  Windows waits in its platform idle state
+ *     through AURASLP's ENTER_IDLE (hv_sleep.c) and not in a WFI: on the J815 one core sat there
+ *     for a whole standby.  While hv_s2r_gathers(), that call waits in hv_guest_idle_wait() too.
+ * 15. The SoC slept, and the guest goes straight back into the wait it never left: nobody looks
+ *     whether the lid was opened.  hv_s2r_idle() says so, and the wait then ends once on every
+ *     core, as a WFI may at any time; the PEP finds SOC_GENERATION moved and tells the drivers.
+ *
  * Kept free of other aura headers so the host tests can compile it alone.
  */
 
@@ -146,7 +153,10 @@ int hv_s2r_standby_disabled(void);
 unsigned long long hv_s2r_limit_mode(unsigned long long max_mode);
 unsigned long long hv_s2r_caps_word(int winhib);
 void hv_s2r_init(void);
-void hv_s2r_idle(void);
+/* 14: whether the steps want every idle core in hv_guest_idle_wait(). */
+int hv_s2r_gathers(void);
+/* From hv_guest_idle_wait(); true when the SoC slept meanwhile (15). */
+int hv_s2r_idle(void);
 void hv_s2r_epoch_end(void);
 /* HV_STANDBY_CTL_EXIT's answer: 1, or the last finished epoch's hv_s2r_report_word(). */
 unsigned int hv_s2r_exit_word(void);

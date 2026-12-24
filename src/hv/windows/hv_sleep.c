@@ -11,6 +11,7 @@
 #include "hv.h"
 #include "hv_exc_internal.h"
 #include "hv_platform.h"
+#include "hv_s2r.h"
 #include "mcc.h"
 #include "memory.h"
 #include "soc.h"
@@ -1326,7 +1327,11 @@ static u64 hv_sleep_enter_idle(void)
 #ifdef HV_SLEEP_HOST_TEST
         hv_sleep_host_el2_wfi_hook();
 #else
-        hv_el2_wfi_fp_safe();
+        /* A deep sleep gathers the cores in the common wait (hv_s2r.h, 14). */
+        if (hv_s2r_gathers())
+            hv_guest_idle_wait();
+        else
+            hv_el2_wfi_fp_safe();
 #endif
     } else {
         return 0;

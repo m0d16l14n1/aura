@@ -417,9 +417,10 @@ def test_rehearsal_never_touches_the_host_registers():
 
 def test_hook_is_gated_and_outside_the_idle_window():
     s2r = no_comments((WIN / "hv_s2r.c").read_text())
-    fn = body(s2r, "void hv_s2r_idle(void)")
+    fn = body(s2r, "int hv_s2r_idle(void)")
     # off: one load and out, before the epoch query and the counter
-    assert fn.index("&hv_s2r_rehearsing") < fn.index("return;") < fn.index("hv_host_counter()")
+    assert fn.index("hv_s2r_gathers()") < fn.index("return 0;") < fn.index("hv_host_counter()")
+    assert "&hv_s2r_rehearsing" in body(s2r, "int hv_s2r_gathers(void)")
     assert fn.index("hv_s2r_rehearsal_due(") < fn.index("hv_vcpu_snapshot_rehearse(")
     assert "printf" not in fn
 
@@ -435,8 +436,22 @@ def test_hook_is_gated_and_outside_the_idle_window():
 
     exc = no_comments((WIN / "hv_exc.c").read_text())
     wait = body(exc, "void hv_guest_idle_wait(void)")
-    assert wait.count("hv_s2r_idle();") == 1
-    assert wait.index("hv_s2r_idle();") < wait.index("__atomic_or_fetch(&hv_cpus_idle_el2")
+    assert wait.count("hv_s2r_idle()") == 1
+    assert wait.index("hv_s2r_idle()") < wait.index("__atomic_or_fetch(&hv_cpus_idle_el2")
+
+
+def test_every_idle_core_is_gathered_and_the_guest_looks_after_a_sleep():
+    """Failure modes 14 and 15."""
+    # Windows' platform idle state comes through AURASLP, not a WFI
+    enter = no_comments(body((WIN / "hv_sleep.c").read_text(), "static u64 hv_sleep_enter_idle(void)"))
+    assert re.search(r"if \(hv_s2r_gathers\(\)\)\s*hv_guest_idle_wait\(\);\s*"
+                     r"else\s*hv_el2_wfi_fp_safe\(\);", enter)
+    # the count is read around the hold, and a core that saw it move does not wait again
+    fn = no_comments(body((WIN / "hv_s2r.c").read_text(), "int hv_s2r_idle(void)"))
+    in_order(fn, ["generation = hv_s2r_soc_generation();", "hv_s2r_cpu_idle(",
+                  "hv_s2r_soc_generation() != generation", "return 1;", "hv_s2r_rehearsal_due("])
+    wait = no_comments(body((WIN / "hv_exc.c").read_text(), "void hv_guest_idle_wait(void)"))
+    assert re.search(r"if \(hv_s2r_idle\(\)\)\s*return;", wait)
 
 
 def test_wake_order():

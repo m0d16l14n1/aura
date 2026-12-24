@@ -2666,7 +2666,9 @@ void hv_guest_idle_wait(void)
             hv_nv2_child_sync_tick();
         /* Before the idle mark, so sampling never widens the idle window. */
         hv_soc_sleep_sample();
-        hv_s2r_idle();
+        /* The SoC slept in there: the guest looks around before it waits again. */
+        if (hv_s2r_idle())
+            return;
         /* Quiet for hv_soc_sleep_query() only for the wait itself. */
         __atomic_or_fetch(&hv_cpus_idle_el2, BIT(smp_id()), __ATOMIC_RELEASE);
 #ifdef ENABLE_NATIVE_AIC_PASSTHROUGH

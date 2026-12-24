@@ -250,19 +250,28 @@ static enum hv_s2r_mode hv_s2r_run_mode(void)
     return __atomic_load_n(&hv_s2r_mode, __ATOMIC_ACQUIRE);
 }
 
-/* From hv_guest_idle_wait(): this core's guest registers are in its frame or still live. */
-void hv_s2r_idle(void)
+/* Failure mode 14. */
+int hv_s2r_gathers(void)
 {
-    if (!__atomic_load_n(&hv_s2r_rehearsing, __ATOMIC_ACQUIRE))
-        return;
+    return __atomic_load_n(&hv_s2r_rehearsing, __ATOMIC_ACQUIRE);
+}
+
+/* From hv_guest_idle_wait(): this core's guest registers are in its frame or still live. */
+int hv_s2r_idle(void)
+{
+    if (!hv_s2r_gathers())
+        return 0;
 
     struct hv_s2r_rehearsal *r = &hv_s2r_rehearsals[smp_id()];
     u64 now = hv_host_counter();
     bool standby = hv_standby_ctl(HV_STANDBY_CTL_QUERY) & 1;
+    u64 generation = hv_s2r_soc_generation();
 
     hv_s2r_cpu_idle(standby, __atomic_load_n(&hv_s2r_cpus_ok, __ATOMIC_RELAXED));
+    if (hv_s2r_soc_generation() != generation)
+        return 1; /* failure mode 15 */
     if (!hv_s2r_rehearsal_due(1, standby, now, r->next))
-        return;
+        return 0;
     r->next = now + mrs(CNTFRQ_EL0);
 
     int diff;
@@ -277,6 +286,7 @@ void hv_s2r_idle(void)
         __atomic_or_fetch(&hv_s2r_cpus_ok, BIT(smp_id()), __ATOMIC_RELAXED);
         __atomic_add_fetch(&hv_s2r_count_ok, 1, __ATOMIC_RELAXED);
     }
+    return 0;
 }
 
 /* From hv_standby_ctl() as the epoch ends: one line, then a clean start (failure mode 6). */
