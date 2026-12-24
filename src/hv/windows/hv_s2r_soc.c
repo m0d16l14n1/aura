@@ -13,7 +13,6 @@
 #include "dart.h"
 #include "exception.h"
 #include "hv.h"
-#include "hv_fatal.h"
 #include "hv_s2r.h"
 #include "hv_s2r_aic.h"
 #include "hv_s2r_ans.h"
@@ -49,12 +48,6 @@
 #define S2R_SOC_TAKE_MAX     64
 #define S2R_SOC_TIMER_MASKED BIT(1)
 #define S2R_SOC_UPMCR0_IMODE GENMASK(18, 16)
-#define S2R_SOC_ED_EDPRCR    0x310
-#define S2R_SOC_ED_EDLAR     0xfb0
-#define S2R_SOC_ED_KEY       0xc5acce55
-#define S2R_SOC_OSLAR_EL1    sys_reg(2, 0, 1, 0, 4)
-#define S2R_SOC_OSDLR_EL1    sys_reg(2, 0, 1, 3, 4)
-#define S2R_SOC_ISR_A        BIT(8) /* an SError waits */
 
 /* AP GPIO pin controller (Linux sleep.c sleep_pins_save / apple_sleep_restore_pins). */
 #define S2R_SOC_PIN_MAX      256
@@ -1198,40 +1191,6 @@ static void s2r_soc_phase(enum hv_s2r_soc_phase phase)
 }
 
 /*
- * Debug's hold off the boot core, which its last WFI needs, with the debug locks open as they are
- * under Linux.  The guest's locks come back with its registers.
- */
-static void soc_debug_release(void)
-{
-    u64 debug = hv_s2r_cpu_debug_base(mrs(MPIDR_EL1));
-
-    if (!debug)
-        return;
-    msr(S2R_SOC_OSLAR_EL1, 0);
-    msr(S2R_SOC_OSDLR_EL1, 0);
-    sysop("isb");
-    write32(debug + S2R_SOC_ED_EDLAR, S2R_SOC_ED_KEY);
-    write32(debug + S2R_SOC_ED_EDPRCR, 0);
-}
-
-/* 27: the same accesses while a fault can still be seen, and before anything is armed. */
-static bool soc_debug_try(void)
-{
-    const char *name;
-    u64 before, after;
-    bool had = hv_fatal_apl_err_read(0, &name, &before);
-
-    if (mrs(ISR_EL1) & S2R_SOC_ISR_A)
-        return false;
-    soc_debug_release();
-    sysop("dsb sy");
-    sysop("isb");
-    if (mrs(ISR_EL1) & S2R_SOC_ISR_A)
-        return false;
-    return !had || (hv_fatal_apl_err_read(0, &name, &after) && after == before);
-}
-
-/*
  * On the boot core's saved context, every other core held and interrupts masked.  Returns 0 when a
  * step refused (s->refused says which), with everything undone; does not return once committed.
  * The order is the Linux driver's apple_sleep_commit() (hv_s2r_t8142_commit.h).
@@ -1241,12 +1200,6 @@ static u64 s2r_soc_down(void *arg)
     struct s2r_soc *s = arg;
     const struct hv_s2r_t8142_io *io = &soc_io;
 
-    /* 27: a fault goes on record as soon as the guest runs, so it is not tried again */
-    if (!soc_debug_try()) {
-        s->refused = HV_S2R_SOC_REFUSED;
-        s->failure = HV_S2R_SOC_FAIL_DEBUG;
-        return 0;
-    }
     /* 20: reads only, before anything is armed */
     if (!hv_windows_mtp_soc_save()) {
         s->refused = HV_S2R_SOC_MTP;
@@ -1368,8 +1321,8 @@ static u64 s2r_soc_down(void *arg)
     sysop("dsb sy");
     udelay(S2R_SOC_BOOT_WFI_US);
 
-    /* Linux's sleep_quiet_cpu() and t8142_deep_wfi_arm() on the boot core too: C1_6_POWER_DOWN
-     * and EDPRCR release are required on T8142 so P0/P-cluster power down in WFI. */
+    /* Linux's sleep_quiet_cpu() and t8142_deep_wfi_arm() on the boot core too, but for
+     * debug's hold (27): T8142 needs C1_6_POWER_DOWN for P0 and its cluster to power down. */
     msr(CNTP_CTL_EL0, S2R_SOC_TIMER_MASKED);
     msr(CNTV_CTL_EL0, S2R_SOC_TIMER_MASKED);
     reg_set(SYS_IMP_APL_C1_6_EL1, C1_6_POWER_DOWN);
@@ -1377,7 +1330,6 @@ static u64 s2r_soc_down(void *arg)
     msr(SYS_CNTV_CTL_EL02, S2R_SOC_TIMER_MASKED);
     msr(SYS_IMP_APL_PMCR0, 0);
     reg_clr(SYS_IMP_APL_UPMCR0, S2R_SOC_UPMCR0_IMODE);
-    soc_debug_release();
     reg_set(SYS_IMP_APL_DEEP_SLEEP_EL1, DEEP_SLEEP_ENABLE);
     sysop("isb");
     for (;;) {

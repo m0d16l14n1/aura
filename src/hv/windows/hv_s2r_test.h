@@ -13,9 +13,8 @@
  * (hv_trial.h) runs them apart instead: from <seconds> after the guest's start, aura opens an epoch
  * of its own for each step in <steps>, closes it when the step has passed often enough, failed or
  * run out of time, and goes on with the next. After a failure nothing more runs. <steps> has one
- * digit for each step, in the order they run: a step that may end the session goes last, so that
- * the others have had their turn. 5 is such a step, and only runs where the line names it. No core
- * loses its power in any of them: one that does while the SoC is up stays off (hv_s2r_cpu.h).
+ * digit for each step, in the order they run. No core loses its power in any of them: one that does
+ * while the SoC is up stays off (hv_s2r_cpu.h).
  *
  * The guest does not take part: its own requests for an epoch are refused while the line is there,
  * and the SoC never sleeps. Without the line, or in a boot that is not a trial, nothing changes.
@@ -29,7 +28,6 @@ enum hv_s2r_test_step {
     HV_S2R_TEST_CYCLE,    /* 2: one core at a time is held and goes through its wake */
     HV_S2R_TEST_NO_STEP,  /* 3: was a freeze of some of the cores; refused */
     HV_S2R_TEST_WHOLE,    /* 4: all but the boot core together */
-    HV_S2R_TEST_RELEASE,  /* 5: as 2, with debug's hold on the core taken off first */
     HV_S2R_TEST_STEPS,
 };
 
@@ -179,14 +177,6 @@ enum hv_s2r_soc_phase {
     HV_S2R_SOC_PHASE_COPROC_UP, /* the MTP, the SEP and the external displays */
     HV_S2R_SOC_PHASE_DONE,      /* the PMP, and the PMU given back */
     HV_S2R_SOC_PHASE_WAIT,      /* waiting for the other cores */
-};
-
-/* What HV_S2R_TEST_RELEASE found on the core. */
-enum hv_s2r_debug {
-    HV_S2R_DEBUG_OSLK = 1, /* the guest had the OS lock set, */
-    HV_S2R_DEBUG_DLK = 2,  /* the OS double lock */
-    HV_S2R_DEBUG_HELD = 4, /* debug asked for the core to stay powered */
-    HV_S2R_DEBUG_DONE = 8, /* all of the accesses ended */
 };
 
 static inline u8 hv_s2r_test_where(u32 step, u32 phase)

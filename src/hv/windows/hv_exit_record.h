@@ -133,8 +133,6 @@ struct hv_exit_s2r_serror {
     u32 order;    /* enum hv_s2r_cpu_order: what it was told */
     u32 attempts; /* so far */
     u32 results;  /* hv_s2r_test_results() */
-    u32 release;  /* it was step 5's, */
-    u32 debug;    /* which had found this: enum hv_s2r_debug */
     bool held;    /* it was held, or all of them were */
     bool l2c;     /* the L2's error registers could be read: */
     u64 l2c_sts, l2c_adr;
@@ -142,18 +140,16 @@ struct hv_exit_s2r_serror {
 
 /*
  * Bits 0..3 core, 4..6 state, 7 held, 8..10 resets, 11 l2c, 12 and 13 the L2's recursive and access
- * faults, 14 and 15 bits 40 and 41 of its address, 16..23 results, 24..27 order, 28..31 attempts,
- * or debug for an attempt of step 5. Counts stop at the most their bits can have.
+ * faults, 14 and 15 bits 40 and 41 of its address, 16..23 results, 24..27 order, 28..31 attempts.
+ * Counts stop at the most their bits can have.
  */
 static inline u32 hv_exit_s2r_serror_word(const struct hv_exit_s2r_serror *s)
 {
-    u32 last = s->release ? s->debug & 0xf : s->attempts < 15 ? s->attempts : 15;
-
     return (s->core & 0xf) | (s->state & 7) << 4 | (u32)s->held << 7 |
            (s->resets < 7 ? s->resets : 7) << 8 | (u32)s->l2c << 11 |
            (u32)(s->l2c_sts >> 1 & 1) << 12 | (u32)(s->l2c_sts >> 7 & 1) << 13 |
            (u32)(s->l2c_adr >> 40 & 3) << 14 | (s->results & 0xff) << 16 | (s->order & 0xf) << 24 |
-           last << 28;
+           (s->attempts < 15 ? s->attempts : 15) << 28;
 }
 
 /* Bits 1, 4 and 5 of SPSR: steps 1, 2 and 4 passed, by hv_s2r_test_results() (1: passed). */

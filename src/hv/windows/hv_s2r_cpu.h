@@ -119,19 +119,6 @@ static inline int hv_s2r_cpu_next(unsigned long long cores, int last)
     return -1;
 }
 
-/*
- * T8142: the external debug registers of the core with this MPIDR, or 0.  A core that debug
- * power-up requests keep powered only goes through the motions of powering off.
- */
-static inline unsigned long long hv_s2r_cpu_debug_base(unsigned long long mpidr)
-{
-    unsigned long long cluster = (mpidr >> 16) & 0xff, core = mpidr & 0xff;
-
-    if (cluster >= 2 || core >= 6)
-        return 0;
-    return 0x210010000ULL + cluster * 0x1000000ULL + core * 0x100000ULL;
-}
-
 /* Why the cores are not all held now (failure mode 10). */
 enum hv_s2r_freeze_verdict {
     HV_S2R_FREEZE_OK = 0,

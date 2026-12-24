@@ -228,7 +228,6 @@ bool hv_s2r_test_record(u64 *esr, u64 *addr)
     if (!hv_s2r_test_started())
         return false;
     hv_s2r_cpu_test_record(esr, addr);
-    *esr |= (u64)(hv_s2r_test.result[HV_S2R_TEST_RELEASE] == HV_S2R_TEST_PASSED) << 11;
     *addr |= (hv_s2r_test_results() & 0xff) | (u64)hv_s2r_test.step << 8;
     return true;
 }

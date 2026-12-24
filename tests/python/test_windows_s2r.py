@@ -177,13 +177,6 @@ static void wakes(void)
     assert(!hv_s2r_cpu_settled(HV_S2R_CPU_HELD));
     assert(hv_s2r_cpu_settled(HV_S2R_CPU_REFUSED));
     assert(hv_s2r_cpu_settled(HV_S2R_CPU_AWAKE));
-
-    /* T8142's cores, and nothing written for an MPIDR that is not one */
-    assert(hv_s2r_cpu_debug_base(0x80000000) == 0x210010000ULL);
-    assert(hv_s2r_cpu_debug_base(0x80000005) == 0x210510000ULL);
-    assert(hv_s2r_cpu_debug_base(0x80010103) == 0x211310000ULL);
-    assert(!hv_s2r_cpu_debug_base(0x6));
-    assert(!hv_s2r_cpu_debug_base(0x20000));
 }
 
 static void freeze(void)

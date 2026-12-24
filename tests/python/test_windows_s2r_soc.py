@@ -271,7 +271,7 @@ def test_down_in_the_commit_modules_order():
     soc = no_comments((WIN / "hv_s2r_soc.c").read_text())
     down = body(soc, "static u64 s2r_soc_down(void *arg)")
     in_order(down, [
-        "soc_debug_try(", "hv_windows_mtp_soc_save(", "hv_sep_soc_save(", "hv_windows_n1_quiet(",
+        "hv_windows_mtp_soc_save(", "hv_sep_soc_save(", "hv_windows_n1_quiet(",
         "hv_s2r_smc_prepare(", "s2r_soc_clean(",
         "hv_s2r_cpu_boot_arm(", "hv_s2r_t8142_prepare(", "hv_s2r_aic_save(", "hv_sep_soc_stop(",
         "soc_pins_save(", "hv_s2r_t8142_arm(", "hv_s2r_t8142_match(",
@@ -280,7 +280,7 @@ def test_down_in_the_commit_modules_order():
         "hv_s2r_t8142_last_watchdog(", "hv_s2r_t8142_memory_down(",
         "hv_s2r_t8142_power_down(", "s2r_soc_clean_last(", "hv_s2r_t8142_go(",
         "hv_s2r_t8142_alarm(", "C1_6_POWER_DOWN", "SYS_IMP_APL_PMCR0", "SYS_IMP_APL_UPMCR0",
-        "soc_debug_release()", "DEEP_SLEEP_ENABLE", "cpu_wfi_stateless()", "hv_s2r_aic_take(",
+        "DEEP_SLEEP_ENABLE", "cpu_wfi_stateless()", "hv_s2r_aic_take(",
     ])
     # 7: a refusal by prepare() has nothing to undo; one by the AIC has prepare's to undo
     refuse = down[down.index("hv_s2r_t8142_prepare("):down.index("hv_s2r_t8142_extra_down(")]
@@ -565,27 +565,12 @@ def test_smc_refusals_back_off_and_numbers_stay():
                           "HV_S2R_SOC_RADIO", "HV_S2R_SOC_VERDICTS"]
     fails = re.findall(r"(HV_S2R_SOC_[A-Z_]+)", body(h, "enum hv_s2r_soc_failure"))
     assert fails == ["HV_S2R_SOC_WHOLE"] + ["HV_S2R_SOC_FAIL_" + n for n in (
-        "CLUSTER", "DOMAIN", "MEMORY", "PCIE", "FABRIC", "ALARM", "CLOCK", "DEBUG", "CPUS",
-        "MTP", "SEP")] + ["HV_S2R_SOC_FAILURES"]
+        "CLUSTER", "DOMAIN", "MEMORY", "PCIE", "FABRIC", "ALARM", "CLOCK", "CPUS", "MTP",
+        "SEP")] + ["HV_S2R_SOC_FAILURES"]
     soc = no_comments((WIN / "hv_s2r_soc.c").read_text())
     backs = body(soc, "static bool soc_backs_off(enum hv_s2r_soc_verdict v)")
     assert "HV_S2R_SOC_SMC_BUSY" in backs and "SMC_NO_BUFFER" not in backs
     assert "SMC_OWED" not in backs
-
-
-def test_the_debug_block_is_tried_before_the_commit_needs_it():
-    """27: the same writes as the commit's, with nothing to undo, and no sleep after an error."""
-    soc = no_comments((WIN / "hv_s2r_soc.c").read_text())
-    down = body(soc, "static u64 s2r_soc_down(void *arg)")
-    tried = body(down, "if (!soc_debug_try())")
-    in_order(tried, ["HV_S2R_SOC_REFUSED", "s->failure = HV_S2R_SOC_FAIL_DEBUG", "return 0;"])
-    assert not re.search(r"\bhv_\w+\(", down[:down.index("soc_debug_try(")])
-    # an error is one that shows after the writes, and one that waited before is not theirs
-    once = body(soc, "static bool soc_debug_try(void)")
-    in_order(once, ["hv_fatal_apl_err_read(0, &name, &before)", "S2R_SOC_ISR_A", "return false;",
-                    "soc_debug_release();", '"dsb sy"', '"isb"', "S2R_SOC_ISR_A", "return false;",
-                    "after == before"])
-    assert soc.count("S2R_SOC_ED_EDPRCR") == 2 and soc.count("soc_debug_release();") == 2
 
 
 def test_mtp_lost_is_a_failure_and_its_refusal_backs_off():
