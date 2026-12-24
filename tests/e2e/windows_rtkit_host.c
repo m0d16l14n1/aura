@@ -476,8 +476,8 @@ int main(int argc, char **argv)
             assert(r->oslog_bfr.bfr == before_oslog.bfr && r->oslog_bfr.dva == before_oslog.dva &&
                    r->oslog_bfr.sz == before_oslog.sz && r->oslog_bfr.owned == before_oslog.owned &&
                    r->oslog_bfr.pooled == before_oslog.pooled);
-            r->notifications =
-                (struct rtkit_notification_counts){UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX};
+            r->notifications = (struct rtkit_notification_counts){
+                UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX};
             queue(3, 0);
             queue(0x20, 0);
             queue(8, 3ULL << 56);
