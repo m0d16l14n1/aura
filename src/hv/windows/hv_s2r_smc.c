@@ -11,10 +11,12 @@
 #define RTKIT_EP_MGMT     0
 #define RTKIT_EP_SYSLOG   2
 #define RTKIT_EP_IOREPORT 4
+#define RTKIT_EP_OSLOG    8
 #define MGMT_AP_PWR_STATE 0xbULL
 #define SYSLOG_LOG        5
 #define IOREPORT_UNKNOWN1 8
 #define IOREPORT_UNKNOWN2 0xc
+#define OSLOG_LOG         2 /* in bits 63:56 */
 #define AP_PWR_STATE_IDLE 0x201
 #define AP_PWR_STATE_ON   0x20
 
@@ -67,7 +69,8 @@ static void take(struct hv_s2r_smc *s, uint64_t msg, uint32_t ep)
             s->foreign++;
     } else if ((ep == RTKIT_EP_SYSLOG && type == SYSLOG_LOG) ||
                (ep == RTKIT_EP_IOREPORT &&
-                (type == IOREPORT_UNKNOWN1 || type == IOREPORT_UNKNOWN2))) {
+                (type == IOREPORT_UNKNOWN1 || type == IOREPORT_UNKNOWN2)) ||
+               (ep == RTKIT_EP_OSLOG && msg >> 56 == OSLOG_LOG)) {
         /* the answer the guest's RTKit would give: the message back, when the inbox takes it */
         if (s->owed_n < HV_S2R_SMC_OWED) {
             s->owed[s->owed_n].msg = msg;

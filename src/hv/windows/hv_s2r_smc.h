@@ -48,10 +48,10 @@
  *     re-reads its state instead of relying on events; @mbsw says what woke it, and AURASTBY
  *     op 12 passes that on (hv_s2r_smc_wake_word()): a press that woke the Mac may be over
  *     before the guest can look at the button.
- *  5. A system endpoint waits for its answer (syslog, ioreport) and the SMC does not go idle.
- *     Those are answered as the guest's RTKit would, ahead of anything else, when the inbox takes
- *     them (held meanwhile, up to HV_S2R_SMC_OWED, never waited for); anything else is counted
- *     (@foreign).
+ *  5. A system endpoint waits for its answer (syslog, ioreport, the OSLog write count) and the SMC
+ *     does not go idle.  Those are answered as the guest's RTKit would, ahead of anything else,
+ *     when the inbox takes them (held meanwhile, up to HV_S2R_SMC_OWED, never waited for);
+ *     anything else is counted (@foreign).
  *  6. A dead SMC holds the boot core.  Each command waits at most HV_S2R_SMC_REPLY_US, for a free
  *     inbox and its answer together; the first one unanswered leaves out the rest of that half, as
  *     Linux does.  stop() as a whole stays within HV_S2R_SMC_STOP_MAX_US.
@@ -98,7 +98,7 @@
 /* Linux allows 5 s per command; one of those would outlast the commit's 5 s watchdog. */
 #define HV_S2R_SMC_REPLY_US 100000
 #define HV_S2R_SMC_POLL_US  100
-#define HV_S2R_SMC_OWED     4 /* answers to syslog/ioreport the inbox has not taken yet */
+#define HV_S2R_SMC_OWED     4 /* answers to syslog, ioreport, oslog the inbox has not taken yet */
 /* slpw + pmVC + slpa + the idle notice, each to its full wait, and the gaps. */
 #define HV_S2R_SMC_STOP_MAX_US                                                                     \
     (HV_S2R_SMC_WARN_US + HV_S2R_SMC_ARM_US + HV_S2R_SMC_IDLE_US + 4 * HV_S2R_SMC_REPLY_US)

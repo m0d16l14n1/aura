@@ -143,7 +143,8 @@ static bool m_send(void *c, uint64_t m, uint32_t ep)
             return true;
         ap_state = state;
         push((uint64_t)0xb << 52 | state, 0, now_us + reply_us);
-    } else if (ep == 2 || ep == 4) {
+    } else if (ep == 2 || ep == 4 || ep == 8) {
+        assert(ep != 8 || m >> 56 == 2);
         echoes++;
         need_echo = 0;
     } else {
@@ -342,7 +343,7 @@ static void refusals(void)
     assert(sends == 0);
 }
 
-/* 4, 5: events are taken and counted, syslog and ioreport answered, the rest counted. */
+/* 4, 5: events are taken and counted, syslog, ioreport and oslog answered, the rest counted. */
 static void traffic(void)
 {
     struct hv_s2r_smc s;
@@ -355,19 +356,21 @@ static void traffic(void)
     push(0x18 | (uint64_t)0x2222 << 32, HV_S2R_SMC_ENDPOINT, t + 100000);
     push((uint64_t)5 << 52 | 3, 2, t + 150000);   /* a syslog line */
     push((uint64_t)8 << 52 | 1, 4, t + 160000);   /* ioreport */
+    push((uint64_t)2 << 56 | 0x1234, 8, t + 165000); /* oslog's write count */
+    push((uint64_t)3 << 56 | 1, 8, t + 166000);   /* another oslog message: no answer expected */
     push((uint64_t)1 << 52 | 7, 1, t + 170000);   /* crashlog: not answered here */
     push(0x00 | (uint64_t)9 << 12, HV_S2R_SMC_ENDPOINT, t + 180000); /* no such command */
     need_echo = 1;              /* the idle notice waits for the syslog answer */
     inbox_until = t + 155000;   /* which the inbox takes only some time after the line came */
     hv_s2r_smc_stop(&s, &io);
     assert(s.events == 2 && s.last_event == 0x2222);
-    assert(s.echoed == 2 && echoes == 2 && s.foreign == 2);
+    assert(s.echoed == 3 && echoes == 3 && s.foreign == 3);
     assert(s.idle_acked && s.stop_failed == HV_S2R_SMC_STEP_NONE);
 
     /* an answer with another id, while a command waits for its own: not taken for it */
     stale_next = 1;
     hv_s2r_smc_wake(&s, &io);
-    assert(s.mbse == mbse_val && s.foreign == 3 && s.wake_failed == HV_S2R_SMC_STEP_NONE);
+    assert(s.mbse == mbse_val && s.foreign == 4 && s.wake_failed == HV_S2R_SMC_STEP_NONE);
 
     /* one that waits past the syslog: the idle notice is not answered, the rest goes on */
     reset();
