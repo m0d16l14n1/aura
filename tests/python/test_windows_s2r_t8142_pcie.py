@@ -463,6 +463,28 @@ static void half_on(void)
     }
 }
 
+/* a gated domain that does not come up for the stop: only lowered, no register of the block's */
+static void gated_and_stuck(void)
+{
+    for (int d = 0; d < 8; d++) {
+        fill(0xf);
+        whole = 0;
+        *at(PS + word[d]) = AUTO | 0x0f;
+        for (int c = d; c < 8; c++) /* what depends on it is gated too */
+            if (parent[c][0] >= 0 && (!actual(parent[c][0]) ||
+                                      (parent[c][1] >= 0 && !actual(parent[c][1]))))
+                *at(PS + word[c]) = AUTO | 0x0f;
+        stuck_off = d;
+        assert(hv_s2r_t8142_pcie_ready(&io));
+        hv_s2r_t8142_pcie_down(&p, &io);
+        assert((p.raise_late & (1u << d)) && !p.fabric && !p.port_stopped && !p.unanswered);
+        assert((*at(PAD) & 0xf) == 2);
+        for (int i = 0; i < traced; i++)
+            assert(trace[i].pa == PAD || domain(trace[i].pa) >= 0);
+        all_off();
+    }
+}
+
 static void already_off(void)
 {
     fill(0);
@@ -525,6 +547,7 @@ int main(void)
     nothing_answers();
     clock_still_wanted();
     half_on();
+    gated_and_stuck();
     already_off();
     domains_in_trouble();
     pins();

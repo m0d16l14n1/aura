@@ -63,6 +63,9 @@
  *     a J815 under Linux with 12 of them on).  The words are the firmware's: they are only read
  *     here, before anything is lowered, and one that is on is a refusal like 5, as in the Linux
  *     driver's sleep_disp_fw_children_check().  Both ports are looked at, asked for or not (8).
+ * 12. The internal display's CPU word (DISP_CPU) is on.  The sleep engine waits for it with no
+ *     timeout, and the commit's own display step leaves a running one alone.  It is the guest's
+ *     display driver's and the query blocks on it, but this is the last look: a refusal like 5.
  */
 
 #ifndef HV_S2R_T8142_DISPEXT_H
@@ -97,6 +100,7 @@ struct hv_s2r_t8142_dispext {
     uint32_t adma_stuck; /* ports whose ADMA did not go off */
     uint32_t stuck;      /* ports whose CPU word did not go off (5) */
     uint32_t pipes;      /* 11: domains still on, 8 bits by port, in the table's order */
+    uint32_t disp_on;    /* 12: DISP_CPU's actual state */
     uint32_t late;       /* words that did not come back (6) */
 };
 

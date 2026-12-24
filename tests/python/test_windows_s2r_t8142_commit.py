@@ -287,6 +287,7 @@ static void fill(void)
     *at(MISC + 0x2c) = 0x11;
     *at(MISC + 0x8) = 99;
     *at(WAKE + 0xc) = 0x8001;
+    *at(WAKE) = 0x31; /* SLP_DDR, as an earlier owner left it */
     *at(SPMI + 0x400) = 0x8;
     *at(SPMI + 0x420) = 0x3000000;
     *at(SPMI + 0x600) = 0x5; /* the last alarm's event, and somebody else's */
@@ -318,6 +319,7 @@ static void down_to_commit(uint32_t seconds)
     hv_s2r_t8142_arm(&c, &io);
     hv_s2r_t8142_match(&c, &io);
     assert(pmu[0xf801] == 0x50);
+    assert(*at(WAKE) == 0x30);
     assert(!(*at(SPMI + 0x600) & 4) && (*at(SPMI + 0x600) & 1));
     assert(*at(SPMI + 0x420) == 0x2000001 && *at(A0) == 0x2000001);
     assert(*at(PS + 0x17fe0) == 0x00ffefff && *at(PS + 0x17fe8) == 0 &&

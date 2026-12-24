@@ -412,6 +412,12 @@ void hv_s2r_t8142_arm(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t8142_i
             wr(io, PS_BASE + ps_locks[i].reg, val & ~BIT32(ps_locks[i].bit));
     }
 
+    /* SLP_DDR: only for a sleep that keeps the DRAM up for something that runs on.  Linux clears
+     * it when it takes the block over, and sets it for a USB port or a coprocessor alone. */
+    val = rd(io, WAKE_BASE);
+    if (val & BIT32(0))
+        wr(io, WAKE_BASE, val & ~BIT32(0));
+
     for (unsigned int i = 0; i < HV_S2R_T8142_WAKE_WORDS; i++)
         c->wake_mask[i] = rd(io, WAKE_MASK(i));
     for (unsigned int i = 0; i < HV_S2R_T8142_WAKE_WORDS; i++)

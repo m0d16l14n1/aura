@@ -295,12 +295,19 @@ void hv_s2r_t8142_pcie_down(struct hv_s2r_t8142_pcie *p, const struct hv_s2r_t81
     p->fabric = on == BIT_ALL;
 
     if (p->fabric) {
-        /* Raise any AUTO_ENABLE-gated PCIe domains to full power before shared_off(). */
+        /*
+         * Domains gated by AUTO_ENABLE come to full power before shared_off().  With one that
+         * does not, no register of the block's is touched: its domains only go down, as in Linux.
+         */
         for (uint32_t i = 0; i < HV_S2R_T8142_PCIE_DOMAINS; i++) {
             uint32_t cur = rd(io, ps(i));
-            if (PS_ACTUAL(cur) != PS_TARGET)
-                ps_restore(io, ps(i), (cur & ~PS_AUTO_ENABLE) | PS_TARGET);
+            if (PS_ACTUAL(cur) != PS_TARGET &&
+                ps_restore(io, ps(i), (cur & ~PS_AUTO_ENABLE) | PS_TARGET))
+                p->raise_late |= BIT32(i);
         }
+        p->fabric = !p->raise_late;
+    }
+    if (p->fabric) {
         shared_off(p, io);
         last = HV_S2R_T8142_PCIE_AUS5_AON;
     } else {

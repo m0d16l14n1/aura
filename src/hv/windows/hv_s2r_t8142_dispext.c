@@ -13,6 +13,7 @@
 #define ASC_CPU_CONTROL     0x44
 #define ASC_CPU_CONTROL_RUN BIT32(4)
 #define PS_FULL             0xfU
+#define PS_DISP_CPU         0x10000
 
 /* clang-format off */
 const struct hv_s2r_t8142_window hv_s2r_t8142_dispext_windows[HV_S2R_T8142_DISPEXT_PORTS] = {
@@ -62,7 +63,8 @@ int hv_s2r_t8142_dispext_down(struct hv_s2r_t8142_dispext *d, const struct hv_s2
         for (unsigned int k = 0; k < HV_S2R_T8142_DISPEXT_PIPES; k++)
             if (PS_ACTUAL(rd(io, PS_BASE + ports[j].pipe[k])))
                 d->pipes |= BIT32(8 * j + k);
-    if (d->pipes)
+    d->disp_on = PS_ACTUAL(rd(io, PS_BASE + PS_DISP_CPU)); /* 12 */
+    if (d->pipes || d->disp_on)
         return -1;
 
     for (unsigned int j = 0; j < HV_S2R_T8142_DISPEXT_PORTS; j++) {

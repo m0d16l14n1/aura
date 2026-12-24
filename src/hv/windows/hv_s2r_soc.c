@@ -789,6 +789,25 @@ static void soc_gpu_stop(struct s2r_soc *s)
     exc_guard = saved;
 }
 
+/* 11, 12: what the steps of a sleep found, for its first ones and for one that is not whole */
+static void soc_report(const struct s2r_soc *s)
+{
+    if (soc_sleeps >= 3 && s->failure == HV_S2R_SOC_WHOLE)
+        return;
+    printf("HV: s2r: soc: down: still on 0x%x + %u, PCIe %s, raise late 0x%x, unanswered 0x%x, "
+           "still on 0x%x, alarm %d\n",
+           s->s.still_on, s->c.still_on, s->p.fabric ? "stopped" : "only lowered", s->p.raise_late,
+           s->p.unanswered, s->p.still_on, s->c.alarm_ret);
+    printf("HV: s2r: soc: up: slept %lu ticks, woken by", s->k.slept);
+    for (unsigned int i = 0; i < HV_S2R_T8142_WAKE_WORDS; i++)
+        if (s->c.woke[i])
+            printf(" %u:0x%x", i, s->c.woke[i]);
+    printf("; late: clusters 0x%x, words %u of %u, dcpext %u, others %u, PCIe 0x%x; memory lost "
+           "0x%x, RTC %d, clock %d flags 0x%x\n",
+           s->s.cluster_late, s->s.ps_late, s->s.ps_rewoken, s->x.late, s->c.late, s->p.late,
+           s->s.cfg_lost, s->c.rtc_ret, s->c.clock_ret, s->k.flags);
+}
+
 static void soc_gpu_report(const struct hv_s2r_t8142_gpu *g)
 {
     if (!g->ran)
@@ -1169,13 +1188,20 @@ static void s2r_soc_clean(struct s2r_soc *s)
     sysop("dsb sy");
 }
 
+/* 8: aura's data again, now that every step that writes to it is done.  Megabytes, so not after
+ * the clusters' words, from which the engine gives the cores about 33 ms to their last WFI. */
+static void s2r_soc_clean_data(void)
+{
+    dc_cvac_range((void *)_data_start, _bss_end - _data_start);
+    dc_cvac_range(soc_cfg, soc_cfg_words * sizeof(*soc_cfg));
+    sysop("dsb sy");
+}
+
 /* 8, 10: what the reset reads with the MMU off, right before the commit. */
 static void s2r_soc_clean_last(struct s2r_soc *s)
 {
     s->magic = S2R_SOC_MAGIC;
     s->stage = S2R_SOC_COMMITTED;
-    dc_cvac_range((void *)_data_start, _bss_end - _data_start);
-    dc_cvac_range(soc_cfg, soc_cfg_words * sizeof(*soc_cfg));
     dc_civac_range(s, sizeof(*s));
     hv_s2r_cpu_boot_clean();
     sysop("dsb sy");
@@ -1318,6 +1344,7 @@ static u64 s2r_soc_down(void *arg)
     s2r_soc_phase(HV_S2R_SOC_PHASE_IO);
     hv_s2r_t8142_pmp_down(&s->c, io);
     s2r_soc_phase(HV_S2R_SOC_PHASE_LAST);
+    s2r_soc_clean_data();
     hv_s2r_t8142_last_watchdog(&s->c, io);
     hv_s2r_t8142_memory_down(&s->s, io);
     hv_s2r_t8142_power_down(&s->s, io);
@@ -1377,7 +1404,14 @@ static void s2r_soc_up(void *arg)
      * freeze's word, which comes after the shift below (hv_s2r_cpu.h, 12 and 14). */
     hv_s2r_cpu_start(s->others);
     s2r_soc_phase(HV_S2R_SOC_PHASE_START);
-    /* 18: under the watchdog; what it leaves is the guest's to finish, not a failure */
+    hv_s2r_t8142_pcie_up(&s->p, io);
+    s2r_soc_phase(HV_S2R_SOC_PHASE_PCIE_UP);
+    soc_pins_restore(s); /* right before ANS wake, matching Linux sleep.c */
+    soc_ans_woke(s);     /* 22 */
+    if (s->p.fabric && !s->p.late)
+        a.fabric_ret = hv_windows_n1_after_sleep();
+    /* 18: after the radio's block and the pins, as in Linux; under the watchdog.  What it leaves
+     * is the guest's to finish, not a failure. */
     hv_s2r_smc_wake(&s->smc, &soc_smc_io);
     u64 word = hv_s2r_smc_word(&s->smc, (u32)soc_generation);
     if (word & HV_S2R_SMC_WORD_OWED)
@@ -1388,12 +1422,6 @@ static void s2r_soc_up(void *arg)
         &soc_wake_last,
         hv_s2r_smc_wake_word(&soc_wake_bits, s->smc.mbsw_valid, s->smc.mbsw, (u32)soc_generation),
         __ATOMIC_RELEASE);
-    hv_s2r_t8142_pcie_up(&s->p, io);
-    s2r_soc_phase(HV_S2R_SOC_PHASE_PCIE_UP);
-    soc_pins_restore(s); /* right before ANS wake, matching Linux sleep.c */
-    soc_ans_woke(s); /* 22 */
-    if (s->p.fabric && !s->p.late)
-        a.fabric_ret = hv_windows_n1_after_sleep();
     s2r_soc_phase(HV_S2R_SOC_PHASE_SSD_UP);
     /* 20: under the watchdog, as the Linux driver's devices come after the SoC's own steps */
     a.mtp_lost = !hv_windows_mtp_soc_woke();
@@ -1496,7 +1524,14 @@ int hv_s2r_soc_try(unsigned long long others, int proven)
 
     hv_windows_s2r_phase(HV_S2R_STEP_SOC, HV_S2R_SOC_PHASE_CHECK);
 
-    bool sleep_was_prepared = hv_sleep_pre_s2r();
+    bool slc_off, sleep_was_prepared = hv_sleep_pre_s2r(&slc_off);
+
+    if (!slc_off) { /* 8 */
+        hv_sleep_post_s2r(sleep_was_prepared);
+        printf("HV: s2r: soc: no sleep: the SLC did not go off\n");
+        return soc_not(HV_S2R_SOC_REFUSED, st.now);
+    }
+
     enum hv_s2r_cpu_boot br =
         hv_s2r_cpu_boot_cycle(s2r_soc_down, s2r_soc_early, s2r_soc_up, soc);
     hv_sleep_post_s2r(sleep_was_prepared);
@@ -1509,14 +1544,15 @@ int hv_s2r_soc_try(unsigned long long others, int proven)
                 soc_detail_pipes = soc->x.pipes;
                 soc_detail_stuck = soc->x.stuck;
                 printf("HV: s2r: soc: dcpext not down (ports 0x%x, CPU words on 0x%x, pipes on "
-                       "0x%x)\n",
-                       soc_dispext_ports, soc->x.stuck, soc->x.pipes);
+                       "0x%x), DISP_CPU 0x%x\n",
+                       soc_dispext_ports, soc->x.stuck, soc->x.pipes, soc->x.disp_on);
             }
             soc_fail(soc->failure); /* 21, 27: nothing slept, but no other sleep may be tried */
             return soc_not(soc->refused, st.now);
         case HV_S2R_CPU_BOOT_WHOLE:
             break;
     }
+    soc_report(soc);
     soc_gpu_report(&soc->g); /* 25 */
     soc_verdict = HV_S2R_SOC_OK;
     soc_tries[HV_S2R_SOC_OK]++;

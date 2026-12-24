@@ -60,6 +60,10 @@ void hv_s2r_t8142_gpu_stop(struct hv_s2r_t8142_gpu *g, const struct hv_s2r_t8142
         g->role[i].stop_error = HV_S2R_ANS_STOP_NOT_CHECKED;
 
     g->entry = rd(io, HV_S2R_T8142_GPU_PS);
+    if (!(g->entry & (PS_AUTO_ENABLE | PS_TARGET | PS_ACTUAL_MASK))) { /* 15 */
+        g->lowered = g->entry;
+        return;
+    }
     g->raise_late = gpu_raise(io, g->entry) != 0;
     if (!g->raise_late) { /* 2 */
         /* 5, 6: both idle before either stops */

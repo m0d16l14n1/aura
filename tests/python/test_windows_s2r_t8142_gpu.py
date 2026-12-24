@@ -340,6 +340,21 @@ static void stays_on(void)
 }
 
 /* a second sleep whose driver never came back in between (5) */
+/* 15: the driver took its power already: the word is not written at all */
+static void already_off(void)
+{
+    fresh();
+    ps = 0x0f000300;
+    stop();
+    assert(g.ran && !g.stopped && !g.raise_late && !g.lower_late && !ps_n && !now);
+    assert(!role[0].touched && !role[1].touched && g.entry == 0x0f000300 && g.lowered == g.entry);
+
+    fresh();
+    ps = AUTO | 0x0f; /* gated by the hardware, still wanted: raised and stopped as ever */
+    stop();
+    assert(ps_n && g.stopped == 3);
+}
+
 static void twice(void)
 {
     fresh();
@@ -364,6 +379,7 @@ int main(void)
     no_answer();
     notifications();
     stays_on();
+    already_off();
     twice();
     puts("ok");
     return 0;

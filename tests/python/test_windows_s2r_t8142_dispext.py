@@ -323,6 +323,20 @@ static void pipes_on(void)
             assert(!writes_to(PS + pipe[j][k], 0));
 }
 
+/* 12: the internal display's CPU word on refuses the same way */
+static void internal_on(void)
+{
+    for (uint32_t want = 0; want < 4; want++) {
+        fresh();
+        *at(PS + 0x10000) = AUTO | 0x4f;
+        assert(hv_s2r_t8142_dispext_down(&d, &io, want) == -1);
+        assert(d.disp_on == 4 && !d.pipes && !d.stuck && !d.lowered);
+        hv_s2r_t8142_dispext_back(&d, &io);
+        for (unsigned int i = 0; i < log_n; i++)
+            assert(!log_[i].w);
+    }
+}
+
 /* 8: a port left out is only read, and only the firmware's own domains (11) */
 static void missing_port(void)
 {
@@ -340,7 +354,7 @@ static void missing_port(void)
     fresh();
     assert(hv_s2r_t8142_dispext_down(&d, &io, 0) == 0 && !d.lowered);
     hv_s2r_t8142_dispext_back(&d, &io);
-    assert(log_n == 2 * HV_S2R_T8142_DISPEXT_PIPES);
+    assert(log_n == 2 * HV_S2R_T8142_DISPEXT_PIPES + 1); /* and DISP_CPU (12) */
     for (unsigned int i = 0; i < log_n; i++)
         assert(!log_[i].w);
 }
@@ -413,6 +427,7 @@ int main(void)
     idle_ports();
     stuck_cpu();
     pipes_on();
+    internal_on();
     missing_port();
     write_disable();
     the_way_back();

@@ -85,6 +85,7 @@ struct hv_s2r_t8142_pcie {
     uint32_t unanswered;   /* waits that ran out */
     uint32_t still_on;     /* domains that did not go off */
     uint32_t late;         /* domains that did not come back */
+    uint32_t raise_late;   /* domains that did not come to full power for the stop */
 };
 
 /*

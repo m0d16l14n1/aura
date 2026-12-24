@@ -277,7 +277,7 @@ def test_down_in_the_commit_modules_order():
         "soc_pins_save(", "hv_s2r_t8142_arm(", "hv_s2r_t8142_match(",
         "hv_s2r_smc_stop(", "hv_s2r_cpu_off(s->others)", "hv_s2r_t8142_extra_down(",
         "hv_s2r_t8142_usb_down(", "hv_s2r_t8142_pcie_down(", "hv_s2r_t8142_pmp_down(",
-        "hv_s2r_t8142_last_watchdog(", "hv_s2r_t8142_memory_down(",
+        "s2r_soc_clean_data(", "hv_s2r_t8142_last_watchdog(", "hv_s2r_t8142_memory_down(",
         "hv_s2r_t8142_power_down(", "s2r_soc_clean_last(", "hv_s2r_t8142_go(",
         "hv_s2r_t8142_alarm(", "C1_6_POWER_DOWN", "SYS_IMP_APL_PMCR0", "SYS_IMP_APL_UPMCR0",
         "DEEP_SLEEP_ENABLE", "cpu_wfi_stateless()", "hv_s2r_aic_take(",
@@ -289,6 +289,8 @@ def test_down_in_the_commit_modules_order():
     # the reset reads the context with the MMU off: cleaned once its magic is set
     last = body(soc, "static void s2r_soc_clean_last(struct s2r_soc *s)")
     in_order(last, ["S2R_SOC_MAGIC", "dc_civac_range(", "hv_s2r_cpu_boot_clean("])
+    # and no megabytes of it: the engine's time for the cores' last WFI runs by then
+    assert "_data_start" not in last and "soc_cfg" not in last
     # after the commit there is no way out of the last wait
     after_go = down[down.index("hv_s2r_t8142_go("):]
     assert "return" not in after_go
@@ -372,6 +374,20 @@ def test_radio_must_be_quiet(tmp_path):
     assert "v == HV_S2R_SOC_RADIO" in body(soc, "static bool soc_backs_off(")
 
 
+def test_slc_off_for_all_of_it():
+    """8: it loses its power, and nothing but aura can set it up again after."""
+    tried = body(no_comments((WIN / "hv_s2r_soc.c").read_text()), "int hv_s2r_soc_try(")
+    in_order(tried, ["hv_sleep_pre_s2r(&slc_off)", "if (!slc_off)", "hv_sleep_post_s2r(",
+                     "return soc_not(HV_S2R_SOC_REFUSED", "hv_s2r_cpu_boot_cycle(",
+                     "hv_sleep_post_s2r("])
+    sleep = no_comments((WIN / "hv_sleep.c").read_text())
+    pre = body(sleep, "bool hv_sleep_pre_s2r(bool *slc_off)")
+    in_order(pre, ["hv_sleep_resume_from(true)", "hv_sleep_slc_ways_off_locked("])
+    assert "ways_on" not in pre and "hv_sleep_resume()" not in pre
+    in_order(body(sleep, "void hv_sleep_post_s2r(bool was_prepared)"),
+             ["hv_sleep_slc_ways_on_locked(", "hv_sleep_prepare()"])
+
+
 def test_wake_sets_the_watchdog_first():
     """10: before anything that could hang, and before the context is trusted."""
     soc = no_comments((WIN / "hv_s2r_soc.c").read_text())
@@ -387,9 +403,9 @@ def test_up_in_order_and_time_fixed_before_any_core_runs():
     up = body(soc, "static void s2r_soc_up(void *arg)")
     in_order(up, [
         "hv_s2r_aic_restore(", "hv_s2r_t8142_up(", "hv_s2r_t8142_woke(",
-        "hv_s2r_t8142_restore_early(", "hv_s2r_cpu_start(s->others)", "hv_s2r_smc_wake(",
-        "hv_s2r_smc_word(", "hv_s2r_t8142_pcie_up(",
-        "hv_windows_n1_after_sleep(", "hv_windows_mtp_soc_woke(", "hv_sep_soc_woke(",
+        "hv_s2r_t8142_restore_early(", "hv_s2r_cpu_start(s->others)", "hv_s2r_t8142_pcie_up(",
+        "soc_pins_restore(", "hv_windows_n1_after_sleep(", "hv_s2r_smc_wake(",
+        "hv_s2r_smc_word(", "hv_windows_mtp_soc_woke(", "hv_sep_soc_woke(",
         "hv_s2r_t8142_finish(", "hv_s2r_clock_judge(",
         "hv_s2r_cpu_shift_saved(", "hv_add_time(", "timer_windows_offset",
     ])

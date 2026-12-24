@@ -41,8 +41,11 @@
  *     expected.  Each refuses before anything is lowered (or, for the AIC, with finish() undoing
  *     what prepare() did), and the sleep is not tried again for HV_S2R_SOC_BACKOFF_S.
  *  8. The caches are lost in the sleep.  aura's image and every object the way back reads are
- *     cleaned to memory before the first step, and the stack and the context again right before
- *     the commit; the rest is the hardware's to write back, as in Linux.
+ *     cleaned to memory before the first step, its data again once the blocks are down, and the
+ *     stack and the context right before the commit; the rest is the hardware's to write back, as
+ *     in Linux.  The SLC behind them all is off for the whole of it (hv_sleep_pre_s2r()): written
+ *     back with its power still on, and set up again after the wake, which only aura can do.  One
+ *     that does not go off refuses (HV_S2R_SOC_REFUSED), before the first step.
  *
  *  The commit and the reset
  *
@@ -97,7 +100,8 @@
  *     (HV_S2R_SOC_SMC_BUSY), both before anything is armed.  The warning goes out after every
  *     refusal and after the PMP, before the last watchdog, as the Linux driver's T8142 last stop
  *     does; the PMU's alarm counts from prepare()'s clock read, so its 0.6 s at most do not make
- *     the wake late.  The wake half runs right after woke(), under the watchdog, and op 7's
+ *     the wake late.  The wake half runs under the watchdog, once the PCIe block and the pins are
+ *     back: told that the AP is up, the SMC can wake the radio before its port is set up.  Op 7's
  *     answer then tells the guest what it left (a late answer, waka or pmVC not sent): that is
  *     the guest's to finish on its session, and not a failure of the sleep.
  * 19. The SoC sleeps again before the guest finished the last wake's SMC steps.  aura keeps the

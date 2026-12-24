@@ -49,6 +49,9 @@
  * 14. The GPU is not where this file has it (another machine's ADT, a word that is not the one the
  *     query reads): the caller never calls this, and the query keeps blocking on the GPU
  *     (hv_soc_sleep.h 15).
+ * 15. The guest's driver has already powered the GPU off: the word asks for nothing and reads
+ *     nothing.  There is no firmware to stop, and a raise would only start the domain to take it
+ *     down again, so the word is left alone.
  */
 
 #ifndef HV_S2R_T8142_GPU_H
