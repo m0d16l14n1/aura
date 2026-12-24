@@ -79,6 +79,18 @@ void winmu_log_guest_entered(void)
     guest_entered = true;
 }
 
+u64 winmu_log_read(u64 *at, void *buf, size_t len)
+{
+    u64 end = __atomic_load_n(&host_wp, __ATOMIC_RELAXED);
+    char *out = buf;
+
+    if (end > WINMU_HOST_RING && *at < end - WINMU_HOST_RING)
+        *at = end - WINMU_HOST_RING;
+    for (size_t i = 0; i < len; i++)
+        out[i] = *at + i < end ? host_ring[(*at + i) % WINMU_HOST_RING] : 0;
+    return end;
+}
+
 static size_t ring_copy(char *dst, const char *ring, size_t ring_size, u64 wp)
 {
     size_t n = wp < ring_size ? (size_t)wp : ring_size;
@@ -173,6 +185,14 @@ void winmu_log_arm(const char *esp_uuid)
 
 void winmu_log_guest_entered(void)
 {
+}
+
+u64 winmu_log_read(u64 *at, void *buf, size_t len)
+{
+    UNUSED(at);
+    UNUSED(buf);
+    UNUSED(len);
+    return 0;
 }
 
 int winmu_log_save(const char *why)

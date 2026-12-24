@@ -6,6 +6,7 @@
 #include "hv_s2r_soc.h"
 #include "hv_sleep.h"
 #include "hv_soc_sleep.h"
+#include "winmu_log.h"
 
 #ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
 static bool t8142_sysreg_assist_logged;
@@ -1353,6 +1354,12 @@ bool hv_handle_aura_call(struct exc_info *ctx) {
             ctx->regs[0] = a.reasons;
             ctx->regs[1] = a.coprocs;
             ctx->regs[2] = a.vcpus;
+        } else if (ctx->regs[1] == HV_STANDBY_CTL_LOG && hv_windows_trial_running()) {
+            u64 at = ctx->regs[2];
+            u64 end = winmu_log_read(&at, &ctx->regs[2], HV_STANDBY_CTL_LOG_WORDS * sizeof(u64));
+
+            ctx->regs[0] = BIT(63) | end;
+            ctx->regs[1] = at;
         }
         return true;
     }

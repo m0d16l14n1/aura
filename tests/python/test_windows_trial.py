@@ -260,3 +260,62 @@ def test_a_parked_cpu_watches_until_the_guest_starts_it():
     second = body('hv_start_secondary')
     assert second.index('hv_windows_trial_watcher_end(cpu)') < second.index('smp_wait_timed(cpu') < \
         second.index('watcher ? 0 : mmu_init_secondary(cpu)')
+
+
+def test_the_guest_reads_auras_log_in_a_trial_only(tmp_path):
+    calls = (REPO / 'src/hv/windows/hv_exc_sysreg.c').read_text()
+    assert calls.count('winmu_log_read(') == 1
+    assert 'ctx->regs[1] == HV_STANDBY_CTL_LOG && hv_windows_trial_running()' in calls
+
+    log = (REPO / 'src/hv/windows/winmu_log.c').read_text()
+    read = log[log.index('u64 winmu_log_read('):]
+    source = r"""
+#include <assert.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+typedef uint64_t u64;
+#define WINMU_HOST_RING 100
+static char host_ring[WINMU_HOST_RING];
+static u64 host_wp;
+""" + read[:read.index('\n}\n') + 3] + r"""
+static void put(u64 n)
+{
+    while (n--)
+        host_ring[host_wp % WINMU_HOST_RING] = (char)(1 + host_wp % 97), host_wp++;
+}
+/* as the test driver reads it: in pieces, from the first byte on */
+static void all(u64 oldest)
+{
+    char got[64];
+    u64 at = 0, seen = 0;
+    for (;;) {
+        u64 end = winmu_log_read(&at, got, sizeof(got));
+        assert(end == host_wp);
+        if (!seen)
+            assert(at == oldest);
+        for (size_t i = 0; i < sizeof(got); i++)
+            assert(got[i] == (at + i < end ? (char)(1 + (at + i) % 97) : 0));
+        seen++;
+        at += sizeof(got);
+        if (at >= end)
+            break;
+    }
+}
+int main(void)
+{
+    put(10), all(0);
+    put(90), all(0);
+    put(1), all(1);
+    put(1000), all(1001);
+    u64 at = ~0ull - 200; /* beyond the end: nothing, and no other memory */
+    char got[8];
+    assert(winmu_log_read(&at, got, sizeof(got)) == host_wp && !memcmp(got, "\0\0\0\0\0\0\0", 8));
+    return 0;
+}
+"""
+    binary = tmp_path / 'log'
+    subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-Wno-sign-compare',
+                    '-fsanitize=address,undefined', '-x', 'c', '-', '-o', str(binary)],
+                   input=source, text=True, check=True)
+    subprocess.run([str(binary)], check=True)

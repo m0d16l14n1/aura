@@ -20,6 +20,9 @@ void winmu_log_guest_putc(u8 c);
 void winmu_log_arm(const char *esp_uuid);
 /* The guest is about to run: from here on nothing is written to the disk. */
 void winmu_log_guest_entered(void);
+/* @len bytes of the host ring from *at on, zeros past the end; *at moves up to the oldest byte that
+ * is still there.  Returns how many were written so far. */
+u64 winmu_log_read(u64 *at, void *buf, size_t len);
 /* Write the log to the ESP if this boot may (armed, guest never entered). 0 when written. */
 int winmu_log_save(const char *why);
 /*

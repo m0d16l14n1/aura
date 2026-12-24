@@ -382,6 +382,13 @@ u64 hv_standby_ctl(u64 op);
  * woke the Mac reaches the guest only here: aura takes the SMC's events of a sleep.
  */
 #define HV_STANDBY_CTL_SOC_WAKE_RECORD 12ULL
+/*
+ * LOG: aura's own console in a trial (hv_trial.h), whose end is on no disk.  x2: the first byte
+ * wanted.  x0: how many bytes there were so far, with bit 63 set; 0 outside of a trial.  x1: where
+ * the text in x2..x9 begins, later than asked for if that part is overwritten by now.
+ */
+#define HV_STANDBY_CTL_LOG       13ULL
+#define HV_STANDBY_CTL_LOG_WORDS 8
 
 /* Vendor HVC for guest deep-retention idle (WFI_MODE=3 with full GPR+SIMD save/restore). */
 #define HV_DEEP_WFI_MAGIC           0x4155524144574649ULL /* "AURADWFI" */
