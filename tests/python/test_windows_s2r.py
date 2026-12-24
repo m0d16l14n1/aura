@@ -546,7 +546,11 @@ def test_freeze_order():
 
     attempt = body(src, "static void s2r_freeze_try(")
     assert attempt.count("s2r_freeze(others);") == 1
-    in_order(attempt, ["hv_s2r_freeze_decide(", "HV_S2R_FREEZE_OK", "return;",
+    # a core of a guest that is not quite idle is waited for, but no interrupt of the boot core's
+    in_order(body(src, "static u64 s2r_freeze_gather("),
+             ["others & ~idle", "mrs(ISR_EL1)", ">= until", "return idle;"])
+    in_order(attempt, ["s2r_freeze_gather(others)", "now = hv_host_counter()",
+                       "hv_s2r_freeze_decide(", "HV_S2R_FREEZE_OK", "return;",
                        "!step && s2r_boot && s2r_freeze_ok && !hv_s2r_soc_due(others)", "return;",
                        "s2r_freeze(others);"])
     # outside of the test (step 0) each core has come back on its own first

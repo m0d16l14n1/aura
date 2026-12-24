@@ -22,6 +22,7 @@
 #define S2R_CPU_WAKE_STACK SZ_16K
 
 #define S2R_CPU_ANSWER_US 10000
+#define S2R_CPU_GATHER_US 2000
 #define S2R_CPU_HELD_US   10000
 #define S2R_CPU_BACK_US   100000
 #define S2R_CPU_DOWN_US   10000
@@ -88,6 +89,7 @@ static u64 s2r_freeze_others;
 static bool s2r_freeze_ok;
 static u32 s2r_freezes, s2r_freeze_undone;
 static u32 s2r_freeze_not[HV_S2R_FREEZE_VERDICTS];
+static u32 s2r_freeze_awake[MAX_CPUS]; /* how often each of them was why */
 
 /* Not per epoch: for the marks of the attempts and the tick's record (hv_s2r_test.h). */
 static u32 s2r_attempts, s2r_all_undone, s2r_all_freezes;
@@ -911,15 +913,35 @@ static void s2r_freeze(u64 cores)
            cores, (at - start) / mhz, (end - told) / mhz);
 }
 
+/*
+ * A guest that is not quite idle has a core up here and there for some microseconds, and the one
+ * that wakes the boot core is often still up when that waits again.  So the boot core, which has
+ * nothing else to do, gives them a moment to come together.
+ */
+static u64 s2r_freeze_gather(u64 others)
+{
+    u64 until = hv_host_counter() + mrs(CNTFRQ_EL0) / 1000000 * S2R_CPU_GATHER_US;
+
+    for (;;) {
+        u64 idle = __atomic_load_n(&hv_cpus_idle_el2, __ATOMIC_ACQUIRE);
+
+        if (!(others & ~idle) || mrs(ISR_EL1) || hv_host_counter() >= until)
+            return idle;
+        sysop("yield");
+    }
+}
+
 /* step: the test's, or HV_S2R_TEST_NONE in a standby of the guest's. */
-static void s2r_freeze_try(enum hv_s2r_test_step step, u64 proven, u64 now)
+static void s2r_freeze_try(enum hv_s2r_test_step step, u64 proven)
 {
     u64 others = s2r_freeze_others;
+    u64 idle = s2r_freeze_gather(others);
+    u64 now = hv_host_counter();
     struct hv_s2r_freeze_state s = {
         .others = others,
         .proven = step ? proven : proven & s2r_cpu_seen, /* the test has its own order */
         .in_guest = __atomic_load_n(&hv_cpus_in_guest, __ATOMIC_ACQUIRE),
-        .idle = __atomic_load_n(&hv_cpus_idle_el2, __ATOMIC_ACQUIRE),
+        .idle = idle,
         .deadline = hv_soc_sleep_nearest_deadline(others | BIT(boot_cpu_idx)),
         .now = now,
         .freq = mrs(CNTFRQ_EL0),
@@ -934,6 +956,9 @@ static void s2r_freeze_try(enum hv_s2r_test_step step, u64 proven, u64 now)
     if (verdict != HV_S2R_FREEZE_OK) {
         s2r_freeze_not[verdict]++;
         s2r_all_not[verdict]++;
+        for (int i = 0; i < MAX_CPUS && verdict == HV_S2R_FREEZE_AWAKE; i++)
+            if (others & ~idle & BIT(i))
+                s2r_freeze_awake[i]++;
         s2r_cpu_due = now + s.freq / 100; /* the moment may come soon */
         return;
     }
@@ -973,7 +998,7 @@ void hv_s2r_cpu_idle(int standby, unsigned long long proven)
 
     if (step ? step == HV_S2R_TEST_WHOLE
              : s2r_freeze_others && !(s2r_freeze_others & ~s2r_cpu_seen)) {
-        s2r_freeze_try(step, proven, now);
+        s2r_freeze_try(step, proven);
         return;
     }
 
@@ -1010,8 +1035,16 @@ void hv_s2r_cpu_epoch_end(struct hv_s2r_report *r)
                s2r_freezes, s2r_freeze_undone, s2r_freeze_not[HV_S2R_FREEZE_NOT_PROVEN],
                s2r_freeze_not[HV_S2R_FREEZE_NOT_GUEST], s2r_freeze_not[HV_S2R_FREEZE_AWAKE],
                s2r_freeze_not[HV_S2R_FREEZE_TIMER], s2r_freeze_not[HV_S2R_FREEZE_PENDING]);
+    if (s2r_freeze_not[HV_S2R_FREEZE_AWAKE]) {
+        printf("HV: s2r: epoch cores awake:");
+        for (int i = 0; i < MAX_CPUS; i++)
+            if (s2r_freeze_awake[i])
+                printf(" cpu%d %u", i, s2r_freeze_awake[i]);
+        printf("\n");
+    }
     s2r_cpu_ok = s2r_cpu_unanswered = s2r_cpu_refused = 0;
     s2r_cpu_ok_mask = s2r_cpu_not_mask = 0;
     s2r_freezes = s2r_freeze_undone = 0;
     memset(s2r_freeze_not, 0, sizeof(s2r_freeze_not));
+    memset(s2r_freeze_awake, 0, sizeof(s2r_freeze_awake));
 }

@@ -4102,7 +4102,13 @@ void hv_tick(struct exc_info *ctx)
     hv_tick_stage(HV_FATAL_STAGE_REPORT);
     /* Same budget rationale as the slice above: bounded work on an exit that
      * was happening anyway. One tile row is 40 tiles of 64x64 on this panel. */
-    hv_fb_report();
+    /* In a standby epoch once in ten ticks: the lines keep the lock, and the log is a ring. */
+    static u32 standby_ticks;
+    bool report =
+        !__atomic_load_n(&hv_standby_active, __ATOMIC_RELAXED) || ++standby_ticks % 10 == 0;
+
+    if (report)
+        hv_fb_report();
     /* G5b: once a minute of guest run, on the tick owner only (this function). */
     hv_status_tick();
 #ifdef ENABLE_GUEST_PC_SAMPLER
@@ -4128,8 +4134,10 @@ void hv_tick(struct exc_info *ctx)
     hv_scan_t8142_guest_modules();
     hv_tick_stage(HV_FATAL_STAGE_PROCESS);
     hv_report_t8142_process(ctx);
-    hv_report_t8142_gic_activity();
-    hv_report_t8142_el2_acct();
+    if (report) {
+        hv_report_t8142_gic_activity();
+        hv_report_t8142_el2_acct();
+    }
     hv_nv2_report();
     /* Bounded, non-allocating mailbox fallback for a guest that never idles.
      * The primary servicer runs in the unlocked WFI path. */
