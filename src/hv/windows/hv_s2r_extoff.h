@@ -6,17 +6,18 @@
  * The boot loader starts both, for a display on a port, and leaves them running and idle.  Their
  * firmware then keeps its own power domains on (blend, timing, compression: the "pipes"), and a
  * sleep of the SoC is refused over them (hv_s2r_t8142_dispext.h, 11).  Only the firmware may
- * take them down, and only when its driver powers it down.  Linux's driver does that for a port
- * with no cable a few seconds after it started; Windows' driver maps nothing for such a port, so
- * there nobody does.  aura does it here, while it still owns the machine.
+ * take them down, and it does so at the end of its display service's start (endpoint 0x37),
+ * finding no display.  Linux's driver starts that service for every port; Windows' driver maps
+ * nothing for a port with no cable, so there nobody does.  aura does it here, while it still owns
+ * the machine, and stops the firmware as Linux's driver stops an unused port's.
  *
- * Which part of the power-down lowers the pipes the first time is not known, and a firmware that
- * went idle does not start again before its power was cycled, so a port has one session, and the
- * line says for each port what is in it:
+ * The line says for each port whether to (1) or to leave it as it is (0).  A firmware that went
+ * idle does not start again before its power was cycled, so a port has one session:
  *
- *     0   the port is left as it is
- *     1   the RTKit handshake; the AP and the IOP idle; the CPU stopped
- *     2   as 1, with the AP's link released through the display service (endpoint 0x37) first
+ *     start     the RTKit handshake
+ *     service   the display service's start, with the calls it makes to the AP answered
+ *     release   the AP's link released through it
+ *     idle      the AP and the IOP idle; the CPU stopped
  *
  * The pipes are looked at after each step.  With them still on at the end, the port's own power
  * words are lowered and given back once (a second at most), as Linux lowers them after every stop.
@@ -28,9 +29,9 @@
  *     so the sleeps stay refused, as without this.
  *  2. The port cannot be used from here at all (no stream, a table that does not take aura's
  *     pages).  Nothing is sent, and the port is left as it is.
- *  3. The release is not there (no such endpoint, a firmware version whose call is not known) or
- *     is not answered.  The firmware still answers: go on to the idle.  Linux sends the release
- *     only in a session that has a display client; without one its effect is not known.
+ *  3. The display service is not there (no such endpoint, a firmware version whose calls are not
+ *     known: one it does not know crashes it) or does not answer.  The firmware itself still
+ *     does: go on to the idle, and send the service nothing more.
  *  4. The firmware does not acknowledge the idle.  Its CPU is not stopped under it; as 1.  With
  *     the idle acknowledged and the CPU not seen to stop, it is stopped as if it had been.
  *  5. The boot hangs in here (a bus stall or an SError: nothing in this file can take one back).
@@ -49,11 +50,19 @@
  *     not known.  Another reason for a line of its own.
  * 10. The firmware stops, and its pipes stay on, also over the cycle: the port is reported so
  *     and the sleeps stay refused.  The pipes' own words are never written.
- * 11. The firmware calls the AP (it does after the release) and waits for the answer: it takes
- *     no idle then.  Each call is answered, and the mailbox is served until it has been quiet
- *     for a while before the idle, and while the pipes are waited for.
+ * 11. The firmware calls the AP and waits for the answer: it takes no idle then.  Each call is
+ *     answered, and the mailbox is served until it has been quiet for a while before the idle,
+ *     and while the pipes are waited for.
  * 12. The firmware does not see aura's caches: what it reads is cleaned to memory before it is
  *     told, and what it wrote is read from memory.
+ * 13. The service's start is a conversation of some 190 calls.  Some are answered only after
+ *     calls made back to the firmware, which has it call again before it answers those.  A wrong
+ *     answer can stop it for good, crash it, or have it use what it was told.  The answers are
+ *     those Linux's driver gives this firmware; a call Linux would hand memory or registers for
+ *     is told there are none; the calls inside of each other are bounded; and so is the time for
+ *     the whole of it.
+ * 14. The firmware is told a register to ask for memory bandwidth in, and may write to it.  It is
+ *     the port's own, from the ADT.  Without one the service is not started.
  */
 
 #ifndef HV_S2R_EXTOFF_H
@@ -67,18 +76,12 @@
 #define HV_S2R_EXTOFF_PORTS     2
 #define HV_S2R_EXTOFF_SETTLE_US 20000 /* for the pipes to go off after a step */
 
-enum hv_s2r_extoff_how {
-    HV_S2R_EXTOFF_LEAVE,
-    HV_S2R_EXTOFF_PLAIN,
-    HV_S2R_EXTOFF_RELEASED,
-    HV_S2R_EXTOFF_HOWS,
-};
-
 enum hv_s2r_extoff_step {
-    HV_S2R_EXTOFF_START,   /* the handshake */
-    HV_S2R_EXTOFF_RELEASE, /* endpoint 0x37 */
-    HV_S2R_EXTOFF_IDLE,    /* idle, then the CPU stopped */
-    HV_S2R_EXTOFF_CYCLE,   /* the port's power words down and back */
+    HV_S2R_EXTOFF_START, /* the handshake */
+    HV_S2R_EXTOFF_SERVICE,
+    HV_S2R_EXTOFF_RELEASE,
+    HV_S2R_EXTOFF_IDLE,  /* idle, then the CPU stopped */
+    HV_S2R_EXTOFF_CYCLE, /* the port's power words down and back */
     HV_S2R_EXTOFF_STEPS,
 };
 
@@ -114,12 +117,12 @@ struct hv_s2r_extoff_result {
     enum hv_s2r_extoff_step off_after[HV_S2R_EXTOFF_PORTS];
 };
 
-/* The line's value: one digit a port, an enum hv_s2r_extoff_how.  False, all LEAVE, for others. */
-bool hv_s2r_extoff_parse(const char *val, uint8_t how[HV_S2R_EXTOFF_PORTS]);
+/* The line's value: a 0 or a 1 for each port.  False, and none to stop, for anything else. */
+bool hv_s2r_extoff_parse(const char *val, bool stop[HV_S2R_EXTOFF_PORTS]);
 
-/* The ports, one after the other, each as @how says. */
+/* The ports to @stop, one after the other. */
 void hv_s2r_extoff_run(struct hv_s2r_extoff_result *r, const struct hv_s2r_extoff_ops *ops,
-                       const uint8_t how[HV_S2R_EXTOFF_PORTS]);
+                       const bool stop[HV_S2R_EXTOFF_PORTS]);
 
 /* The platform's part (hv_s2r_extoff_t8142.c): payload.c's line, and its place in the boot. */
 void hv_s2r_extoff_set(const char *val);

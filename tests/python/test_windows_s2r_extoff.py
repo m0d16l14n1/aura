@@ -6,7 +6,9 @@ The order first: behind the ops is a firmware that goes away at a chosen step, d
 chosen step, and takes its power domains down at a chosen one, and every pair of such firmwares
 is run.  Then the platform's part, with a display firmware behind its mailbox that sees memory
 only as far as the caches were cleaned, calls the AP back, and takes no idle before every call
-is answered.  The cases follow the header's list of failures.  Nothing here touches hardware.
+is answered.  Its calls, their sizes and the answers it wants are those recorded between Linux's
+driver and this Mac's firmware.  The cases follow the header's list of failures.  Nothing here
+touches hardware.
 """
 
 from pathlib import Path
@@ -26,6 +28,7 @@ ORDER = r"""
 #include "hv_s2r_extoff.h"
 
 #define START HV_S2R_EXTOFF_START
+#define SERV  HV_S2R_EXTOFF_SERVICE
 #define REL   HV_S2R_EXTOFF_RELEASE
 #define IDLE  HV_S2R_EXTOFF_IDLE
 #define CYCLE HV_S2R_EXTOFF_CYCLE
@@ -94,12 +97,12 @@ static const struct hv_s2r_extoff_ops ops = {NULL, running, pipes, step, note};
 /* gone at a step or never; steps it lacks; what takes the pipes down, and after which other */
 static int kinds(struct fw *out)
 {
-    static const int off[][2] = {{STEPS, 0}, {START, 0}, {REL, 0}, {IDLE, 0}, {IDLE, REL}, {CYCLE, 0}};
-    static const int missing[] = {0, 1 << START, 1 << REL, 1 << CYCLE};
+    static const int off[][2] = {{STEPS, 0}, {START, 0}, {SERV, 0}, {REL, 0}, {IDLE, 0}, {IDLE, SERV}, {CYCLE, 0}};
+    static const int missing[] = {0, 1 << START, 1 << SERV | 1 << REL, 1 << REL, 1 << CYCLE};
     int n = 0;
 
     for (int gone = START; gone <= STEPS; gone++)
-        for (int m = 0; m < 4; m++)
+        for (int m = 0; m < 5; m++)
             for (unsigned int i = 0; i < sizeof(off) / sizeof(off[0]); i++)
                 out[n++] = (struct fw){.runs = 1,
                                        .gone_at = gone,
@@ -113,20 +116,19 @@ static int kinds(struct fw *out)
     return n;
 }
 
-static void check(const struct hv_s2r_extoff_result *r, const uint8_t how[2])
+static void check(const struct hv_s2r_extoff_result *r, const bool stop[2])
 {
     for (int j = 0; j < 2; j++) {
         const struct fw *f = &fw[j];
 
-        if (!how[j])
+        if (!stop[j])
             assert(r->end[j] == HV_S2R_EXTOFF_LEFT && !f->taken[START]);
-        assert(!f->taken[REL] || how[j] == HV_S2R_EXTOFF_RELEASED);
         assert(!(f->gone && r->end[j] != HV_S2R_EXTOFF_LOST));
         assert((r->off_after[j] < STEPS) == (f->taken[START] && !f->pipes));
         assert(r->off_after[j] == STEPS || (int)r->off_after[j] == f->off_at);
         switch (r->end[j]) {
             case HV_S2R_EXTOFF_LEFT: /* 2: nothing after a start that sent nothing */
-                assert(!how[j] || (f->missing & 1 << START));
+                assert(!stop[j] || (f->missing & 1 << START));
                 assert(f->last <= START);
                 break;
             case HV_S2R_EXTOFF_NOT_RUNNING:
@@ -139,8 +141,8 @@ static void check(const struct hv_s2r_extoff_result *r, const uint8_t how[2])
                 assert(!f->pipes && f->stopped && !f->gone);
                 break;
             case HV_S2R_EXTOFF_STILL_ON: /* 10: only after everything it was to take */
-                assert(f->pipes && f->stopped && !f->gone && f->taken[CYCLE]);
-                assert(f->taken[REL] == (how[j] == HV_S2R_EXTOFF_RELEASED));
+                assert(f->pipes && f->stopped && !f->gone);
+                assert(f->taken[SERV] && f->taken[REL] && f->taken[CYCLE]);
                 break;
             case HV_S2R_EXTOFF_LOST:
                 assert(f->gone);
@@ -151,15 +153,15 @@ static void check(const struct hv_s2r_extoff_result *r, const uint8_t how[2])
 
 static void values(void)
 {
-    static const char *const bad[] = {"", "\n", "1", "1\n", "3", "13", "31", "-1", "111", "1 1", "1a"};
-    uint8_t how[2];
+    static const char *const bad[] = {"", "\n", "1", "1\n", "2", "12", "21", "-1", "111", "1 1", "1a"};
+    bool stop[2];
 
     for (unsigned int i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
-        how[0] = how[1] = 9;
-        assert(!hv_s2r_extoff_parse(bad[i], how) && !how[0] && !how[1]);
+        stop[0] = stop[1] = true;
+        assert(!hv_s2r_extoff_parse(bad[i], stop) && !stop[0] && !stop[1]);
     }
-    assert(hv_s2r_extoff_parse("12", how) && how[0] == 1 && how[1] == 2);
-    assert(hv_s2r_extoff_parse("20\nwinhib=1", how) && how[0] == 2 && how[1] == 0);
+    assert(hv_s2r_extoff_parse("01", stop) && !stop[0] && stop[1]);
+    assert(hv_s2r_extoff_parse("10\nwinhib=1", stop) && stop[0] && !stop[1]);
 }
 
 int main(void)
@@ -171,16 +173,16 @@ int main(void)
     values();
     for (int a = 0; a < n; a++)
         for (int b = 0; b < n; b++)
-            for (int h = 0; h < 9; h++) {
-                const uint8_t how[2] = {h % 3, h / 3};
+            for (int s = 0; s < 4; s++) {
+                const bool stop[2] = {s & 1, s & 2};
 
                 fw[0] = all[a];
                 fw[1] = all[b];
                 noted = stepped = 0;
                 memset(&r, 0xff, sizeof(r));
-                hv_s2r_extoff_run(&r, &ops, how);
+                hv_s2r_extoff_run(&r, &ops, stop);
                 assert(noted == stepped);
-                check(&r, how);
+                check(&r, stop);
                 ends[r.end[0]]++;
                 ends[r.end[1]]++;
             }
@@ -200,6 +202,7 @@ STUBS = r"""
 #include <stdlib.h>
 #include <string.h>
 typedef uint8_t u8;
+typedef uint16_t u16;
 typedef uint32_t u32;
 typedef uint64_t u64;
 #define PACKED            __attribute__((packed))
@@ -216,6 +219,8 @@ typedef uint64_t u64;
 #define sysop(x)          sim_barrier()
 #define ADT_FOREACH_CHILD(adt, node) for (int c_ = 0; c_ < 1; c_++)
 #define ADT_GETPROP(adt, node, name, val) sim_prop(node, name, val, sizeof(*(val)))
+#define ADT_GETPROP_ARRAY(adt, node, name, arr) sim_prop(node, name, arr, sizeof(arr))
+#define ALIGN_UP(x, a)    (((x) + ((a) - 1)) & ~((a) - 1))
 typedef struct { int port; } asc_dev_t;
 typedef struct { int port; } dart_dev_t;
 typedef struct { u64 start, end; } iova_domain_t;
@@ -231,6 +236,7 @@ extern void *adt;
 void sim_barrier(void);
 int sim_prop(int node, const char *name, void *val, size_t size);
 int adt_path_offset(void *adt, const char *path);
+const void *adt_getprop(void *adt, int node, const char *name, u32 *len);
 int adt_path_offset_trace(void *adt, const char *path, int *out);
 int adt_get_reg(void *adt, int *path, const char *name, int idx, u64 *base, u64 *size);
 bool adt_is_compatible(void *adt, int node, const char *name);
@@ -277,16 +283,57 @@ static const u32 pipe_[2][7] = {{0x528, 0x530, 0x538, 0x540, 0x548, 0x550, 0x570
 static const u32 area[8] = {0x60000, 0x40000, 0, 0x40000, 0x68000, 0x48000, 0, 0x48000};
 
 /* What the pipes go off after.  Nothing: they stay on. */
-enum { NEVER, AT_START, AT_RELEASE, AT_CALLS, AT_IDLE, AT_IDLE_RELEASED, AT_POWER };
+enum { NEVER, AT_START, AT_SERVICE, AT_RELEASE, AT_IDLE, AT_IDLE_SERVED, AT_POWER };
+
+/*
+ * The service's start as recorded, repeats left out: the firmware's calls ('D') in their order,
+ * the AP's (' ' before 'A') where they have to come, and '<' where the firmware answers one.
+ */
+struct line {
+    const char *tag;
+    u32 in, out;
+    u8 answer[12]; /* the answer's first bytes; zeroes after them */
+};
+static const struct line start[] = {
+    {"D603", 0, 0, {0}},       {"D107", 0, 4, {1}},      {"D108", 0, 4, {1}},
+    {"D109", 0, 4, {1}},       {"D110", 0, 4, {1}},      {"D414", 0x50, 4, {1}},
+    {"D415", 0x4c, 4, {1}},    {"D413", 0x1048, 4, {1}}, {"D111", 0, 4, {0}},
+    {"D112", 0, 4, {1}},       {"D300", 0x10, 0, {0}},   {"D100", 0, 0, {0}},
+    {"A391", 0, 4, {0}},       {"<", 0, 0, {0}},         {".", 0, 0, {0}},
+    {"D401", 0x50, 12, {0xd5, 0x0b, 0, 0, 0, 0, 0, 0, 1}},
+    {"D206", 0, 4, {1}},       {"A136", 0, 4, {0}},      {"<", 0, 0, {0}},
+    {".", 0, 0, {0}},          {"D207", 0, 4, {1}},      {"D552", 0x1044, 4, {1}},
+    {"D124", 0x64, 0x24, {2}}, {"D561", 0x1044, 4, {1}}, {"D101", 0, 4, {0}},
+    {"D565", 0x48, 4, {1}},    {"D102", 0x44, 0, {0}},   {"D000", 0, 4, {1}},
+    {"A035", 0, 4, {0}},       {"<", 0, 0, {0}},         {".", 0, 0, {0}},
+    {"D001", 0, 4, {1}},       {"D120", 0, 4, {1}},      {"A390", 0, 0, {0}},
+    {"<", 0, 0, {0}},          {"A504", 0, 4, {0}},      {"<", 0, 0, {0}},
+    {"A103", 12, 8, {0}},      {"<", 0, 0, {0}},         {"A027", 0, 0, {0}},
+    {"<", 0, 0, {0}},          {"A528", 4, 0, {1}},      {"<", 0, 0, {0}},
+    {"A035", 0, 4, {0}},       {"<", 0, 0, {0}},         {"A000", 4, 4, {0}},
+    {"D003", 4, 0x14, {0, 0xc0, 0x72, 0x82, 3}},         {"D107", 0, 4, {1}},
+    {"D400", 0x4c, 0xc04, {0}}, {"<", 0, 0, {0}},        {"A385", 0, 4, {0}},
+    {"<", 0, 0, {0}},          {"A525", 0, 4, {0}},      {"D561", 0x1044, 4, {1}},
+    {"<", 0, 0, {0}},          {".", 0, 0, {0}},         {"D110", 0, 4, {1}},
+    {"D002", 0, 0, {0}},       {"D572", 4, 4, {0}},      {"D576", 4, 0, {0}},
+    {"D563", 0x4c, 4, {1}},    {"D122", 0, 4, {0}},
+};
+#define LINES ((int)(sizeof(start) / sizeof(start[0])))
 
 static struct {
     /* what it is */
     int off_at, call_context;
-    bool silent, no_service, no_alloc, no_initialized, no_answer, dies_after_release, no_base,
-        stuck, off_before, chatty;
+    int quits; /* the line from which on it says nothing more; 0: none */
+    bool silent, no_service, no_alloc, no_initialized, no_answer, dies_in_service, no_base, no_agent,
+        stuck, chatty;
     /* where it is */
-    bool hello, alloc_ep, service_ep, has_shmem, released, idle, dead;
-    int call; /* 0: none yet, 1..3 waits for the answer to that one, 4: all answered */
+    bool hello, alloc_ep, service_ep, has_shmem, served, released, idle, dead;
+    int line;          /* of the start, plus one; 0: not begun */
+    int open[4], nest; /* its calls that wait for their answer: their lines */
+    u32 at[4], next;   /* where those are, and the next one goes */
+    u32 ap_at[4], ap_len[4];
+    int ap; /* the AP's calls that wait for theirs */
+    bool late; /* its one call after the release is not answered */
     u64 q[64];
     u8 q_ep[64];
     int q_r, q_w;
@@ -358,9 +405,13 @@ void write32(u64 pa, u32 val)
     ps[off / 4] = (val & ~0xf0u & ~(3u << 8)) | actual << 4;
 }
 
-/* the ADT: node 10 + n is dcpext<n>, 20 + n its DART */
+/* the ADT: node 10 + n is dcpext<n>, 20 + n its DART, 30 + n its dispext<n>, 40 the PMGR */
 static int node_of(const char *path)
 {
+    if (!strncmp(path, "/arm-io/dispext", 15))
+        return 30 + path[15] - '0';
+    if (!strcmp(path, "/arm-io/pmgr"))
+        return 40;
     if (!strncmp(path, "/arm-io/dcpext", 14))
         return 10 + path[14] - '0';
     if (!strncmp(path, "/arm-io/dart-dcpext", 19))
@@ -376,10 +427,30 @@ int adt_path_offset_trace(void *a, const char *path, int *out)
 int adt_get_reg(void *a, int *path, const char *name, int idx, u64 *base, u64 *size)
 {
     UNUSED(a);
-    assert(!strcmp(name, "reg") && !idx && path[0] >= 10 && path[0] < 12);
+    assert(!strcmp(name, "reg"));
+    if (idx) {
+        assert(idx == 4 && path[0] >= 30 && path[0] < 32);
+        *base = 0x382700000;
+        *size = 0x114000;
+        return 0;
+    }
+    assert(path[0] >= 10 && path[0] < 12);
     *base = asc_pa[path[0] - 10] - 0x44;
     *size = 0x4000;
     return 0;
+}
+/* bwr-agent and the ports' interrupts in it, as this Mac's */
+const void *adt_getprop(void *a, int node, const char *name, u32 *len)
+{
+    static const u8 agents[] =
+        "\1\0\0\1\x3e\0\0\0" "DISP_INT\0\0\0\0\0\0\0\0"
+        "\1\0\3\4\x4d\0\0\0" "DISP_EXT0\0\0\0\0\0\0\0"
+        "\1\0\4\5\x43\0\0\0" "DISP_EXT1\0\0\0\0\0\0";
+
+    UNUSED(a);
+    assert(node == 40 && !strcmp(name, "bwr-agent") && sizeof(agents) == 72);
+    *len = sizeof(agents);
+    return agents;
 }
 bool adt_is_compatible(void *a, int node, const char *name)
 {
@@ -390,7 +461,15 @@ bool adt_is_compatible(void *a, int node, const char *name)
 int sim_prop(int node, const char *name, void *val, size_t size)
 {
     assert(node >= 20);
-    if (!strcmp(name, "reg")) {
+    if (node == 40) {
+        assert(!strcmp(name, "AAPL,phandle") && size == 4);
+        *(u32 *)val = 0xbe;
+    } else if (node >= 30) {
+        assert(!strcmp(name, "function-bw_req_interrupt0") && size == 12);
+        memcpy(val, (const u32[]){0xbe, 0x42495251, node == 31 ? 0x43 : 0x4d}, size);
+        if (fw[node - 30].no_agent)
+            ((u32 *)val)[2]++;
+    } else if (!strcmp(name, "reg")) {
         assert(size == 4);
         *(u32 *)val = 23;
     } else {
@@ -522,21 +601,123 @@ void dc_ivac_range(void *p, size_t n)
     memcpy(p, ram_of(p, n), n);
 }
 
-/* its calls after the release: a service, a hotplug with a long answer, a notice */
-static const struct { const char *tag; u32 in, out; u8 answer; } calls[] = {
-    {"701D", 0, 4, 1}, {"575D", 0x58, 0x4c, 0}, {"010D", 8, 0, 0}};
-
-static void call(int j)
+static void header(u8 *p, const struct line *l)
 {
-    int c = fw[j].call_context, n = fw[j].call - 1;
-    u32 at = area[c] + 0x50 * n, len = 12 + calls[n].in + calls[n].out;
-    u8 *p = fw[j].ram + at;
+    for (int i = 0; i < 4; i++)
+        p[i] = l->tag[3 - i];
+    memcpy(p + 4, &l->in, 4);
+    memcpy(p + 8, &l->out, 4);
+}
 
-    memcpy(p, calls[n].tag, 4);
-    memcpy(p + 4, &calls[n].in, 4);
-    memcpy(p + 8, &calls[n].out, 4);
-    memset(p + 12, 0x77, calls[n].in + calls[n].out);
-    say(j, 0x37, 2 | c << 8 | (u64)(0x50 * n) << 16 | (u64)len << 32);
+/* A call of the firmware's.  In the service's start: in context 0, one after the other's packet. */
+static void call(int j, const struct line *l, int c)
+{
+    u32 len = 12 + l->in + l->out, at = fw[j].next;
+    u8 *p = fw[j].ram + area[c] + at;
+
+    header(p, l);
+    memset(p + 12, 0x77, l->in + l->out);
+    if (!strcmp(l->tag, "D401"))
+        memcpy(p + 12, "SUMPTemperature", 16);
+    if (!strcmp(l->tag, "D124")) /* its default, after the name and the count */
+        memcpy(p + 12 + 64, "\1\0\0\0\2\0\0\0", 8);
+    fw[j].at[fw[j].nest] = at;
+    fw[j].next += (len + 0x10 + 0xf) & ~0xfu; /* not at a cache line's start */
+    say(j, 0x37, 2 | c << 8 | (u64)at << 16 | (u64)len << 32);
+}
+
+/* What it does next in the service's start, up to where it waits. */
+static void go_on(int j)
+{
+    while (!fw[j].dead) {
+        int i = fw[j].line - 1;
+
+        if (fw[j].quits && fw[j].line >= fw[j].quits)
+            return;
+        if (i == LINES) { /* the end: the pipes go off, then the start's answer */
+            assert(!fw[j].nest && fw[j].ap == 1);
+            if (!fw[j].served) {
+                event(j, AT_SERVICE);
+                fw[j].served = true;
+            }
+            if (fw[j].dies_in_service)
+                fw[j].dead = true;
+        } else if (start[i].tag[0] == 'D') {
+            fw[j].line++;
+            fw[j].open[fw[j].nest] = i;
+            call(j, &start[i], 0);
+            fw[j].nest++;
+            return;
+        } else if (start[i].tag[0] != '<') {
+            return; /* 'A' or '.': for the AP to call or to answer */
+        } else {
+            fw[j].line++;
+        }
+        /* the AP's innermost call is answered, in place */
+        u32 *out_len = (u32 *)(fw[j].ram + fw[j].ap_at[--fw[j].ap] + 8);
+        u8 *out = fw[j].ram + fw[j].ap_at[fw[j].ap] + fw[j].ap_len[fw[j].ap] - *out_len;
+        for (u32 k = 0; k < *out_len; k++)
+            assert(out[k] == 0xff);
+        if (*out_len)
+            out[0] = 1;
+        say(j, 0x37, 2 | 0x40 | (fw[j].ap ? 0 : 2) << 8);
+        return;
+    }
+}
+
+/* The AP's answer to the firmware's innermost call. */
+static void answered(int j, const struct line *l, int c)
+{
+    const u8 *out = fw[j].ram + area[c] + fw[j].at[fw[j].nest] + 12 + l->in;
+
+    for (u32 i = 0; i < l->out; i++) {
+        u8 want = i < sizeof(l->answer) ? l->answer[i] : 0;
+
+        if (!strcmp(l->tag, "D003") && j && i < 3)
+            want = i == 2 ? 0x73 : 0; /* the other port's register: 0x382730000 */
+        assert(out[i] == want);
+    }
+    fw[j].next = fw[j].at[fw[j].nest];
+}
+
+static const struct line hotplug = {"D575", 0x58, 0x4c, {0}};
+static const struct line off = {"A550", 4, 0, {0}}, begin = {"A451", 0, 4, {0}};
+
+/* The AP's call: where it may come, and as it was recorded. */
+static void called(int j, u64 msg)
+{
+    const struct line *l = !fw[j].line ? &begin : fw[j].served ? &off : &start[fw[j].line - 1];
+    u32 at = msg >> 16 & 0xffff, len = msg >> 32, end = 0;
+    u8 want[12], *p = fw[j].ram + at;
+
+    assert((msg >> 8 & 0xf) == (fw[j].ap ? 0u : 2u)); /* inside of an answer: in its context */
+    assert(l->tag[0] == 'A' && len == 12 + l->in + l->out && at + len <= 0x8000 && !(at % 64));
+    if (fw[j].ap) /* over no other's packet */
+        end = fw[j].ap_at[fw[j].ap - 1] + fw[j].ap_len[fw[j].ap - 1];
+    assert(at >= end);
+    header(want, l);
+    assert(!memcmp(p, want, 12));
+    if (l == &off)
+        assert(!memcmp(p + 12, "\0\0\xaa\xaa", 4));
+    else
+        for (u32 i = 0; i < l->in; i++)
+            assert(p[12 + i] == l->answer[i]);
+    fw[j].ap_at[fw[j].ap] = at;
+    fw[j].ap_len[fw[j].ap++] = len;
+    if (l != &off) {
+        fw[j].line++;
+        go_on(j);
+        return;
+    }
+    assert(!fw[j].released);
+    fw[j].released = true;
+    fw[j].ap--;
+    if (fw[j].no_answer)
+        return;
+    event(j, AT_RELEASE);
+    say(j, 0x37, 2 | 0x40 | 2 << 8);
+    fw[j].late = true;
+    call(j, &hotplug, fw[j].call_context);
 }
 
 bool rtkit_send(rtkit_dev_t *r, const struct rtkit_message *m)
@@ -555,33 +736,22 @@ bool rtkit_send(rtkit_dev_t *r, const struct rtkit_message *m)
             say(j, 0x37, 1);
         return true;
     }
-    assert((m->msg & 0xf) == 2 && fw[j].has_shmem);
-    if (m->msg & 0x40) { /* an answer: to the call it waits with, in that one's context */
-        int n = fw[j].call - 1;
-        u8 *out = fw[j].ram + area[fw[j].call_context] + 0x50 * n + 12 + calls[n].in;
-
-        assert(fw[j].call >= 1 && fw[j].call <= 3);
+    assert((m->msg & 0xf) == 2 && fw[j].has_shmem && !fw[j].no_initialized);
+    if (!(m->msg & 0x40)) {
+        called(j, m->msg);
+    } else if (fw[j].late) {
         assert(m->msg == (2 | 0x40 | (u64)fw[j].call_context << 8));
-        for (u32 i = 0; i < calls[n].out; i++)
-            assert(out[i] == (i ? 0 : calls[n].answer));
-        if (++fw[j].call <= 3)
-            call(j);
+        answered(j, &hotplug, fw[j].call_context);
+        fw[j].late = false;
+    } else { /* an answer: with none of the AP's calls still to come inside of it */
+        assert(m->msg == (2 | 0x40) && fw[j].nest);
+        answered(j, &start[fw[j].open[--fw[j].nest]], 0);
+        if (fw[j].line <= LINES && start[fw[j].line - 1].tag[0] == '.')
+            fw[j].line++;
         else
-            event(j, AT_CALLS);
-        return true;
+            assert(fw[j].line > LINES || start[fw[j].line - 1].tag[0] != 'A');
+        go_on(j);
     }
-    assert(!fw[j].released && m->msg == (2 | 2 << 8 | 16ULL << 32));
-    assert(!memcmp(fw[j].ram, os_firmware.version == V27_2 ? "055A" : "005A", 4));
-    assert(!memcmp(fw[j].ram + 4, "\4\0\0\0\0\0\0\0\0\0\xaa\xaa", 12));
-    fw[j].released = true;
-    if (fw[j].no_answer)
-        return true;
-    say(j, 0x37, 2 | 0x40 | 2 << 8);
-    event(j, AT_RELEASE);
-    if (fw[j].dies_after_release)
-        fw[j].dead = true;
-    fw[j].call = 1;
-    call(j);
     return true;
 }
 int rtkit_recv(rtkit_dev_t *r, struct rtkit_message *m)
@@ -607,13 +777,13 @@ bool rtkit_idle_stop(rtkit_dev_t *r)
     int j = r->port;
 
     assert(fw[j].hello && !fw[j].idle);
-    if (fw[j].dead || (fw[j].call && fw[j].call < 4) || fw[j].no_answer)
+    if (fw[j].dead || fw[j].nest || fw[j].ap || fw[j].late)
         return false; /* 11 */
     fw[j].idle = true;
     control[j] = 0;
     event(j, AT_IDLE);
-    if (fw[j].call == 4)
-        event(j, AT_IDLE_RELEASED);
+    if (fw[j].served)
+        event(j, AT_IDLE_SERVED);
     return true;
 }
 
@@ -664,8 +834,6 @@ static void run(const char *val)
             assert((ps[words[j][k] / 4] & 0xff) == 0xff && (ps[words[j][k] / 4] & 1u << 28));
         if (val[j] == '0')
             assert(!fw[j].hello);
-        if (val[j] == '1')
-            assert(!fw[j].service_ep);
     }
 }
 
@@ -679,38 +847,33 @@ int main(void)
     run("nonsense");
     assert(!saves && !fw[0].hello && !fw[1].hello && now == 1);
 
-    /* each way, each cause: off when what lowers the pipes was in the session */
-    for (int way = '1'; way <= '2'; way++)
-        for (int off_at = NEVER; off_at <= AT_POWER; off_at++)
-            for (unsigned int c = 0; c < ARRAY_SIZE(contexts); c++) {
-                char val[] = {way, way, 0};
-                bool needs_release =
-                    off_at == AT_RELEASE || off_at == AT_CALLS || off_at == AT_IDLE_RELEASED;
-
-                fresh();
-                for (int j = 0; j < 2; j++) {
-                    fw[j].off_at = off_at;
-                    fw[j].call_context = contexts[c];
-                }
-                run(val);
-                for (int j = 0; j < 2; j++) {
-                    assert(fw[j].idle);
-                    assert(fw[j].call == (way == '2' ? 4 : 0));
-                    assert(left(j) == (off_at == NEVER || (needs_release && way == '1') ? 7 : 0));
-                }
-                assert(saves == (off_at == NEVER || off_at == AT_POWER || (needs_release && way == '1')
-                                     ? 3 : 1));
+    /* each cause: off when what lowers the pipes was in the session */
+    for (int off_at = NEVER; off_at <= AT_POWER; off_at++)
+        for (unsigned int c = 0; c < ARRAY_SIZE(contexts); c++) {
+            fresh();
+            for (int j = 0; j < 2; j++) {
+                fw[j].off_at = off_at;
+                fw[j].call_context = contexts[c];
             }
+            run("11");
+            for (int j = 0; j < 2; j++) {
+                assert(fw[j].idle && fw[j].served && fw[j].released);
+                assert(left(j) == (off_at == NEVER ? 7 : 0));
+            }
+            assert(saves == (off_at == NEVER || off_at == AT_POWER ? 3 : 1));
+        }
 
-    /* the two ports each their own way */
+    /* one port only */
     fresh();
-    fw[0].off_at = fw[1].off_at = AT_CALLS;
-    run("12");
-    assert(left(0) == 7 && !left(1) && fw[0].idle && fw[1].idle);
+    fw[0].off_at = fw[1].off_at = AT_SERVICE;
+    run("01");
+    assert(left(0) == 7 && !left(1) && !fw[0].hello && fw[1].idle);
 
-    /* 1, 2, 3, 4: one port in trouble, the other one done all the same */
-    for (int trouble = 0; trouble < 9; trouble++)
+    /* 1, 2, 3, 4, 14: one port in trouble, the other one done all the same */
+    for (int trouble = 0; trouble < 10; trouble++)
         for (int j = 0; j < 2; j++) {
+            bool lost = trouble == 0 || trouble == 5 || trouble == 6;
+
             fresh();
             fw[0].off_at = fw[1].off_at = AT_IDLE;
             fw[j].silent = trouble == 0;
@@ -718,31 +881,41 @@ int main(void)
             fw[j].no_alloc = trouble == 2;
             fw[j].no_initialized = trouble == 3;
             fw[j].no_answer = trouble == 4;
-            fw[j].dies_after_release = trouble == 5;
+            fw[j].dies_in_service = trouble == 5;
             fw[j].no_base = trouble == 6;
             fw[j].chatty = trouble == 7;
+            fw[j].no_agent = trouble == 9;
             if (trouble == 8) {
                 fw[j].off_at = NEVER;
                 fw[j].stuck = true;
             }
-            run("22");
+            run("11");
             assert(fw[!j].idle && !left(!j));
-            assert(fw[j].idle == (trouble != 0 && trouble != 4 && trouble != 5 && trouble != 6));
-            assert(!!left(j) == (trouble == 8 || !fw[j].idle));
+            assert(fw[j].idle == !lost);
+            assert(!!left(j) == (trouble == 8 || lost));
             assert(fw[j].hello == (trouble != 0 && trouble != 6));
+            assert(fw[j].served == (trouble == 2 || trouble == 4 || trouble == 5 || trouble >= 7) ||
+                   trouble == 9);
+            assert(trouble != 9 || !fw[j].service_ep);
         }
 
-    /* a firmware whose call is not known is not sent one */
+    /* 13: it stops talking, wherever: given up in time, nothing more called, never stopped */
+    for (int quits = 2; quits <= LINES + 1; quits++) {
+        fresh();
+        fw[0].off_at = fw[1].off_at = AT_SERVICE;
+        fw[0].quits = quits;
+        run("11");
+        assert(!fw[0].idle && !fw[0].released && left(0) == 7);
+        assert(fw[1].idle && !left(1));
+    }
+
+    /* a firmware whose calls are not known is sent none */
     fresh();
     fw[0].off_at = fw[1].off_at = AT_IDLE;
-    os_firmware.version = V27_3B;
-    run("22");
-    assert(fw[0].idle && !fw[0].service_ep && fw[1].idle && !left(1));
     os_firmware.version = V27_0;
-    fresh();
-    fw[0].off_at = fw[1].off_at = AT_IDLE_RELEASED;
-    run("22");
-    assert(!left(0) && !left(1));
+    run("11");
+    assert(fw[0].idle && !fw[0].service_ep && fw[1].idle && !left(1));
+    os_firmware.version = V27_2;
 
     /* 6: a port without power, or stopped, is not touched */
     fresh();

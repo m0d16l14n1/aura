@@ -24,7 +24,7 @@
 #include "../../soc.h"
 #include "../../utils.h"
 
-#define EXTOFF_WAIT_US  1000000 /* for one message of the display service */
+#define EXTOFF_WAIT_US  1000000 /* for the display service, a step: its start takes 31 ms */
 #define EXTOFF_BOOT_US  2000000 /* for a power state of the RTKit handshake */
 #define EXTOFF_QUIET_US 5000    /* 11: nothing sent for this long, as Linux waits */
 #define EXTOFF_SERVE_US 100000  /* 11: at most */
@@ -60,12 +60,25 @@
 #define IOMFB_MSG_CONTEXT      GENMASK(11, 8)
 #define IOMFB_MSG_OFFSET       GENMASK(31, 16)
 #define IOMFB_MSG_LENGTH       GENMASK(63, 32)
-#define IOMFB_CONTEXT_CMD      2 /* its packets start at the shared memory's */
+#define IOMFB_CONTEXT_CB       0 /* the firmware's calls, and the AP's while it answers one */
+#define IOMFB_CONTEXT_CMD      2 /* the AP's other calls; both kinds start at the memory's start */
 #define IOMFB_SHMEM_SIZE       0x100000
 #define IOMFB_AREA_SIZE        0x8000
+#define IOMFB_ALIGN            0x40
+
+/* 13: calls of the AP's inside of each other.  The service's start has two. */
+#define IOMFB_DEPTH 4
 
 /* What the AP's link is released with, as Linux's idle-off and its suspend send it */
 #define IOMFB_LINK_OFF_ARG 0xaaaa0000
+
+/* Linux's answer for the temperature on a Mac without a battery, in tenths of a kelvin */
+#define IOMFB_TEMPERATURE 3029
+
+/* The port's bandwidth register in the display's part of the PMGR, by its agent's number */
+#define BANDWIDTH_REG    4 /* of dispext's */
+#define BANDWIDTH_BASE   0x20000
+#define BANDWIDTH_STRIDE 0x4000
 
 struct iomfb_header {
     char tag[4]; /* last character first */
@@ -78,18 +91,29 @@ struct ext_port {
     dart_dev_t *dart;
     iova_domain_t *iovad;
     rtkit_dev_t *rtk;
-    bool live;                  /* between the handshake and the idle */
-    struct rtkit_buffer shmem;  /* the display service's */
-    bool initialized, released; /* its answers to that, and to the release */
+    bool live;                 /* between the handshake and the idle */
+    struct rtkit_buffer shmem; /* the display service's */
+    bool initialized;          /* it has taken that */
+    u64 bandwidth;             /* 14 */
+    u64 timeout;               /* of the step that calls the service */
+    /* The AP's calls to it, the innermost last */
+    struct {
+        u32 context;
+        bool answered;
+    } call[IOMFB_DEPTH];
+    unsigned int depth;  /* those without their answer */
+    u32 end;             /* of their packets */
+    unsigned int served; /* its calls that were answered */
+    u32 last;            /* the number of its last one */
 };
 
-static u8 extoff_how[HV_S2R_EXTOFF_PORTS];
+static bool extoff_stop[HV_S2R_EXTOFF_PORTS];
 static struct ext_port ext[HV_S2R_EXTOFF_PORTS];
 
 void hv_s2r_extoff_set(const char *val)
 {
-    if (!hv_s2r_extoff_parse(val, extoff_how))
-        printf("HV: extoff: not two of the digits 0 to 2: left off\n");
+    if (!hv_s2r_extoff_parse(val, extoff_stop))
+        printf("HV: extoff: not a 0 or a 1 for each of the two: left off\n");
 }
 
 static u32 ext_r32(void *ctx, u64 pa)
@@ -132,19 +156,111 @@ static bool ext_running(void *ctx, unsigned int port)
     return control & ASC_CPU_CONTROL_RUN;
 }
 
-/* The calls, D001 and on, Linux's driver for this firmware answers with a one: "it is there". */
-static bool iomfb_says_yes(const char tag[4])
-{
-    static const u32 yes[] = {1, 107, 108, 109, 110, 112, 413, 415, 552, 561, 563, 565, 567};
-    u32 number = (tag[2] - '0') * 100 + (tag[1] - '0') * 10 + (tag[0] - '0');
+static enum hv_s2r_extoff_answer ext_serve(struct ext_port *p, const bool *until, u64 timeout);
 
-    for (unsigned int i = 0; i < ARRAY_SIZE(yes); i++)
-        if (tag[3] == 'D' && number == yes[i])
-            return true;
-    return false;
+/*
+ * A call of the AP's, with its answer's first word in @result.  The firmware calls back before
+ * it answers.  A call that got no answer in time stays open, and the service is busy (3).
+ */
+static enum hv_s2r_extoff_answer ext_call(struct ext_port *p, u32 context, const char *tag,
+                                          const u32 *in, u32 in_len, u32 out_len, u32 *result)
+{
+    struct iomfb_header header = {{tag[3], tag[2], tag[1], tag[0]}, in_len, out_len};
+    u32 offset = p->depth ? p->end : 0, length = sizeof(header) + in_len + out_len;
+    enum hv_s2r_extoff_answer ret;
+    unsigned int nr = p->depth;
+
+    if (nr >= IOMFB_DEPTH || length > IOMFB_AREA_SIZE - offset)
+        return HV_S2R_EXTOFF_NOT_DONE;
+
+    u8 *packet = p->shmem.bfr + offset;
+    memcpy(packet, &header, sizeof(header));
+    if (in)
+        memcpy(packet + sizeof(header), in, in_len);
+    else
+        memset(packet + sizeof(header), 0, in_len);
+    memset(packet + sizeof(header) + in_len, 0xff, out_len); /* no answer looks like one */
+    dc_cvac_range(packet, length);
+    sysop("dsb sy");
+
+    struct rtkit_message msg = {
+        .ep = IOMFB_ENDPOINT,
+        .msg = FIELD_PREP(IOMFB_TYPE, IOMFB_TYPE_MSG) | FIELD_PREP(IOMFB_MSG_CONTEXT, context) |
+               FIELD_PREP(IOMFB_MSG_OFFSET, offset) | FIELD_PREP(IOMFB_MSG_LENGTH, length),
+    };
+    p->call[nr].context = context;
+    p->call[nr].answered = false;
+    p->end = offset + ALIGN_UP(length, IOMFB_ALIGN);
+    p->depth = nr + 1;
+    if (!rtkit_send(p->rtk, &msg))
+        return HV_S2R_EXTOFF_NOT_DONE;
+    ret = ext_serve(p, &p->call[nr].answered, p->timeout);
+    if (ret != HV_S2R_EXTOFF_DONE) {
+        printf("HV: extoff: %s, in %u others, was not answered; its last call was D%03u\n", tag, nr,
+               p->last);
+        return ret;
+    }
+    p->end = offset;
+    if (result && out_len >= sizeof(*result)) {
+        dc_ivac_range(packet, length);
+        sysop("dsb sy");
+        memcpy(result, packet + sizeof(header) + in_len, sizeof(*result));
+    }
+    return ret;
 }
 
-/* 11: a call of the firmware's, answered in its own context. */
+/* The calls Linux's driver makes while it answers @number, for firmware 27.2 */
+static enum hv_s2r_extoff_answer ext_calls_for(struct ext_port *p, u32 number)
+{
+    static const struct {
+        u16 number;
+        char tag[5];
+        u8 in_len, out_len;
+        u32 in;
+    } calls[] = {
+        {0, "A035", 0, 4, 0},   {100, "A391", 0, 4, 0}, {206, "A136", 0, 4, 0},
+        {120, "A390", 0, 0, 0}, {120, "A504", 0, 4, 0}, {120, "A103", 12, 8, 0},
+        {120, "A027", 0, 0, 0}, {120, "A528", 4, 0, 1}, {120, "A035", 0, 4, 0},
+        {120, "A000", 4, 4, 0}, {120, "A385", 0, 4, 0}, {120, "A525", 0, 4, 0},
+    };
+    enum hv_s2r_extoff_answer ret = HV_S2R_EXTOFF_DONE;
+
+    for (unsigned int i = 0; i < ARRAY_SIZE(calls) && ret == HV_S2R_EXTOFF_DONE; i++)
+        if (calls[i].number == number)
+            ret = ext_call(p, IOMFB_CONTEXT_CB, calls[i].tag, calls[i].in ? &calls[i].in : NULL,
+                           calls[i].in_len, calls[i].out_len, NULL);
+    return ret;
+}
+
+/*
+ * The answer to the firmware's call D<@number>, as Linux's driver for firmware 27.2 gives it
+ * (iomfb_v27.c).  @out is zeroes, which is the answer to all others: nothing to say, or no.
+ */
+static void ext_answer_for(const struct ext_port *p, u32 number, const u8 *in, u32 in_len, u8 *out,
+                           u32 out_len)
+{
+    /* "Yes": it is there, or it was done */
+    static const u16 yes[] = {0,   1,   107, 108, 109, 110, 112, 120, 206,
+                              207, 413, 414, 415, 552, 561, 563, 565, 567};
+    static const char temperature[] = "Temperature";
+
+    for (unsigned int i = 0; i < ARRAY_SIZE(yes); i++)
+        if (number == yes[i] && out_len)
+            out[0] = 1;
+    if (number == 3 && out_len >= sizeof(p->bandwidth)) {
+        memcpy(out, &p->bandwidth, sizeof(p->bandwidth));
+    } else if (number == 124 && in_len >= 72 && out_len >= 4) {
+        /* A setting by its name: the default it came with, after the name and their count */
+        memcpy(out, in + 68, 4);
+    } else if (number == 401 && in_len >= 4 + sizeof(temperature) && out_len >= 9 &&
+               !memcmp(in + 4, temperature, sizeof(temperature))) {
+        u32 value = IOMFB_TEMPERATURE;
+        memcpy(out, &value, sizeof(value));
+        out[8] = 1; /* there is one */
+    }
+}
+
+/* 11, 13: a call of the firmware's, answered in its own context. */
 static void ext_answer(struct ext_port *p, u64 msg)
 {
     /* where the shared memory has the firmware's packets, by context (0: it sends none there) */
@@ -160,21 +276,29 @@ static void ext_answer(struct ext_port *p, u64 msg)
         return;
     }
 
-    void *packet = p->shmem.bfr + areas[context] + offset;
+    u8 *packet = p->shmem.bfr + areas[context] + offset;
     u32 into = offset & (CACHE_LINE - 1);
     dc_ivac_range(packet - into, length + into); /* 12: from the start of a line */
     sysop("dsb sy");
     memcpy(&call, packet, sizeof(call));
-    if ((u64)sizeof(call) + call.in_len + call.out_len > length) {
-        printf("HV: extoff: a call longer than its packet: %u, %u of %u\n", call.in_len,
-               call.out_len, length);
+    if ((u64)sizeof(call) + call.in_len + call.out_len > length || call.tag[3] != 'D') {
+        printf("HV: extoff: a call that makes no sense: %u, %u of %u\n", call.in_len, call.out_len,
+               length);
+        return;
+    }
+    u32 number = (call.tag[2] - '0') * 100 + (call.tag[1] - '0') * 10 + (call.tag[0] - '0');
+
+    p->last = number;
+    if (context == IOMFB_CONTEXT_CB && ext_calls_for(p, number) != HV_S2R_EXTOFF_DONE) {
+        printf("HV: extoff: its call D%03u is left without an answer\n", number);
         return;
     }
     if (call.out_len) {
+        const u8 *in = packet + sizeof(call);
         u8 *out = packet + sizeof(call) + call.in_len;
 
         memset(out, 0, call.out_len);
-        out[0] = iomfb_says_yes(call.tag);
+        ext_answer_for(p, number, in, call.in_len, out, call.out_len);
         dc_cvac_range(out, call.out_len);
         sysop("dsb sy");
     }
@@ -184,10 +308,19 @@ static void ext_answer(struct ext_port *p, u64 msg)
         .msg = FIELD_PREP(IOMFB_TYPE, IOMFB_TYPE_MSG) | FIELD_PREP(IOMFB_MSG_CONTEXT, context) |
                IOMFB_MSG_ACK,
     };
-    bool sent = rtkit_send(p->rtk, &ack);
-    printf("HV: extoff: its call %c%c%c%c (%u, %u) in context %u: %s\n", call.tag[3], call.tag[2],
-           call.tag[1], call.tag[0], call.in_len, call.out_len, context,
-           sent ? "answered" : "the answer was not sent");
+    if (rtkit_send(p->rtk, &ack))
+        p->served++;
+    else
+        printf("HV: extoff: the answer to its call D%03u was not sent\n", number);
+}
+
+/* An answer to the AP: to its innermost call, and in that one's context. */
+static bool ext_answered(struct ext_port *p, u32 context)
+{
+    if (!p->depth || p->call[p->depth - 1].context != context)
+        return false;
+    p->call[--p->depth].answered = true;
+    return true;
 }
 
 static void ext_message(struct ext_port *p, const struct rtkit_message *msg)
@@ -202,10 +335,8 @@ static void ext_message(struct ext_port *p, const struct rtkit_message *msg)
                     ext_answer(p, msg->msg);
                     return;
                 }
-                if (FIELD_GET(IOMFB_MSG_CONTEXT, msg->msg) == IOMFB_CONTEXT_CMD) {
-                    p->released = true;
+                if (ext_answered(p, FIELD_GET(IOMFB_MSG_CONTEXT, msg->msg)))
                     return;
-                }
         }
     }
     printf("HV: extoff: left unanswered: 0x%lx for endpoint 0x%02x\n", msg->msg, msg->ep);
@@ -213,11 +344,11 @@ static void ext_message(struct ext_port *p, const struct rtkit_message *msg)
 
 /*
  * Takes and answers what the firmware sends until @until is set, or without one until it has
- * been quiet for a while (11).  NOT_DONE: neither within @wait_us.
+ * been quiet for a while (11).  NOT_DONE: neither by @timeout.
  */
-static enum hv_s2r_extoff_answer ext_serve(struct ext_port *p, const bool *until, u32 wait_us)
+static enum hv_s2r_extoff_answer ext_serve(struct ext_port *p, const bool *until, u64 timeout)
 {
-    u64 timeout = timeout_calculate(wait_us), quiet = timeout_calculate(EXTOFF_QUIET_US);
+    u64 quiet = timeout_calculate(EXTOFF_QUIET_US);
     struct rtkit_message msg;
 
     for (;;) {
@@ -250,7 +381,7 @@ static u32 ext_pipes(void *ctx, unsigned int port, u32 wait_us)
             return on;
         /* 11: a firmware that went away meanwhile is told by the next step */
         if (p->live)
-            ext_serve(p, NULL, EXTOFF_QUIET_US);
+            ext_serve(p, NULL, timeout_calculate(EXTOFF_QUIET_US));
         else
             udelay(10);
     }
@@ -333,22 +464,51 @@ static enum hv_s2r_extoff_answer ext_start(struct ext_port *p, unsigned int port
     return p->live ? HV_S2R_EXTOFF_DONE : HV_S2R_EXTOFF_GONE;
 }
 
-static enum hv_s2r_extoff_answer ext_release(struct ext_port *p)
+/* 14: the register of the agent dispext<port>'s bandwidth interrupt belongs to; 0: not found */
+static u64 ext_bandwidth(unsigned int port)
+{
+    struct {
+        u8 kind, unknown, number, unknown2;
+        u32 interrupt;
+        char name[16];
+    } PACKED agent;
+    char path[32];
+    int disp[8], pmgr = adt_path_offset(adt, "/arm-io/pmgr");
+    u32 function[3], phandle, len = 0;
+    u64 base, size;
+
+    snprintf(path, sizeof(path), "/arm-io/dispext%u", port);
+    if (pmgr < 0 || adt_path_offset_trace(adt, path, disp) < 0 ||
+        adt_get_reg(adt, disp, "reg", BANDWIDTH_REG, &base, &size) < 0 ||
+        ADT_GETPROP(adt, pmgr, "AAPL,phandle", &phandle) < 0 ||
+        ADT_GETPROP_ARRAY(adt, adt_path_offset(adt, path), "function-bw_req_interrupt0", function) <
+            0 ||
+        function[0] != phandle)
+        return 0;
+    const u8 *agents = adt_getprop(adt, pmgr, "bwr-agent", &len);
+    for (u32 at = 0; agents && at + sizeof(agent) <= len; at += sizeof(agent)) {
+        memcpy(&agent, agents + at, sizeof(agent));
+        u64 offset = BANDWIDTH_BASE + (u64)agent.number * BANDWIDTH_STRIDE;
+        if (agent.kind == 1 && agent.interrupt == function[2])
+            return offset + sizeof(u64) <= size ? base + offset : 0;
+    }
+    return 0;
+}
+
+static enum hv_s2r_extoff_answer ext_service(struct ext_port *p, unsigned int port)
 {
     enum hv_s2r_extoff_answer ret;
-    const char *tag;
+    u32 result = 0;
 
-    /* As kboot.c names it to Linux.  A call it does not know crashes it: only what Linux drives. */
-    switch (os_firmware.version) {
-        case V27_0:
-            tag = "005A";
-            break;
-        case V27_2:
-            tag = "055A";
-            break;
-        default:
-            printf("HV: extoff: no call known for firmware %s\n", os_firmware.string);
-            return HV_S2R_EXTOFF_NOT_DONE;
+    /* As kboot.c names it to Linux, which numbers the calls anew for each version */
+    if (os_firmware.version != V27_2) {
+        printf("HV: extoff: no calls known for firmware %s\n", os_firmware.string);
+        return HV_S2R_EXTOFF_NOT_DONE;
+    }
+    p->bandwidth = ext_bandwidth(port);
+    if (!p->bandwidth) {
+        printf("HV: extoff: dcpext%u: no bandwidth register\n", port);
+        return HV_S2R_EXTOFF_NOT_DONE;
     }
     if (!rtkit_has_endpoint(p->rtk, IOMFB_ENDPOINT) ||
         !rtkit_alloc_buffer(p->rtk, &p->shmem, IOMFB_SHMEM_SIZE))
@@ -368,34 +528,32 @@ static enum hv_s2r_extoff_answer ext_release(struct ext_port *p)
         return HV_S2R_EXTOFF_NOT_DONE;
     if (!rtkit_start_ep(p->rtk, IOMFB_ENDPOINT) || !rtkit_send(p->rtk, &msg))
         return HV_S2R_EXTOFF_NOT_DONE;
-    ret = ext_serve(p, &p->initialized, EXTOFF_WAIT_US);
+    p->timeout = timeout_calculate(EXTOFF_WAIT_US);
+    ret = ext_serve(p, &p->initialized, p->timeout);
     if (ret != HV_S2R_EXTOFF_DONE) {
         printf("HV: extoff: the display service did not take its memory\n");
         return ret;
     }
-
-    struct {
-        struct iomfb_header header;
-        u32 in;
-    } PACKED call = {.header = {.in_len = sizeof(call.in)}, .in = IOMFB_LINK_OFF_ARG};
-    memcpy(call.header.tag, tag, sizeof(call.header.tag));
-    memcpy(p->shmem.bfr, &call, sizeof(call));
-    dc_cvac_range(p->shmem.bfr, sizeof(call));
-    sysop("dsb sy");
-    msg.msg = FIELD_PREP(IOMFB_TYPE, IOMFB_TYPE_MSG) |
-              FIELD_PREP(IOMFB_MSG_CONTEXT, IOMFB_CONTEXT_CMD) | FIELD_PREP(IOMFB_MSG_OFFSET, 0) |
-              FIELD_PREP(IOMFB_MSG_LENGTH, sizeof(call));
-    if (!rtkit_send(p->rtk, &msg))
-        return HV_S2R_EXTOFF_NOT_DONE;
-    ret = ext_serve(p, &p->released, EXTOFF_WAIT_US);
-    if (ret == HV_S2R_EXTOFF_NOT_DONE)
-        printf("HV: extoff: the release was not answered\n");
+    ret = ext_call(p, IOMFB_CONTEXT_CMD, "A451", NULL, 0, sizeof(result), &result);
+    /* Its answer is one byte */
+    printf("HV: extoff: dcpext%u: the service's start: %u, %u calls answered\n", port,
+           result & 0xff, p->served);
     return ret;
+}
+
+static enum hv_s2r_extoff_answer ext_release(struct ext_port *p)
+{
+    const u32 arg = IOMFB_LINK_OFF_ARG;
+
+    if (!p->initialized || p->depth) /* 3 */
+        return HV_S2R_EXTOFF_NOT_DONE;
+    p->timeout = timeout_calculate(EXTOFF_WAIT_US);
+    return ext_call(p, IOMFB_CONTEXT_CMD, "A550", &arg, sizeof(arg), 0, NULL);
 }
 
 static enum hv_s2r_extoff_answer ext_idle(struct ext_port *p)
 {
-    enum hv_s2r_extoff_answer ret = ext_serve(p, NULL, EXTOFF_SERVE_US); /* 11 */
+    enum hv_s2r_extoff_answer ret = ext_serve(p, NULL, timeout_calculate(EXTOFF_SERVE_US)); /* 11 */
 
     p->live = false;
     if (ret == HV_S2R_EXTOFF_GONE)
@@ -428,6 +586,8 @@ static enum hv_s2r_extoff_answer ext_step(void *ctx, unsigned int port,
     switch (step) {
         case HV_S2R_EXTOFF_START:
             return ext_start(p, port);
+        case HV_S2R_EXTOFF_SERVICE:
+            return ext_service(p, port);
         case HV_S2R_EXTOFF_RELEASE:
             return ext_release(p);
         case HV_S2R_EXTOFF_IDLE:
@@ -441,7 +601,8 @@ static enum hv_s2r_extoff_answer ext_step(void *ctx, unsigned int port,
 
 static const char *ext_step_name(enum hv_s2r_extoff_step step)
 {
-    static const char *const names[] = {"start", "release", "idle", "power cycle", "no step"};
+    static const char *const names[] = {"start", "service",     "release",
+                                        "idle",  "power cycle", "no step"};
 
     return names[min(step, ARRAY_SIZE(names) - 1)];
 }
@@ -486,22 +647,22 @@ void hv_s2r_extoff_boot(void)
     if (chip_id != T8142)
         return;
     for (unsigned int port = 0; port < HV_S2R_EXTOFF_PORTS; port++) {
-        if (extoff_how[port] != HV_S2R_EXTOFF_LEAVE && !ext_window_ok(port)) {
+        if (extoff_stop[port] && !ext_window_ok(port)) {
             printf("HV: extoff: dcpext%u is not where it is expected\n", port);
-            extoff_how[port] = HV_S2R_EXTOFF_LEAVE;
+            extoff_stop[port] = false;
         }
-        any |= extoff_how[port] != HV_S2R_EXTOFF_LEAVE;
+        any |= extoff_stop[port];
     }
     if (!any)
         return;
 
     /* 5: a hang from here on is told by the log ending with the next line */
-    printf("HV: extoff: the external display coprocessors, as %u%u, firmware %s\n", extoff_how[0],
-           extoff_how[1], os_firmware.string);
+    printf("HV: extoff: the external display coprocessors, as %u%u, firmware %s\n", extoff_stop[0],
+           extoff_stop[1], os_firmware.string);
     winmu_log_save("before the external display coprocessors are stopped");
 
     u64 start = get_ticks();
-    hv_s2r_extoff_run(&r, &ops, extoff_how);
+    hv_s2r_extoff_run(&r, &ops, extoff_stop);
     for (unsigned int port = 0; port < HV_S2R_EXTOFF_PORTS; port++)
         printf("HV: extoff: dcpext%u: %s, after %s\n", port, ends[r.end[port]],
                ext_step_name(r.off_after[port]));
