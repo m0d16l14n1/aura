@@ -28,6 +28,7 @@ typedef uint64_t uintptr64_t;
 #define min(a, b)        ((a) < (b) ? (a) : (b))
 #define dma_wmb()        ((void)0)
 #define dma_rmb()        ((void)0)
+#define sysop(x)         ((void)0)
 
 int debug_printf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 #define printf(...) debug_printf(__VA_ARGS__)
