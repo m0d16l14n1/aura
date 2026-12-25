@@ -17,6 +17,7 @@
 #if defined(AURA_WINDOWS) && defined(ESP_STAGE2)
 #include "hv/windows/hv.h"
 #include "hv/windows/hv_s2r.h"
+#include "hv/windows/hv_s2r_extoff.h"
 #include "hv/windows/hv_s2r_test.h"
 #include "hv/windows/hv_trial.h"
 #ifdef WINDOWS_TOUCHID
@@ -305,7 +306,7 @@ static const char *const config_names[] = {
     "chosen.", "chainload=",        "boot=",   "nvme.sart=",    "display=",    "mitigations=",
     "tso=",    "m1n1.config-lost=", "hib=",    "dcp.afk-live=",
 #if defined(AURA_WINDOWS) && defined(ESP_STAGE2)
-    "winmu=",  "winsleep=",         "winhib=", "wintrial=",     "wins2rtest=",
+    "winmu=",  "winsleep=",         "winhib=", "wintrial=",     "wins2rtest=", "winextoff=",
 #endif
 #ifdef SPTM_VIRT_ESP
     "macos=",
@@ -381,6 +382,9 @@ static bool check_var(u8 **p)
     } else if (IS_VAR("wins2rtest=")) {
         /* wins2rtest=<seconds>[:<steps>]: such a trial's test of standby (hv_s2r_test.h). */
         hv_s2r_test_set(val);
+    } else if (IS_VAR("winextoff=")) {
+        /* winextoff=1 stops the external displays' idle firmware (hv_s2r_extoff.h); else off. */
+        hv_s2r_extoff_set(val[0] == '1' && (val[1] == '\0' || val[1] == '\n'));
 #endif
 #ifdef SPTM_VIRT_ESP
     } else if (IS_VAR("macos=")) {
@@ -680,6 +684,8 @@ int payload_run(void)
         if (chip_id == T8142 && hv_sep_j804_snapshot_xart_nvme() < 0)
             printf("Payload: winmu: no xART copy; Touch ID will run without xART\n");
 #endif
+        /* Before the log is saved for the last time: how it went is only in there. */
+        hv_s2r_extoff_boot();
         /*
          * The log so far into aura-winmu-last.log, in this session: the last chance on T8142,
          * where ANS does not start again once it is handed on. What follows goes to USB0.
