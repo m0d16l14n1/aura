@@ -383,8 +383,9 @@ static bool check_var(u8 **p)
         /* wins2rtest=<seconds>[:<steps>]: such a trial's test of standby (hv_s2r_test.h). */
         hv_s2r_test_set(val);
     } else if (IS_VAR("winextoff=")) {
-        /* winextoff=1 stops the external displays' idle firmware (hv_s2r_extoff.h); else off. */
-        hv_s2r_extoff_set(val[0] == '1' && (val[1] == '\0' || val[1] == '\n'));
+        /* winextoff=<port 0><port 1>: how the external displays' idle firmware is stopped, a
+         * digit each (hv_s2r_extoff.h); off without it. */
+        hv_s2r_extoff_set(val);
 #endif
 #ifdef SPTM_VIRT_ESP
     } else if (IS_VAR("macos=")) {

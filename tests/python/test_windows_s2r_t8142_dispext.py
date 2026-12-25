@@ -418,6 +418,41 @@ static void adma_stuck(void)
     hv_s2r_t8142_dispext_back(&d, &io);
 }
 
+/* one port's words down and back at once, whatever its pipes; the other port is not touched */
+static void cycle(void)
+{
+    static const uint64_t ascs[2] = {ASC0, ASC1};
+    static const uint32_t pipe[2] = {0x528, 0x4b8};
+
+    for (int j = 0; j < 2; j++)
+        for (int left_on = 0; left_on < 2; left_on++) {
+            uint32_t saved[4];
+
+            fresh();
+            asc[j] = 0; /* stopped before */
+            *at(PS + pipe[j]) = left_on ? 0x3ff : 0x30f;
+            for (int k = 0; k < 4; k++)
+                saved[k] = *word(j, k);
+            assert(hv_s2r_t8142_dispext_cycle(&d, &io, j) == 0);
+            assert(!d.stopped && !writes_to(ascs[j], 0));
+            assert(d.pipes == (left_on ? 1u << (8 * j + (j ? 2 : 0)) : 0));
+            assert(now_us <= HV_S2R_T8142_DISPEXT_CYCLE_US + 1000);
+            for (int k = 0; k < 4; k++) {
+                assert(writes_to(PS + words[j][k], 0) >= 2);
+                assert(*word(j, k) == saved[k]);
+                assert(!touched(PS + words[!j][k], 0));
+            }
+            assert(!touched(ascs[!j], 0) && !writes_to(PS + pipe[j], 0));
+        }
+
+    fresh();
+    stuck_pa = PS + words[0][0];
+    assert(hv_s2r_t8142_dispext_cycle(&d, &io, 0) == -1 && d.stuck == 1);
+    fresh();
+    dead_pa = PS + words[1][0];
+    assert(hv_s2r_t8142_dispext_cycle(&d, &io, 1) == -1 && d.late == 1);
+}
+
 int main(void)
 {
     assert(hv_s2r_t8142_dispext_cpu_word(0) == PS + 0x428);
@@ -432,6 +467,7 @@ int main(void)
     write_disable();
     the_way_back();
     adma_stuck();
+    cycle();
     for (int j = 0; j < HV_S2R_T8142_DISPEXT_PORTS; j++)
         printf("%s %d %llx %x %x\n", hv_s2r_t8142_dispext_windows[j].node,
                hv_s2r_t8142_dispext_windows[j].idx,

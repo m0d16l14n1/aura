@@ -64,17 +64,10 @@ uint32_t hv_s2r_t8142_dispext_pipes(const struct hv_s2r_t8142_io *io)
     return on;
 }
 
-int hv_s2r_t8142_dispext_down(struct hv_s2r_t8142_dispext *d, const struct hv_s2r_t8142_io *io,
-                              uint32_t want)
+/* @d is all zero but for the looks taken before. */
+static int lower_ports(struct hv_s2r_t8142_dispext *d, const struct hv_s2r_t8142_io *io,
+                       uint32_t want)
 {
-    *d = (struct hv_s2r_t8142_dispext){0};
-
-    /* 11: before anything is lowered */
-    d->pipes = hv_s2r_t8142_dispext_pipes(io);
-    d->disp_on = PS_ACTUAL(rd(io, PS_BASE + PS_DISP_CPU)); /* 12 */
-    if (d->pipes || d->disp_on)
-        return -1;
-
     for (unsigned int j = 0; j < HV_S2R_T8142_DISPEXT_PORTS; j++) {
         uint32_t val;
 
@@ -122,6 +115,20 @@ int hv_s2r_t8142_dispext_down(struct hv_s2r_t8142_dispext *d, const struct hv_s2
     return d->stuck ? -1 : 0;
 }
 
+int hv_s2r_t8142_dispext_down(struct hv_s2r_t8142_dispext *d, const struct hv_s2r_t8142_io *io,
+                              uint32_t want)
+{
+    *d = (struct hv_s2r_t8142_dispext){0};
+
+    /* 11: before anything is lowered */
+    d->pipes = hv_s2r_t8142_dispext_pipes(io);
+    d->disp_on = PS_ACTUAL(rd(io, PS_BASE + PS_DISP_CPU)); /* 12 */
+    if (d->pipes || d->disp_on)
+        return -1;
+
+    return lower_ports(d, io, want);
+}
+
 void hv_s2r_t8142_dispext_back(struct hv_s2r_t8142_dispext *d, const struct hv_s2r_t8142_io *io)
 {
     for (unsigned int j = 0; j < HV_S2R_T8142_DISPEXT_PORTS; j++) {
@@ -144,4 +151,21 @@ void hv_s2r_t8142_dispext_back(struct hv_s2r_t8142_dispext *d, const struct hv_s
             d->late++;
     }
     d->adma_lowered = 0;
+}
+
+int hv_s2r_t8142_dispext_cycle(struct hv_s2r_t8142_dispext *d, const struct hv_s2r_t8142_io *io,
+                               unsigned int port)
+{
+    int ret;
+
+    *d = (struct hv_s2r_t8142_dispext){0};
+    ret = lower_ports(d, io, BIT32(port));
+    for (uint32_t us = 0;; us += 10) {
+        d->pipes = hv_s2r_t8142_dispext_pipes(io) & 0xffU << (8 * port);
+        if (!d->pipes || us >= HV_S2R_T8142_DISPEXT_CYCLE_US)
+            break;
+        io->delay_us(io->ctx, 10);
+    }
+    hv_s2r_t8142_dispext_back(d, io);
+    return ret || d->late ? -1 : 0;
 }

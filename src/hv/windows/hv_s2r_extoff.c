@@ -3,78 +3,68 @@
 
 #include "hv_s2r_extoff.h"
 
-/* One step and the look after it.  False when the port is lost (1, 2, 4). */
-static bool take(struct hv_s2r_extoff_result *r, const struct hv_s2r_extoff_ops *ops,
-                 unsigned int port, enum hv_s2r_extoff_step step, uint32_t *pipes)
+bool hv_s2r_extoff_parse(const char *val, uint8_t how[HV_S2R_EXTOFF_PORTS])
 {
-    enum hv_s2r_extoff_answer answer = ops->step(ops->ctx, port, step);
+    uint8_t got[HV_S2R_EXTOFF_PORTS];
 
-    /* The start raises pipes, if anything: no wait for them to go off. */
-    *pipes = ops->pipes(ops->ctx, port, step == HV_S2R_EXTOFF_START ? 0 : HV_S2R_EXTOFF_SETTLE_US);
-    ops->note(ops->ctx, port, step, answer, *pipes);
-
-    if (*pipes)
-        r->off_after[port] = HV_S2R_EXTOFF_STEPS; /* also when an earlier step had them off */
-    else if (r->off_after[port] == HV_S2R_EXTOFF_STEPS)
-        r->off_after[port] = step;
-    if (answer != HV_S2R_EXTOFF_GONE)
-        return true;
-    /* 2: the start and the idle can't be left out, and a port takes them at most twice */
-    if (step == HV_S2R_EXTOFF_DISPLAY_OFF || step == HV_S2R_EXTOFF_LINK_OFF)
-        r->left_out |= 1U << step;
-    return false;
+    for (unsigned int port = 0; port < HV_S2R_EXTOFF_PORTS; port++)
+        how[port] = HV_S2R_EXTOFF_LEAVE;
+    for (unsigned int port = 0; port < HV_S2R_EXTOFF_PORTS; port++) {
+        if (val[port] < '0' || val[port] >= '0' + HV_S2R_EXTOFF_HOWS)
+            return false;
+        got[port] = val[port] - '0';
+    }
+    if (val[HV_S2R_EXTOFF_PORTS] != '\0' && val[HV_S2R_EXTOFF_PORTS] != '\n')
+        return false;
+    for (unsigned int port = 0; port < HV_S2R_EXTOFF_PORTS; port++)
+        how[port] = got[port];
+    return true;
 }
 
-/* False when the port is lost. */
-static bool session(struct hv_s2r_extoff_result *r, const struct hv_s2r_extoff_ops *ops,
-                    unsigned int port, bool full, uint32_t *pipes)
+static enum hv_s2r_extoff_end run_port(struct hv_s2r_extoff_result *r,
+                                       const struct hv_s2r_extoff_ops *ops, unsigned int port,
+                                       uint8_t how)
 {
-    r->sessions[port]++;
-    if (!take(r, ops, port, HV_S2R_EXTOFF_START, pipes))
-        return false;
-    if (full)
-        for (enum hv_s2r_extoff_step s = HV_S2R_EXTOFF_DISPLAY_OFF; s <= HV_S2R_EXTOFF_LINK_OFF;
-             s++)
-            if (*pipes && !(r->left_out & 1U << s) && !take(r, ops, port, s, pipes))
-                return false;
-    return take(r, ops, port, HV_S2R_EXTOFF_IDLE, pipes);
+    uint32_t pipes;
+
+    if (how == HV_S2R_EXTOFF_LEAVE)
+        return HV_S2R_EXTOFF_LEFT;
+    if (!ops->running(ops->ctx, port))
+        return HV_S2R_EXTOFF_NOT_RUNNING;
+    pipes = ops->pipes(ops->ctx, port, 0);
+    if (!pipes)
+        return HV_S2R_EXTOFF_ALREADY;
+
+    for (enum hv_s2r_extoff_step step = 0; step < HV_S2R_EXTOFF_STEPS; step++) {
+        enum hv_s2r_extoff_answer answer;
+
+        if (step == HV_S2R_EXTOFF_RELEASE && how != HV_S2R_EXTOFF_RELEASED)
+            continue;
+        if (step == HV_S2R_EXTOFF_CYCLE && !pipes)
+            break;
+        answer = ops->step(ops->ctx, port, step);
+        /* The start raises pipes, if anything: no wait for them to go off. */
+        pipes =
+            ops->pipes(ops->ctx, port, step == HV_S2R_EXTOFF_START ? 0 : HV_S2R_EXTOFF_SETTLE_US);
+        ops->note(ops->ctx, port, step, answer, pipes);
+
+        if (pipes)
+            r->off_after[port] = HV_S2R_EXTOFF_STEPS; /* also when an earlier step had them off */
+        else if (r->off_after[port] == HV_S2R_EXTOFF_STEPS)
+            r->off_after[port] = step;
+        if (answer == HV_S2R_EXTOFF_GONE)
+            return HV_S2R_EXTOFF_LOST;
+        if (answer == HV_S2R_EXTOFF_NOT_DONE && step == HV_S2R_EXTOFF_START)
+            return HV_S2R_EXTOFF_LEFT; /* 2 */
+    }
+    return pipes ? HV_S2R_EXTOFF_STILL_ON : HV_S2R_EXTOFF_OFF;
 }
 
 void hv_s2r_extoff_run(struct hv_s2r_extoff_result *r, const struct hv_s2r_extoff_ops *ops,
-                       uint32_t ports)
+                       const uint8_t how[HV_S2R_EXTOFF_PORTS])
 {
-    bool full = false; /* a port's session 1 was not enough */
-
-    *r = (struct hv_s2r_extoff_result){0};
     for (unsigned int port = 0; port < HV_S2R_EXTOFF_PORTS; port++) {
-        uint32_t pipes;
-
         r->off_after[port] = HV_S2R_EXTOFF_STEPS;
-        if (!(ports & 1U << port) || !ops->running(ops->ctx, port)) {
-            r->end[port] = HV_S2R_EXTOFF_NOT_RUNNING;
-            continue;
-        }
-        if (!ops->pipes(ops->ctx, port, 0)) {
-            r->end[port] = HV_S2R_EXTOFF_ALREADY;
-            continue;
-        }
-
-        for (;;) {
-            bool was_full = full;
-
-            if (!session(r, ops, port, full, &pipes)) {
-                r->end[port] = HV_S2R_EXTOFF_LOST;
-                break;
-            }
-            if (!pipes) {
-                r->end[port] = HV_S2R_EXTOFF_OFF;
-                break;
-            }
-            full = true;
-            if (was_full) {
-                r->end[port] = HV_S2R_EXTOFF_STILL_ON;
-                break;
-            }
-        }
+        r->end[port] = run_port(r, ops, port, how[port]);
     }
 }
