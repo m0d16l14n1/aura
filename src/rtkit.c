@@ -477,6 +477,10 @@ bool rtkit_alloc_buffer(rtkit_dev_t *rtk, struct rtkit_buffer *bfr, size_t sz)
     }
 
     memset(bfr->bfr, 0, alloc_sz);
+    /* A coprocessor that does not see the caches must find zeroes, and later lose none of what it
+     * wrote to them. */
+    dc_cvac_range(bfr->bfr, alloc_sz);
+    sysop("dsb sy");
     bfr->sz = alloc_sz;
     bfr->owned = true;
 #ifdef AURA_WINDOWS
@@ -978,6 +982,11 @@ static void rtkit_crashed(rtkit_dev_t *rtk)
     if (rtk->crashlog_bfr.sz < sizeof(hdr)) {
         rtkit_printf("crashlog buffer too small (%#zx)\n", rtk->crashlog_bfr.sz);
         return;
+    }
+    /* Behind a DART the log is in RAM, and may not have gone through the caches. */
+    if (rtk->dart) {
+        dc_civac_range(rtk->crashlog_bfr.bfr, rtk->crashlog_bfr.sz);
+        sysop("dsb sy");
     }
     memcpy(&hdr, base, sizeof(hdr));
     if (hdr.type != 'CLHE') {

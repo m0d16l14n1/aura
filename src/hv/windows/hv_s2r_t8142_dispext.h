@@ -121,7 +121,7 @@ void hv_s2r_t8142_dispext_back(struct hv_s2r_t8142_dispext *d, const struct hv_s
  * down.  0, or -1 when its CPU word did not go off or a word did not come back.  A port not in
  * the table is not allowed.
  */
-#define HV_S2R_T8142_DISPEXT_CYCLE_US 20000 /* for the pipes to go off with the words */
+#define HV_S2R_T8142_DISPEXT_CYCLE_US 1000000 /* for the pipes to go off: Linux's hold */
 int hv_s2r_t8142_dispext_cycle(struct hv_s2r_t8142_dispext *d, const struct hv_s2r_t8142_io *io,
                                unsigned int port);
 

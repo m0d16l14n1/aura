@@ -160,11 +160,11 @@ int hv_s2r_t8142_dispext_cycle(struct hv_s2r_t8142_dispext *d, const struct hv_s
 
     *d = (struct hv_s2r_t8142_dispext){0};
     ret = lower_ports(d, io, BIT32(port));
-    for (uint32_t us = 0;; us += 10) {
+    for (uint32_t us = 0;; us += 1000) {
         d->pipes = hv_s2r_t8142_dispext_pipes(io) & 0xffU << (8 * port);
         if (!d->pipes || us >= HV_S2R_T8142_DISPEXT_CYCLE_US)
             break;
-        io->delay_us(io->ctx, 10);
+        io->delay_us(io->ctx, 1000);
     }
     hv_s2r_t8142_dispext_back(d, io);
     return ret || d->late ? -1 : 0;

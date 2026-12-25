@@ -43,9 +43,8 @@ static enum hv_s2r_extoff_end run_port(struct hv_s2r_extoff_result *r,
         if (step == HV_S2R_EXTOFF_CYCLE && !pipes)
             break;
         answer = ops->step(ops->ctx, port, step);
-        /* The start raises pipes, if anything: no wait for them to go off. */
-        pipes =
-            ops->pipes(ops->ctx, port, step == HV_S2R_EXTOFF_START ? 0 : HV_S2R_EXTOFF_SETTLE_US);
+        /* The same wait after each: a late drop must not be taken for the next one's */
+        pipes = ops->pipes(ops->ctx, port, HV_S2R_EXTOFF_SETTLE_US);
         ops->note(ops->ctx, port, step, answer, pipes);
 
         if (pipes)

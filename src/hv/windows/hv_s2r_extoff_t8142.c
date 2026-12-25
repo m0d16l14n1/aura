@@ -43,6 +43,8 @@
 
 #define ASC_CPU_CONTROL_RUN BIT(4)
 
+#define CACHE_LINE 64
+
 #define REMOTE_ALLOC_ENDPOINT 0x2d
 #define IOMFB_ENDPOINT        0x37
 
@@ -159,7 +161,8 @@ static void ext_answer(struct ext_port *p, u64 msg)
     }
 
     void *packet = p->shmem.bfr + areas[context] + offset;
-    dc_ivac_range(packet, length); /* 12 */
+    u32 into = offset & (CACHE_LINE - 1);
+    dc_ivac_range(packet - into, length + into); /* 12: from the start of a line */
     sysop("dsb sy");
     memcpy(&call, packet, sizeof(call));
     if ((u64)sizeof(call) + call.in_len + call.out_len > length) {
@@ -273,7 +276,7 @@ static int ext_stream(const char *dart_path)
 static bool ext_open(struct ext_port *p, unsigned int port)
 {
     char path[32];
-    u64 vm_base = 0;
+    u64 base;
 
     snprintf(path, sizeof(path), "/arm-io/dart-dcpext%u", port);
     int sid = ext_stream(path);
@@ -282,10 +285,12 @@ static bool ext_open(struct ext_port *p, unsigned int port)
         return false;
     }
 
-    /* The firmware is given whole addresses, with the bits above the tables' reach */
-    u64 base = dart_vm_base(p->dart);
-    if (ADT_GETPROP(adt, adt_path_offset(adt, path), "vm-base", &vm_base) < 0 || vm_base != base) {
-        printf("HV: extoff: %s has its pages from 0x%lx, not from 0x%lx\n", path, vm_base, base);
+    /*
+     * The firmware is given whole addresses.  On a locked stream dart_vm_base() leaves out the
+     * bits above the tables' reach, which the maps ignore: take them from the ADT.
+     */
+    if (ADT_GETPROP(adt, adt_path_offset(adt, path), "vm-base", &base) < 0) {
+        printf("HV: extoff: %s does not say where its pages start\n", path);
         return false;
     }
     p->iovad = iovad_init(base + EXTOFF_IOVA_START, base + EXTOFF_IOVA_END);

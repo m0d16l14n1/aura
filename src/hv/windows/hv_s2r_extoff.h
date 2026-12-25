@@ -19,7 +19,7 @@
  *     2   as 1, with the AP's link released through the display service (endpoint 0x37) first
  *
  * The pipes are looked at after each step.  With them still on at the end, the port's own power
- * words are lowered and given back once, as Linux lowers them after every stop.
+ * words are lowered and given back once (a second at most), as Linux lowers them after every stop.
  *
  * Ways this can go wrong, and what is done about it:
  *

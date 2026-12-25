@@ -33,7 +33,7 @@ ORDER = r"""
 
 struct fw {
     int runs, gone_at, missing, off_at, off_needs; /* what it is */
-    int stopped, gone, taken[STEPS], last;         /* where it is */
+    int stopped, gone, taken[STEPS], last, falling; /* where it is */
     uint32_t pipes;
 };
 
@@ -50,6 +50,8 @@ static uint32_t pipes(void *ctx, unsigned int port, uint32_t wait_us)
 {
     (void)ctx;
     assert(wait_us <= HV_S2R_EXTOFF_SETTLE_US);
+    if (fw[port].falling && wait_us == HV_S2R_EXTOFF_SETTLE_US)
+        fw[port].pipes = 0; /* they take a while */
     return fw[port].pipes;
 }
 
@@ -72,7 +74,7 @@ static enum hv_s2r_extoff_answer step(void *ctx, unsigned int port, enum hv_s2r_
     if (f->missing & 1 << s)
         return HV_S2R_EXTOFF_NOT_DONE;
     if (f->off_at == (int)s && (!f->off_needs || f->taken[f->off_needs]))
-        f->pipes = 0;
+        f->falling = 1;
     f->stopped |= s == IDLE;
     return HV_S2R_EXTOFF_DONE;
 }
@@ -121,6 +123,7 @@ static void check(const struct hv_s2r_extoff_result *r, const uint8_t how[2])
         assert(!f->taken[REL] || how[j] == HV_S2R_EXTOFF_RELEASED);
         assert(!(f->gone && r->end[j] != HV_S2R_EXTOFF_LOST));
         assert((r->off_after[j] < STEPS) == (f->taken[START] && !f->pipes));
+        assert(r->off_after[j] == STEPS || (int)r->off_after[j] == f->off_at);
         switch (r->end[j]) {
             case HV_S2R_EXTOFF_LEFT: /* 2: nothing after a start that sent nothing */
                 assert(!how[j] || (f->missing & 1 << START));
@@ -244,7 +247,6 @@ asc_dev_t *asc_init(const char *path);
 bool asc_recv(asc_dev_t *a, struct asc_message *m);
 void asc_i2a_enable(asc_dev_t *a, bool on);
 dart_dev_t *dart_init_adt_display(const char *path, int inst, int sid);
-u64 dart_vm_base(dart_dev_t *d);
 void *dart_translate_silent(dart_dev_t *d, u64 iova);
 iova_domain_t *iovad_init(u64 start, u64 end);
 bool iova_reserve(iova_domain_t *d, u64 iova, size_t n);
@@ -281,7 +283,7 @@ enum { NEVER, AT_START, AT_RELEASE, AT_CALLS, AT_IDLE, AT_IDLE_RELEASED, AT_POWE
 static struct {
     /* what it is */
     int off_at, call_context;
-    bool silent, no_service, no_alloc, no_initialized, no_answer, dies_after_release, locked,
+    bool silent, no_service, no_alloc, no_initialized, no_answer, dies_after_release, no_base,
         stuck, off_before, chatty;
     /* where it is */
     bool hello, alloc_ep, service_ep, has_shmem, released, idle, dead;
@@ -394,6 +396,8 @@ int sim_prop(int node, const char *name, void *val, size_t size)
         *(u32 *)val = 23;
     } else {
         assert(!strcmp(name, "vm-base") && size == 8);
+        if (fw[node - 20].no_base)
+            return -1;
         *(u64 *)val = VM_BASE;
     }
     return 0;
@@ -426,7 +430,6 @@ dart_dev_t *dart_init_adt_display(const char *path, int inst, int sid)
     d[j].port = j;
     return &d[j];
 }
-u64 dart_vm_base(dart_dev_t *d) { return fw[d->port].locked ? 0 : VM_BASE; }
 void *dart_translate_silent(dart_dev_t *d, u64 iova)
 {
     UNUSED(d);
@@ -499,7 +502,8 @@ bool rtkit_alloc_buffer(rtkit_dev_t *r, struct rtkit_buffer *b, size_t n)
     int j = r->port;
 
     assert(n == SHMEM && !b->bfr);
-    fw[j].cpu = calloc(1, n); /* zero for the AP, and not yet for the firmware */
+    fw[j].cpu = aligned_alloc(SZ_16K, n); /* zero for the AP, and not yet for the firmware */
+    memset(fw[j].cpu, 0, n);
     fw[j].ram = malloc(n);
     memset(fw[j].ram, 0xa5, n);
     *b = (struct rtkit_buffer){fw[j].cpu, DVA, n};
@@ -514,7 +518,11 @@ static u8 *ram_of(void *p, size_t n)
     abort();
 }
 void dc_cvac_range(void *p, size_t n) { memcpy(ram_of(p, n), p, n); }
-void dc_ivac_range(void *p, size_t n) { memcpy(p, ram_of(p, n), n); }
+void dc_ivac_range(void *p, size_t n)
+{
+    assert(!((uintptr_t)p % 64)); /* aura's does not start at the line's start by itself */
+    memcpy(p, ram_of(p, n), n);
+}
 
 /* its calls after the release: a service, a hotplug with a long answer, a notice */
 static const struct { const char *tag; u32 in, out; u8 answer; } calls[] = {
@@ -523,14 +531,14 @@ static const struct { const char *tag; u32 in, out; u8 answer; } calls[] = {
 static void call(int j)
 {
     int c = fw[j].call_context, n = fw[j].call - 1;
-    u32 at = area[c] + 0x40 * n, len = 12 + calls[n].in + calls[n].out;
+    u32 at = area[c] + 0x50 * n, len = 12 + calls[n].in + calls[n].out;
     u8 *p = fw[j].ram + at;
 
     memcpy(p, calls[n].tag, 4);
     memcpy(p + 4, &calls[n].in, 4);
     memcpy(p + 8, &calls[n].out, 4);
     memset(p + 12, 0x77, calls[n].in + calls[n].out);
-    say(j, 0x37, 2 | c << 8 | (u64)(0x40 * n) << 16 | (u64)len << 32);
+    say(j, 0x37, 2 | c << 8 | (u64)(0x50 * n) << 16 | (u64)len << 32);
 }
 
 bool rtkit_send(rtkit_dev_t *r, const struct rtkit_message *m)
@@ -552,7 +560,7 @@ bool rtkit_send(rtkit_dev_t *r, const struct rtkit_message *m)
     assert((m->msg & 0xf) == 2 && fw[j].has_shmem);
     if (m->msg & 0x40) { /* an answer: to the call it waits with, in that one's context */
         int n = fw[j].call - 1;
-        u8 *out = fw[j].ram + area[fw[j].call_context] + 0x40 * n + 12 + calls[n].in;
+        u8 *out = fw[j].ram + area[fw[j].call_context] + 0x50 * n + 12 + calls[n].in;
 
         assert(fw[j].call >= 1 && fw[j].call <= 3);
         assert(m->msg == (2 | 0x40 | (u64)fw[j].call_context << 8));
@@ -713,7 +721,7 @@ int main(void)
             fw[j].no_initialized = trouble == 3;
             fw[j].no_answer = trouble == 4;
             fw[j].dies_after_release = trouble == 5;
-            fw[j].locked = trouble == 6;
+            fw[j].no_base = trouble == 6;
             fw[j].chatty = trouble == 7;
             if (trouble == 8) {
                 fw[j].off_at = NEVER;
