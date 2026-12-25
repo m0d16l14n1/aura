@@ -88,6 +88,7 @@ static int s2r_cpu_last = -1;
 static u64 s2r_cpu_due;
 static u64 s2r_cpu_ok_mask, s2r_cpu_seen, s2r_cpu_not_mask;
 static u32 s2r_cpu_ok, s2r_cpu_unanswered, s2r_cpu_refused, s2r_cpu_last_refusal;
+static u32 s2r_cpu_up; /* looks with none of the wanted cores at rest */
 
 /* The freeze.  `others` is every started core but the boot core, 0 if there is no freeze. */
 static u64 s2r_freeze_others;
@@ -962,7 +963,7 @@ static void s2r_freeze(u64 cores)
  * that wakes the boot core is often still up when that waits again.  So the boot core, which has
  * nothing else to do, gives them a moment to come together.
  */
-static u64 s2r_freeze_gather(u64 others)
+static u64 s2r_gather(u64 others)
 {
     u64 until = hv_host_counter() + mrs(CNTFRQ_EL0) / 1000000 * S2R_CPU_GATHER_US;
 
@@ -979,7 +980,7 @@ static u64 s2r_freeze_gather(u64 others)
 static void s2r_freeze_try(enum hv_s2r_test_step step, u64 proven)
 {
     u64 others = s2r_freeze_others;
-    u64 idle = s2r_freeze_gather(others);
+    u64 idle = s2r_gather(others);
     u64 now = hv_host_counter();
     struct hv_s2r_freeze_state s = {
         .others = others,
@@ -1046,17 +1047,16 @@ void hv_s2r_cpu_idle(int standby, unsigned long long proven)
         return;
     }
 
-    u64 idle = proven & __atomic_load_n(&hv_cpus_idle_el2, __ATOMIC_ACQUIRE) &
-               __atomic_load_n(&hv_cpus_in_guest, __ATOMIC_ACQUIRE);
-
-    for (int i = 0; i < MAX_CPUS; i++)
-        if (!s2r_cpus[i])
-            idle &= ~BIT(i);
-
+    /* Failure mode 18. */
+    u64 wanted = proven & hv_s2r_cpu_wanted(hv_s2r_cpu_cores(), s2r_cpu_seen);
+    u64 idle = wanted & s2r_gather(wanted) & __atomic_load_n(&hv_cpus_in_guest, __ATOMIC_ACQUIRE);
     int cpu = hv_s2r_cpu_next(idle, s2r_cpu_last);
 
-    if (cpu < 0)
+    if (cpu < 0) {
+        s2r_cpu_up++;
+        s2r_cpu_due = now + mrs(CNTFRQ_EL0) / 100;
         return;
+    }
     s2r_cpu_last = cpu;
     s2r_cpu_turn(cpu);
 }
@@ -1066,12 +1066,12 @@ void hv_s2r_cpu_epoch_end(struct hv_s2r_report *r)
     r->cycled = s2r_cpu_ok_mask;
     r->cycle_stopped = s2r_cpu_armed && !__atomic_load_n(&s2r_cpu_on, __ATOMIC_RELAXED);
     r->freezes = s2r_freezes;
-    if (!s2r_cpu_seen && !s2r_cpu_unanswered && !s2r_cpu_refused)
+    if (!s2r_cpu_seen && !s2r_cpu_unanswered && !s2r_cpu_refused && !s2r_cpu_up)
         return;
     printf("HV: s2r: epoch wakes ok %u on cpus 0x%lx, no answer %u, refused %u (last reason "
-           "%u), both on cpus 0x%lx%s\n",
+           "%u), both on cpus 0x%lx, none at rest %u, still to do 0x%lx%s\n",
            s2r_cpu_ok, s2r_cpu_ok_mask, s2r_cpu_unanswered, s2r_cpu_refused, s2r_cpu_last_refusal,
-           s2r_cpu_not_mask,
+           s2r_cpu_not_mask, s2r_cpu_up, (u64)hv_s2r_cpu_cores() & ~s2r_cpu_seen,
            __atomic_load_n(&s2r_cpu_on, __ATOMIC_RELAXED) ? "" : ", stopped by a failure");
     if (s2r_freeze_others)
         printf("HV: s2r: epoch freezes ok %u, undone %u; not taken: unproven %u, not in guest %u, "
@@ -1086,7 +1086,7 @@ void hv_s2r_cpu_epoch_end(struct hv_s2r_report *r)
                 printf(" cpu%d %u", i, s2r_freeze_awake[i]);
         printf("\n");
     }
-    s2r_cpu_ok = s2r_cpu_unanswered = s2r_cpu_refused = 0;
+    s2r_cpu_ok = s2r_cpu_unanswered = s2r_cpu_refused = s2r_cpu_up = 0;
     s2r_cpu_ok_mask = s2r_cpu_not_mask = 0;
     s2r_freezes = s2r_freeze_undone = 0;
     memset(s2r_freeze_not, 0, sizeof(s2r_freeze_not));

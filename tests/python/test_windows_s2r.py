@@ -163,6 +163,10 @@ static void differences(void)
 static void wakes(void)
 {
     /* every core in turn, whatever the gaps; the same one again only if it is alone */
+    /* Cores still to do go first; once all had their turn, everyone again. */
+    assert(hv_s2r_cpu_wanted(0x3bf, 0) == 0x3bf);
+    assert(hv_s2r_cpu_wanted(0x3bf, 0x3be) == 1);
+    assert(hv_s2r_cpu_wanted(0x3bf, 0x3bf) == 0x3bf);
     assert(hv_s2r_cpu_next(0, -1) == -1);
     assert(hv_s2r_cpu_next(0x3fe, -1) == 1);
     assert(hv_s2r_cpu_next(0x3fe, 1) == 2);
@@ -547,9 +551,9 @@ def test_freeze_order():
     attempt = body(src, "static void s2r_freeze_try(")
     assert attempt.count("s2r_freeze(others);") == 1
     # a core of a guest that is not quite idle is waited for, but no interrupt of the boot core's
-    in_order(body(src, "static u64 s2r_freeze_gather("),
+    in_order(body(src, "static u64 s2r_gather("),
              ["others & ~idle", "mrs(ISR_EL1)", ">= until", "return idle;"])
-    in_order(attempt, ["s2r_freeze_gather(others)", "now = hv_host_counter()",
+    in_order(attempt, ["s2r_gather(others)", "now = hv_host_counter()",
                        "hv_s2r_freeze_decide(", "HV_S2R_FREEZE_OK", "return;",
                        "!step && s2r_boot && s2r_freeze_ok && !hv_s2r_soc_due(others)", "return;",
                        "s2r_freeze(others);"])

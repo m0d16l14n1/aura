@@ -79,6 +79,15 @@
  * 17. An interrupt for the guest comes to a core that is held already, and would wait for the
  *     whole sleep.  The core says so, and the sleep is called off (hv_s2r_cpu_stirred()).
  *
+ * And for the turns of the single cores again:
+ *
+ * 18. A core is up at every look, though the guest idles nearly all the time: the looks come right
+ *     after the boot core's own wake, and the core that wakes it is still up then.  On a T8142 one
+ *     core missed its turn 238 times in a row while the others took theirs again and again, and
+ *     without it no freeze is ever tried.  So the cores still to do come first, they are given the
+ *     same moment to come to rest as before a freeze, and with none of them there the next look is
+ *     soon.
+ *
  * Kept free of other aura headers so the host tests can compile it alone.
  */
 
@@ -112,6 +121,13 @@ enum hv_s2r_cpu_order {
 static inline int hv_s2r_cpu_settled(unsigned int state)
 {
     return state == HV_S2R_CPU_REFUSED || state == HV_S2R_CPU_AWAKE;
+}
+
+/* Whose turn it can be (failure mode 18): those of `cores` not seen yet, or all of them again. */
+static inline unsigned long long hv_s2r_cpu_wanted(unsigned long long cores,
+                                                   unsigned long long seen)
+{
+    return cores & ~seen ? cores & ~seen : cores;
 }
 
 /* The next of `cores` after `last`, round and round; -1 if there is none. */
