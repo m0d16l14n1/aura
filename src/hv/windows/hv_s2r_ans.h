@@ -36,9 +36,11 @@
  *     request would never be answered.  No sleep (NOT_RUNNING).  The status word does not
  *     tell: a coprocessor that only waits for work reads stopped and idle too (0x6e with RUN
  *     set in 88 of 100 reads of a J815's ANS under a running Linux).
- *  5. A message from the coprocessor waits in the mailbox: it is the guest's, and the polled
- *     stop would take it (6).  Or there is no room to send.  No sleep (BUSY), and it is looked
- *     at again right before the SEP is told.
+ *  5. A message from the coprocessor waits in the mailbox, and stays there: with the controller
+ *     shut down nobody has a reason to read it.  A notification is taken and answered here as
+ *     the stop does (7), one at a time and only with room for the answer.  Anything else is
+ *     somebody's: no sleep (BUSY), with the message for the log, as when there is no room to
+ *     send.  It is looked at again right before the SEP is told.
  *  6. A register read faults.  Nothing more is read; no sleep (FAULT).
  *
  *  The last stop: after the SEP is told, before the PCIe block goes down; nothing calls it off
@@ -184,16 +186,23 @@ struct hv_s2r_ans {
     uint32_t stop_us;        /* time spent waiting in the stop */
     uint32_t seen;           /* messages read in the stop */
     uint32_t echoed;         /* 7 */
-    uint32_t other;          /* 7: dropped, nobody's */
+    uint32_t other;          /* 5, 7: dropped, nobody's */
+    uint64_t other_msg;      /* the last of them */
+    uint32_t other_ep;
     uint32_t echoes_dropped; /* 8 */
     bool faulted;            /* 12 */
     bool woke_off;           /* 14: the domain read off at the wake; nothing was turned on */
 };
 
 /*
- * 1-6: reads only.  @have: aura found the windows and the mailbox in the ADT.  Called in the
- * read-only block before anything is armed, and again right before the SEP is told; only an OK
- * from the second lets the stop run.
+ * 5: answers what the coprocessor has waiting, as the stop would.  false when something else came
+ * (@other_msg), when there is no room to send, or on a fault.
+ */
+bool hv_s2r_ans_drain(struct hv_s2r_ans *s, const struct hv_s2r_ans_io *io);
+/*
+ * 1-6: changes nothing the coprocessor or its driver sees but 5's answers.  @have: aura found the
+ * windows and the mailbox in the ADT.  Called in the read-only block before anything is armed, and
+ * again right before the SEP is told; only an OK from the second lets the stop run.
  */
 enum hv_s2r_ans_check hv_s2r_ans_check(struct hv_s2r_ans *s, const struct hv_s2r_ans_io *io,
                                        bool have);

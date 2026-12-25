@@ -287,13 +287,29 @@ int main(void)
     assert(hv_s2r_pmp_check(&s, &io, true, false, true) == HV_S2R_PMP_NOT_RUNNING);
     assert(!s.rtkit.checked);
 
-    /* 5: a message waiting, or no room */
+    /* 5: notifications are answered, the other system endpoints' go to the caller */
     reset();
-    post(0, MSG(5, 1), HV_S2R_ANS_EP_SYSLOG);
-    assert(hv_s2r_pmp_check(&s, &io, true, false, true) == HV_S2R_PMP_BUSY && in_at == 0);
+    post(0, MSG(HV_S2R_ANS_SYSLOG_LOG, 1), HV_S2R_ANS_EP_SYSLOG);
+    post(0, MSG(0, 1), 0xd);
+    post(0, MSG(HV_S2R_ANS_SYSLOG_LOG, 2), HV_S2R_ANS_EP_SYSLOG);
+    assert(hv_s2r_pmp_check(&s, &io, true, false, true) == HV_S2R_PMP_OK);
+    assert(in_at == 3 && out_n == 2 && handled == 1);
+    /* ... but not what the caller does not take, management's, or the guest driver's own */
+    reset();
+    post(0, MSG(0, 1), HV_S2R_PMP_EP_CRASHLOG);
+    assert(hv_s2r_pmp_check(&s, &io, true, false, true) == HV_S2R_PMP_BUSY && handled == 1);
+    reset();
+    post(0, MSG(HV_S2R_PMP_HELLO, 0), HV_S2R_ANS_EP_MGMT);
+    assert(hv_s2r_pmp_check(&s, &io, true, false, true) == HV_S2R_PMP_BUSY && handled == 0);
+    reset();
+    post(0, 5, HV_S2R_PMP_EP_APP);
+    assert(hv_s2r_pmp_check(&s, &io, true, false, true) == HV_S2R_PMP_BUSY && handled == 0);
+    assert(s.rtkit.other_msg == 5 && s.rtkit.other_ep == HV_S2R_PMP_EP_APP);
+    /* no room */
     reset();
     full_always = true;
-    assert(hv_s2r_pmp_check(&s, &io, true, false, true) == HV_S2R_PMP_BUSY);
+    post(0, MSG(HV_S2R_ANS_SYSLOG_LOG, 1), HV_S2R_ANS_EP_SYSLOG);
+    assert(hv_s2r_pmp_check(&s, &io, true, false, true) == HV_S2R_PMP_BUSY && in_at == 0);
 
     /* 6 */
     reset();
@@ -306,7 +322,7 @@ int main(void)
     /* a refusal at the second check takes the OK back; no stop follows */
     reset();
     assert(hv_s2r_pmp_check(&s, &io, true, false, true) == HV_S2R_PMP_OK);
-    post(0, MSG(5, 1), HV_S2R_ANS_EP_SYSLOG);
+    post(0, 5, HV_S2R_PMP_EP_APP);
     assert(hv_s2r_pmp_check(&s, &io, true, false, false) == HV_S2R_PMP_BUSY);
     hv_s2r_pmp_stop(&s, &io);
     assert(out_n == 0 && !s.rtkit.stopped && s.rtkit.stop_error == HV_S2R_ANS_STOP_NOT_CHECKED);

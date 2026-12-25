@@ -5,6 +5,22 @@
 
 #define PMP_MSG(type, low) (((uint64_t)(type) << HV_S2R_ANS_TYPE_SHIFT) | (uint64_t)(low))
 
+/* 5 */
+static bool pmp_drain(struct hv_s2r_pmp *s, const struct hv_s2r_pmp_io *io)
+{
+    const struct hv_s2r_ans_io *r = io->rtkit;
+
+    for (unsigned int i = 0; i < 16; i++) {
+        if (hv_s2r_ans_drain(&s->rtkit, r))
+            return true;
+        if (r->faulted(r->ctx) || !s->rtkit.other || s->rtkit.other_ep == HV_S2R_ANS_EP_MGMT ||
+            s->rtkit.other_ep >= HV_S2R_PMP_EP_APP ||
+            !io->handle(r->ctx, s->rtkit.other_msg, s->rtkit.other_ep))
+            return false;
+    }
+    return false;
+}
+
 enum hv_s2r_pmp_check hv_s2r_pmp_check(struct hv_s2r_pmp *s, const struct hv_s2r_pmp_io *io,
                                        bool owned, bool given_up, bool first)
 {
@@ -30,10 +46,8 @@ enum hv_s2r_pmp_check hv_s2r_pmp_check(struct hv_s2r_pmp *s, const struct hv_s2r
     s->control = control;
     if (!(control & HV_S2R_ANS_CPU_CONTROL_RUN))
         return HV_S2R_PMP_NOT_RUNNING; /* 4 */
-    if (r->can_recv(r->ctx) || !r->can_send(r->ctx))
-        return HV_S2R_PMP_BUSY; /* 5 */
-    if (r->faulted(r->ctx))
-        return HV_S2R_PMP_FAULT;
+    if (!pmp_drain(s, io))
+        return r->faulted(r->ctx) ? HV_S2R_PMP_FAULT : HV_S2R_PMP_BUSY; /* 5 */
 
     if (first) {
         s->dart_sig = io->dart_sig(r->ctx);

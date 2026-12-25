@@ -462,6 +462,11 @@ static void refusals(void)
     assert(hv_s2r_t8142_prepare(&c, &io, 60) == HV_S2R_T8142_BUS_BUSY);
     assert(writes == 0 && fifo_n == 1);
     untouched();
+    hv_s2r_t8142_bus_drain(&io); /* still there much later: nobody's */
+    assert(writes == 0 && fifo_n == 0);
+    hv_s2r_t8142_bus_drain(&io);
+    assert(hv_s2r_t8142_prepare(&c, &io, 60) == HV_S2R_T8142_OK);
+    hv_s2r_t8142_finish(&c, &io);
 
     for (int good = 0; good < 4; good++) { /* the bus dies at each rtc_read exchange in turn */
         fill();

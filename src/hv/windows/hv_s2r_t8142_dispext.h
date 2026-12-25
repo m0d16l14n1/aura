@@ -85,6 +85,9 @@ extern const struct hv_s2r_t8142_window hv_s2r_t8142_dispext_windows[HV_S2R_T814
 /* The address of the port's CPU power word, or 0 for no such port (8). */
 uint64_t hv_s2r_t8142_dispext_cpu_word(unsigned int port);
 
+/* 11: the ports' domains that are on now, as @pipes below.  Reads the PMGR only. */
+uint32_t hv_s2r_t8142_dispext_pipes(const struct hv_s2r_t8142_io *io);
+
 struct hv_s2r_t8142_dispext {
     /* what back() has to undo */
     uint32_t lowered;      /* ports whose three words were lowered */

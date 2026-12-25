@@ -142,6 +142,10 @@ int hv_s2r_t8142_note(const struct hv_s2r_t8142_io *io, uint16_t addr, uint8_t v
 /* The SoC's watchdog, @seconds from now.  Also right with the MMU and the caches off. */
 void hv_s2r_t8142_watchdog(const struct hv_s2r_t8142_io *io, uint32_t seconds);
 
+/* Takes the replies waiting on the PMU's bus: for a caller that BUS_BUSY refused and that comes
+ * back much later (5). */
+void hv_s2r_t8142_bus_drain(const struct hv_s2r_t8142_io *io);
+
 enum hv_s2r_t8142_refusal hv_s2r_t8142_prepare(struct hv_s2r_t8142_commit *c,
                                                const struct hv_s2r_t8142_io *io, uint32_t seconds);
 /* After the last refusal (SEP stop): clear ps_locks, mask wakes, write PMU stage. */

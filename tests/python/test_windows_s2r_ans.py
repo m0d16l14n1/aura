@@ -252,11 +252,22 @@ int main(void)
     /* 5 */
     reset();
     post(0, MSG(HV_S2R_ANS_SYSLOG_LOG, 7), HV_S2R_ANS_EP_SYSLOG);
+    post(0, MSG(HV_S2R_ANS_IOREPORT_NOTE1, 9), HV_S2R_ANS_EP_IOREPORT);
+    assert(hv_s2r_ans_check(&s, &io, true) == HV_S2R_ANS_OK && s.checked && !s.other);
+    assert(in_at == 2 && out_n == 2); /* each answered with itself, in order */
+    assert(out[0].m == MSG(HV_S2R_ANS_SYSLOG_LOG, 7) && out[0].ep == HV_S2R_ANS_EP_SYSLOG);
+    assert(out[1].m == MSG(HV_S2R_ANS_IOREPORT_NOTE1, 9) && out[1].ep == HV_S2R_ANS_EP_IOREPORT);
+    reset();
+    post(0, 0x1234, 0x20); /* somebody's: reported, and nothing after it is taken */
+    post(0, MSG(HV_S2R_ANS_SYSLOG_LOG, 7), HV_S2R_ANS_EP_SYSLOG);
     assert(hv_s2r_ans_check(&s, &io, true) == HV_S2R_ANS_BUSY && !s.checked);
-    assert(in_at == 0); /* the guest's message is left where it is */
+    assert(in_at == 1 && out_n == 0 && s.other == 1 && s.other_msg == 0x1234 && s.other_ep == 0x20);
     reset();
     full_always = true;
     assert(hv_s2r_ans_check(&s, &io, true) == HV_S2R_ANS_BUSY);
+    post(0, MSG(HV_S2R_ANS_SYSLOG_LOG, 7), HV_S2R_ANS_EP_SYSLOG);
+    assert(hv_s2r_ans_check(&s, &io, true) == HV_S2R_ANS_BUSY && !s.checked);
+    assert(in_at == 0); /* no room for the answer: the message stays */
 
     /* 6 */
     reset();

@@ -53,16 +53,24 @@ static int asc_running(const struct hv_s2r_t8142_io *io, unsigned int j)
            (rd(io, asc_control(j)) & ASC_CPU_CONTROL_RUN);
 }
 
+uint32_t hv_s2r_t8142_dispext_pipes(const struct hv_s2r_t8142_io *io)
+{
+    uint32_t on = 0;
+
+    for (unsigned int j = 0; j < HV_S2R_T8142_DISPEXT_PORTS; j++)
+        for (unsigned int k = 0; k < HV_S2R_T8142_DISPEXT_PIPES; k++)
+            if (PS_ACTUAL(rd(io, PS_BASE + ports[j].pipe[k])))
+                on |= BIT32(8 * j + k);
+    return on;
+}
+
 int hv_s2r_t8142_dispext_down(struct hv_s2r_t8142_dispext *d, const struct hv_s2r_t8142_io *io,
                               uint32_t want)
 {
     *d = (struct hv_s2r_t8142_dispext){0};
 
     /* 11: before anything is lowered */
-    for (unsigned int j = 0; j < HV_S2R_T8142_DISPEXT_PORTS; j++)
-        for (unsigned int k = 0; k < HV_S2R_T8142_DISPEXT_PIPES; k++)
-            if (PS_ACTUAL(rd(io, PS_BASE + ports[j].pipe[k])))
-                d->pipes |= BIT32(8 * j + k);
+    d->pipes = hv_s2r_t8142_dispext_pipes(io);
     d->disp_on = PS_ACTUAL(rd(io, PS_BASE + PS_DISP_CPU)); /* 12 */
     if (d->pipes || d->disp_on)
         return -1;

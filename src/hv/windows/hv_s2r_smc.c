@@ -211,10 +211,20 @@ enum hv_s2r_smc_refusal hv_s2r_smc_prepare(struct hv_s2r_smc *s, const struct hv
 
     if (!hv_s2r_smc_buffer_ok(sram_base, sram_size, shmem))
         return HV_S2R_SMC_NO_BUFFER;
-    if (io->can_recv(io->ctx))
-        return HV_S2R_SMC_BUSY;
+    /* 3: one at a time; with no room for its answer, a message stays where it is */
+    for (unsigned int i = 0; i < 64 && io->can_send(io->ctx) && io->can_recv(io->ctx); i++) {
+        uint64_t msg;
+        uint32_t ep;
+
+        if (io->recv(io->ctx, &msg, &ep)) {
+            take(s, msg, ep);
+            pay(s, io);
+        }
+    }
     if (!io->can_send(io->ctx))
         return HV_S2R_SMC_INBOX_FULL;
+    if (s->events || s->foreign || s->owed_n || io->can_recv(io->ctx))
+        return HV_S2R_SMC_BUSY;
     s->ready = true;
     return HV_S2R_SMC_OK;
 }

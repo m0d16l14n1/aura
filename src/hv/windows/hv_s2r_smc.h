@@ -40,9 +40,11 @@
  *     read from a reg), and it is taken only
  *     where it lies inside /arm-io's device ranges (hv_s2r_smc_window()); a bus address, or
  *     anything else, leaves the SMC alone.
- *  3. A command of the guest's is under way at the freeze: its answer would be taken here.
- *     prepare() refuses while a message waits in the outbox or the inbox cannot take one, and
- *     takes nothing from either.  The guest's driver votes only with nothing in flight.
+ *  3. Messages wait in the outbox: the guest's driver reads it only around its own commands.
+ *     prepare() takes them as Linux does before its last stop, and answers the system endpoints'
+ *     (5), each only with room for its answer.  It refuses once for a lid or button event among
+ *     them, which the guest's driver finds by reading the state, and for anything else.  A
+ *     command's answer is never there: the guest's driver votes only with nothing in flight.
  *  4. An event (lid, button, battery) arrives during stop(): it is taken from the outbox here and
  *     never reaches the guest.  It is counted (@events, @last_event).  After a sleep the guest
  *     re-reads its state instead of relying on events; @mbsw says what woke it, and AURASTBY
@@ -118,7 +120,7 @@ struct hv_s2r_smc_io {
 enum hv_s2r_smc_refusal {
     HV_S2R_SMC_OK = 0,
     HV_S2R_SMC_NO_BUFFER,  /* 0, or its 8 bytes not inside the SRAM window */
-    HV_S2R_SMC_BUSY,       /* a message waits in the outbox */
+    HV_S2R_SMC_BUSY,       /* an event was among the messages waiting, or one still waits (3) */
     HV_S2R_SMC_INBOX_FULL, /* the SMC does not take a message now */
 };
 

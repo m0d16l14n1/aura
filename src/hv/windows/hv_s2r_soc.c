@@ -385,8 +385,9 @@ static bool hv_s2r_soc_ans_check(struct s2r_soc *s)
     s->refused = HV_S2R_SOC_ANS;
     s->ans_refused = r;
     printf("HV: s2r: soc: no sleep: the SSD is not shut down for one (%u: CC 0x%x CSTS 0x%x CPU "
-           "control 0x%x status 0x%x)\n",
-           r, s->ans.cc, s->ans.csts, s->ans.control, s->ans.status);
+           "control 0x%x status 0x%x, other messages %u, last 0x%lx on 0x%x)\n",
+           r, s->ans.cc, s->ans.csts, s->ans.control, s->ans.status, s->ans.other, s->ans.other_msg,
+           s->ans.other_ep);
     return false;
 }
 
@@ -615,8 +616,9 @@ static bool soc_pmp_check(struct s2r_soc *s, bool first)
         return true;
     s->refused = HV_S2R_SOC_PMP;
     s->pmp_refused = r;
-    printf("HV: s2r: soc: no sleep: guest PMP cannot be stopped for one (%u: CPU 0x%x)\n", r,
-           s->pmp.control);
+    printf("HV: s2r: soc: no sleep: guest PMP cannot be stopped for one (%u: CPU 0x%x, other "
+           "messages %u, last 0x%lx on 0x%x)\n",
+           r, s->pmp.control, s->pmp.rtkit.other, s->pmp.rtkit.other_msg, s->pmp.rtkit.other_ep);
     return false;
 }
 
@@ -985,7 +987,9 @@ static void soc_dispext_init(void)
         }
         soc_dispext_ports |= BIT(j);
     }
-    printf("HV: s2r: soc: external display ports the commit lowers: 0x%x\n", soc_dispext_ports);
+    printf("HV: s2r: soc: external display ports the commit lowers: 0x%x; their firmwares' domains "
+           "on now: 0x%x\n",
+           soc_dispext_ports, hv_s2r_t8142_dispext_pipes(&soc_io));
 }
 
 /*
@@ -1264,6 +1268,10 @@ static u64 s2r_soc_down(void *arg)
         return 0;
     }
 
+    (void)pmgr_power_on(0, "NUB_SPMI0"); /* 7: the bus is read next, and gates itself when idle */
+    /* 7: what still waits a back-off after the last refusal is nobody's: its user gave up */
+    if (soc_tries[HV_S2R_SOC_PMU_BUSY])
+        hv_s2r_t8142_bus_drain(io);
     enum hv_s2r_t8142_refusal r = hv_s2r_t8142_prepare(&s->c, io, s->seconds);
 
     if (r != HV_S2R_T8142_OK) {
@@ -1467,6 +1475,27 @@ static int soc_not(enum hv_s2r_soc_verdict v, u64 now)
     return 0;
 }
 
+/*
+ * After a try that a step called off, everything undone: what each of the checks before the commit
+ * says now, not only the first that refused.  Nothing here changes what the guest sees but the
+ * answers to its coprocessors' waiting notifications, as in the try itself.
+ */
+static void soc_print_checks(struct s2r_soc *s)
+{
+    unsigned int verdict = s->refused;
+    bool mtp = hv_windows_mtp_soc_save(), sep = hv_sep_soc_save(), radio = hv_windows_n1_quiet();
+    bool ans = hv_s2r_soc_ans_check(s), pmp = soc_pmp_check(s, true);
+    enum hv_s2r_smc_refusal smc =
+        hv_s2r_smc_prepare(&s->smc, &soc_smc_io, soc_smc_base, soc_smc_size,
+                           __atomic_load_n(&soc_smc_shmem, __ATOMIC_ACQUIRE));
+
+    printf("HV: s2r: soc: called off, verdict %u; now MTP %d SEP %d radio %d SSD %d PMP %d SMC %u "
+           "(events %u, other %u), external display domains 0x%x\n",
+           verdict, mtp, sep, radio, ans, pmp, smc, s->smc.events, s->smc.foreign,
+           hv_s2r_t8142_dispext_pipes(&soc_io));
+    s->refused = verdict;
+}
+
 /* What there is for or against a sleep now.  Interrupts are masked on this core. */
 static enum hv_s2r_soc_verdict soc_look(u64 others, int proven, struct hv_s2r_soc_state *st)
 {
@@ -1547,6 +1576,8 @@ int hv_s2r_soc_try(unsigned long long others, int proven)
                        "0x%x), DISP_CPU 0x%x\n",
                        soc_dispext_ports, soc->x.stuck, soc->x.pipes, soc->x.disp_on);
             }
+            if (soc_tries[soc->refused] < 4)
+                soc_print_checks(soc);
             soc_fail(soc->failure); /* 21, 27: nothing slept, but no other sleep may be tried */
             return soc_not(soc->refused, st.now);
         case HV_S2R_CPU_BOOT_WHOLE:

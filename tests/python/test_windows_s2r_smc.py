@@ -300,7 +300,7 @@ static void sleep_and_back(void)
     assert(sends == b);
 }
 
-/* 1, 2, 3: every refusal sends nothing and takes nothing; stop() and wake() then do nothing. */
+/* 1, 2, 3: every refusal leaves stop() and wake() nothing to do. */
 static void refusals(void)
 {
     struct hv_s2r_smc s;
@@ -325,16 +325,22 @@ static void refusals(void)
     hv_s2r_smc_wake(&s, &io);
     assert(sends == 0 && cmd_n == 0);
 
-    push(0x18 | (uint64_t)0xabcd << 32, HV_S2R_SMC_ENDPOINT, now_us); /* the guest's, waiting */
-    assert(hv_s2r_smc_prepare(&s, &io, SRAM_BASE, SRAM_SIZE, SHMEM) == HV_S2R_SMC_BUSY);
-    assert(out_n == 1 && !s.ready);
-    hv_s2r_smc_stop(&s, &io);
-    assert(sends == 0 && out_n == 1);
-    out_n = 0;
-
+    /* 3: with no room for an answer nothing is taken */
+    push(0x18 | (uint64_t)0xabcd << 32, HV_S2R_SMC_ENDPOINT, now_us);
     inbox_full = 1;
     assert(hv_s2r_smc_prepare(&s, &io, SRAM_BASE, SRAM_SIZE, SHMEM) == HV_S2R_SMC_INBOX_FULL);
-    assert(!s.ready && sends == 0);
+    assert(!s.ready && sends == 0 && out_n == 1);
+    inbox_full = 0;
+    /* an event refuses once: the guest reads the state it tells of */
+    assert(hv_s2r_smc_prepare(&s, &io, SRAM_BASE, SRAM_SIZE, SHMEM) == HV_S2R_SMC_BUSY);
+    assert(out_n == 0 && !s.ready && s.events == 1 && s.last_event == 0xabcd);
+    hv_s2r_smc_stop(&s, &io);
+    assert(sends == 0);
+    assert(hv_s2r_smc_prepare(&s, &io, SRAM_BASE, SRAM_SIZE, SHMEM) == HV_S2R_SMC_OK && s.ready);
+    /* a command's answer is nobody's here: refused, and counted */
+    push(1u << 12, HV_S2R_SMC_ENDPOINT, now_us);
+    assert(hv_s2r_smc_prepare(&s, &io, SRAM_BASE, SRAM_SIZE, SHMEM) == HV_S2R_SMC_BUSY);
+    assert(!s.ready && s.foreign == 1 && sends == 0);
 
     /* no stop(), no wake(): a prepared sleep that was called off sends nothing */
     inbox_full = 0;

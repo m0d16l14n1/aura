@@ -175,6 +175,11 @@ static void spmi_drain(const struct hv_s2r_t8142_io *io)
         rd(io, SPMI_REPLY);
 }
 
+void hv_s2r_t8142_bus_drain(const struct hv_s2r_t8142_io *io)
+{
+    spmi_drain(io);
+}
+
 /* One exchange with the PMU, at most four bytes out or eight in.  0, or -1 with nothing to trust.
  */
 static int pmu_xfer(const struct hv_s2r_t8142_io *io, uint32_t notify, uint16_t addr,

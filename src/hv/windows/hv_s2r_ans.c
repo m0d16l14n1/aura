@@ -37,10 +37,8 @@ enum hv_s2r_ans_check hv_s2r_ans_check(struct hv_s2r_ans *s, const struct hv_s2r
     if (!(control & HV_S2R_ANS_CPU_CONTROL_RUN))
         return HV_S2R_ANS_NOT_RUNNING; /* 4 */
 
-    if (io->can_recv(io->ctx) || !io->can_send(io->ctx))
-        return HV_S2R_ANS_BUSY; /* 5: the message is left for the guest */
-    if (io->faulted(io->ctx))
-        return HV_S2R_ANS_FAULT;
+    if (!hv_s2r_ans_drain(s, io))
+        return io->faulted(io->ctx) ? HV_S2R_ANS_FAULT : HV_S2R_ANS_BUSY; /* 5 */
 
     hv_s2r_ans_arm(s);
     return HV_S2R_ANS_OK;
@@ -71,35 +69,35 @@ static void ans_queue_echo(struct hv_s2r_ans *s, uint64_t msg, uint32_t ep)
     s->echoes++;
 }
 
-/* 7: read everything waiting, answer the notifications in order as room allows */
-static void ans_pump(struct hv_s2r_ans *s, const struct hv_s2r_ans_io *io, struct ans_wait *w)
+/* 7: one message waiting: an answer to the stop's own requests, or a notification to answer */
+static void ans_take(struct hv_s2r_ans *s, const struct hv_s2r_ans_io *io, struct ans_wait *w,
+                     uint64_t msg, uint32_t ep)
 {
-    uint64_t msg;
-    uint32_t ep, type;
+    uint32_t type = HV_S2R_ANS_TYPE(msg);
 
-    for (unsigned int i = 0; i < 64 && io->can_recv(io->ctx) && io->recv(io->ctx, &msg, &ep); i++) {
-        if (io->faulted(io->ctx))
-            return;
-        s->seen++;
-        type = HV_S2R_ANS_TYPE(msg);
-        if (ep == HV_S2R_ANS_EP_MGMT && type == HV_S2R_ANS_AP_PWR) {
-            s->ap_state = HV_S2R_ANS_STATE(msg);
-            if (s->ap_state == HV_S2R_ANS_PWR_IDLE)
-                w->ap_acked = true;
-        } else if (ep == HV_S2R_ANS_EP_MGMT && type == HV_S2R_ANS_IOP_PWR_ACK && w->iop_requested) {
-            s->iop_state = HV_S2R_ANS_STATE(msg);
-            w->iop_acked = true;
-        } else if ((ep == HV_S2R_ANS_EP_SYSLOG && type == HV_S2R_ANS_SYSLOG_LOG) ||
-                   (ep == HV_S2R_ANS_EP_IOREPORT &&
-                    (type == HV_S2R_ANS_IOREPORT_NOTE1 || type == HV_S2R_ANS_IOREPORT_NOTE2)) ||
-                   (io->oslog_echo && ep == HV_S2R_ANS_EP_OSLOG &&
-                    HV_S2R_ANS_OSLOG_TYPE(msg) == HV_S2R_ANS_OSLOG_LOG)) {
-            ans_queue_echo(s, msg, ep);
-        } else {
-            s->other++; /* nobody's; an IOP state from before the request is not the answer */
-        }
+    s->seen++;
+    if (ep == HV_S2R_ANS_EP_MGMT && type == HV_S2R_ANS_AP_PWR) {
+        s->ap_state = HV_S2R_ANS_STATE(msg);
+        if (s->ap_state == HV_S2R_ANS_PWR_IDLE)
+            w->ap_acked = true;
+    } else if (ep == HV_S2R_ANS_EP_MGMT && type == HV_S2R_ANS_IOP_PWR_ACK && w->iop_requested) {
+        s->iop_state = HV_S2R_ANS_STATE(msg);
+        w->iop_acked = true;
+    } else if ((ep == HV_S2R_ANS_EP_SYSLOG && type == HV_S2R_ANS_SYSLOG_LOG) ||
+               (ep == HV_S2R_ANS_EP_IOREPORT &&
+                (type == HV_S2R_ANS_IOREPORT_NOTE1 || type == HV_S2R_ANS_IOREPORT_NOTE2)) ||
+               (io->oslog_echo && ep == HV_S2R_ANS_EP_OSLOG &&
+                HV_S2R_ANS_OSLOG_TYPE(msg) == HV_S2R_ANS_OSLOG_LOG)) {
+        ans_queue_echo(s, msg, ep);
+    } else {
+        s->other++; /* nobody's; an IOP state from before the request is not the answer */
+        s->other_msg = msg;
+        s->other_ep = ep;
     }
+}
 
+static void ans_pay(struct hv_s2r_ans *s, const struct hv_s2r_ans_io *io)
+{
     while (s->echoes && !io->faulted(io->ctx) && io->can_send(io->ctx)) {
         if (io->send(io->ctx, s->echo[0], s->echo_ep[0]))
             s->echoed++;
@@ -111,6 +109,39 @@ static void ans_pump(struct hv_s2r_ans *s, const struct hv_s2r_ans_io *io, struc
         }
         s->echoes--;
     }
+}
+
+/* 7: read everything waiting, answer the notifications in order as room allows */
+static void ans_pump(struct hv_s2r_ans *s, const struct hv_s2r_ans_io *io, struct ans_wait *w)
+{
+    uint64_t msg;
+    uint32_t ep;
+
+    for (unsigned int i = 0; i < 64 && io->can_recv(io->ctx) && io->recv(io->ctx, &msg, &ep); i++) {
+        if (io->faulted(io->ctx))
+            return;
+        ans_take(s, io, w, msg, ep);
+    }
+    ans_pay(s, io);
+}
+
+bool hv_s2r_ans_drain(struct hv_s2r_ans *s, const struct hv_s2r_ans_io *io)
+{
+    struct ans_wait w = {0};
+    uint64_t msg;
+    uint32_t ep;
+
+    s->echoes = s->other = 0;
+    /* one at a time: with no room for its answer, a message stays where it is */
+    for (unsigned int i = 0; i < 64 && io->can_send(io->ctx) && io->can_recv(io->ctx); i++) {
+        if (!io->recv(io->ctx, &msg, &ep) || io->faulted(io->ctx))
+            return false;
+        ans_take(s, io, &w, msg, ep);
+        if (s->other)
+            return false;
+        ans_pay(s, io);
+    }
+    return !s->echoes && !io->can_recv(io->ctx) && io->can_send(io->ctx) && !io->faulted(io->ctx);
 }
 
 static void ans_delay(const struct hv_s2r_ans_io *io, struct ans_wait *w)

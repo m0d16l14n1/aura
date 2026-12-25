@@ -34,8 +34,12 @@
  *  3. The PMP domain reads off under a session aura owns: something else took it down.  Nothing
  *     is read behind it; no sleep (OFF).
  *  4. Its CPU's RUN bit is clear: the idle request would never be answered (NOT_RUNNING).
- *  5. No room to send, or a message waits (the caller drained the mailbox at the first check;
- *     one that came since is answered by the next try, not dropped by the stop): BUSY.
+ *  5. A message waits, and nobody reads it: the guest's PMP driver stops its poll while the
+ *     display is off, so refusing for it would refuse for the whole standby.  Both checks take
+ *     and answer notifications as the stop does (hv_s2r_ans_drain()), and give the other system
+ *     endpoints' messages to the caller's handler (14).  Anything of management's or of the
+ *     guest driver's own endpoint, or no room to send: BUSY, and the caller's log says what
+ *     came.
  *  6. A register read faults (FAULT).
  *  The check also keeps a signature of the PMP's DART stream registers and of the boot-argument
  *  record in its SRAM (16), from the first check of each try.
@@ -80,6 +84,7 @@
 
 #define HV_S2R_PMP_WAKE_US     1000000 /* one deadline for the whole restart */
 #define HV_S2R_PMP_EP_CRASHLOG 1
+#define HV_S2R_PMP_EP_APP      0x20 /* the first endpoint that is not RTKit's own */
 #define HV_S2R_PMP_HELLO       0x1
 #define HV_S2R_PMP_HELLO_ACK   0x2
 #define HV_S2R_PMP_EPMAP       0x8 /* its reply has the same type */
@@ -139,8 +144,9 @@ struct hv_s2r_pmp {
 };
 
 /*
- * 1-6, reads only.  @owned: the caller's session is one 1 allows; @given_up: 2.  @first: the
- * read-only block's check, which keeps the signatures; the second is right before the SEP.
+ * 1-6, changes nothing but 5's answers.  @owned: the caller's session is one 1 allows;
+ * @given_up: 2.  @first: the read-only block's check, which keeps the signatures; the second is
+ * right before the SEP.
  */
 enum hv_s2r_pmp_check hv_s2r_pmp_check(struct hv_s2r_pmp *s, const struct hv_s2r_pmp_io *io,
                                        bool owned, bool given_up, bool first);
