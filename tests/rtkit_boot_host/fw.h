@@ -14,6 +14,8 @@ enum {
     FW_WARM = BIT(5),                  /* kept state: HELLO after the run bit, no wakeup message */
     FW_WARM_CRASH = BIT(6),            /* warm: crashes after the endpoint map (aura#613) */
     FW_CRASHLOG_OUTSIDE_SART = BIT(7), /* the crash names a log no SART entry covers */
+    FW_IDLE_COUNTER = BIT(8),          /* sends a log counter after its idle, stops once echoed */
+    FW_IDLE_NOT_SHOWN = BIT(9),        /* acknowledges the idle, never shows that it stopped */
 };
 
 struct fw_sent {
@@ -25,7 +27,7 @@ struct fw {
     u32 mode;
     u32 epmap;
     u32 started_eps;
-    bool cpu_running, iop_on, oslog_answered, counter_echoed;
+    bool cpu_running, iop_on, oslog_answered, counter_echoed, iop_idle, recv_off;
     u32 ap_state;
     u64 oslog_counter_msg;
     struct fw_sent sent[FW_MAX_LOG];

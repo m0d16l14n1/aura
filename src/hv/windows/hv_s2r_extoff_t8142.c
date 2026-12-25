@@ -402,11 +402,8 @@ static enum hv_s2r_extoff_answer ext_idle(struct ext_port *p)
         return ret;
     if (ret != HV_S2R_EXTOFF_DONE)
         printf("HV: extoff: the firmware is not quiet\n");
-    /* 4: stops the CPU only once it idles */
-    if (rtkit_idle(p->rtk))
-        return HV_S2R_EXTOFF_DONE;
-    asc_i2a_enable(p->asc, true); /* rtkit_idle() can end with it off, and the CPU runs on */
-    return HV_S2R_EXTOFF_GONE;
+    /* 4: stops the CPU only once it acknowledged the idle */
+    return rtkit_idle_stop(p->rtk) ? HV_S2R_EXTOFF_DONE : HV_S2R_EXTOFF_GONE;
 }
 
 static enum hv_s2r_extoff_answer ext_cycle(unsigned int port)

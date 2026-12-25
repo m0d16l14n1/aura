@@ -130,3 +130,28 @@ def test_warm_start_crash_log_outside_sart_is_not_read(host):
     assert "outside the SART entries; not read" in out, out
     assert "== CRASH INFO ==" not in out, out
     assert "crashed_in_warm_start=1" in out, out
+
+
+IDLE_COUNTER = 1 << 8
+IDLE_NOT_SHOWN = 1 << 9
+
+
+def test_idle_stop_serves_the_mailbox_until_the_cpu_stopped(host):
+    """A firmware that acknowledges the idle, then has one more log counter to hand over.
+
+    With the mailbox closed at the acknowledgement it would never reach its idle loop.
+    """
+    code, out = run(host, "idle_stop", IDLE_COUNTER)
+    assert code == 0, out
+    assert "running=0 idle=1 recv_off=1" in out, out
+    assert transcript(out)[-1].strip() == "ep08 0200000000000099", out
+    assert "not stopped" not in out, out
+
+
+def test_idle_stop_stops_a_cpu_that_does_not_show_its_idle(host):
+    """Both idles acknowledged and nothing in the CPU's status: said, and stopped all the same."""
+    code, out = run(host, "idle_stop", IDLE_NOT_SHOWN)
+    assert code == 0, out
+    assert "running=0 idle=0 recv_off=1" in out, out
+    assert "idle, but not stopped: CPU status 0x4c" in out, out
+    assert int(out.split("took=")[1].split()[0]) < 10000, out

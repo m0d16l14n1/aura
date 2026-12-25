@@ -1776,6 +1776,38 @@ bool rtkit_idle(rtkit_dev_t *rtk)
     return true;
 }
 
+/*
+ * As Linux's apple_rtkit_sleep_stop(), for an IOP that loses its power next: the same, with the
+ * mailbox served until the CPU shows that it stopped. The IOP acknowledges the idle first and
+ * finishes on its own, with a message still to come perhaps. Both idles were acknowledged, so a
+ * CPU that doesn't show it within 5 ms is stopped all the same.
+ */
+bool rtkit_idle_stop(rtkit_dev_t *rtk)
+{
+    struct rtkit_message msg;
+
+    if (!rtkit_switch_power_state(rtk, RTKIT_POWER_IDLE, RTKIT_POWER_IDLE))
+        return false;
+
+    u64 timeout = timeout_calculate(5000);
+    while (!asc_cpu_idle(rtk->asc)) {
+        if (timeout_expired(timeout)) {
+            rtkit_printf("idle, but not stopped: CPU status 0x%x\n", asc_cpu_status(rtk->asc));
+            break;
+        }
+        int ret = rtkit_recv(rtk, &msg);
+
+        if (ret < 0)
+            return false;
+        if (ret > 0)
+            rtkit_printf("message for endpoint 0x%02x after the idle: %lx\n", msg.ep, msg.msg);
+    }
+    asc_i2a_enable(rtk->asc, false);
+    asc_cpu_stop(rtk->asc);
+    asc_cpu_stop(rtk->asc);
+    return true;
+}
+
 bool rtkit_sleep(rtkit_dev_t *rtk)
 {
     if (!rtkit_switch_power_state(rtk, RTKIT_POWER_QUIESCED, RTKIT_POWER_SLEEP))

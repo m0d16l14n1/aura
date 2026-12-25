@@ -31,7 +31,8 @@
  *  3. The release is not there (no such endpoint, a firmware version whose call is not known) or
  *     is not answered.  The firmware still answers: go on to the idle.  Linux sends the release
  *     only in a session that has a display client; without one its effect is not known.
- *  4. The firmware does not go idle.  Its CPU is not stopped under it; as 1.
+ *  4. The firmware does not acknowledge the idle.  Its CPU is not stopped under it; as 1.  With
+ *     the idle acknowledged and the CPU not seen to stop, it is stopped as if it had been.
  *  5. The boot hangs in here (a bus stall or an SError: nothing in this file can take one back).
  *     The log is saved right before the first step and before the power words are lowered, and
  *     in a trial boot the stage's watchdog restarts the Mac.  That is why this is a line in the

@@ -245,7 +245,6 @@ void dc_cvac_range(void *p, size_t n);
 void dc_ivac_range(void *p, size_t n);
 asc_dev_t *asc_init(const char *path);
 bool asc_recv(asc_dev_t *a, struct asc_message *m);
-void asc_i2a_enable(asc_dev_t *a, bool on);
 dart_dev_t *dart_init_adt_display(const char *path, int inst, int sid);
 void *dart_translate_silent(dart_dev_t *d, u64 iova);
 iova_domain_t *iovad_init(u64 start, u64 end);
@@ -257,7 +256,7 @@ bool rtkit_start_ep(rtkit_dev_t *r, u8 ep);
 bool rtkit_alloc_buffer(rtkit_dev_t *r, struct rtkit_buffer *b, size_t n);
 bool rtkit_send(rtkit_dev_t *r, const struct rtkit_message *m);
 int rtkit_recv(rtkit_dev_t *r, struct rtkit_message *m);
-bool rtkit_idle(rtkit_dev_t *r);
+bool rtkit_idle_stop(rtkit_dev_t *r);
 void winmu_log_save(const char *why);
 """
 
@@ -341,7 +340,7 @@ void write32(u64 pa, u32 val)
     int j = port_asc(pa);
     u32 off = pa - PS, actual;
 
-    assert(j < 0); /* only rtkit_idle() stops a CPU here */
+    assert(j < 0); /* only rtkit_idle_stop() stops a CPU here */
     assert(pa >= PS && pa < PS + sizeof(ps));
     for (int p = 0; p < 2; p++)
         for (int k = 0; k < 7; k++)
@@ -419,7 +418,6 @@ bool asc_recv(asc_dev_t *a, struct asc_message *m)
     m->msg1 = fw[a->port].q_ep[fw[a->port].q_r++];
     return true;
 }
-void asc_i2a_enable(asc_dev_t *a, bool on) { assert(on && !fw[a->port].idle); }
 
 dart_dev_t *dart_init_adt_display(const char *path, int inst, int sid)
 {
@@ -604,7 +602,7 @@ int rtkit_recv(rtkit_dev_t *r, struct rtkit_message *m)
     m->msg = fw[j].q[fw[j].q_r++];
     return 1;
 }
-bool rtkit_idle(rtkit_dev_t *r)
+bool rtkit_idle_stop(rtkit_dev_t *r)
 {
     int j = r->port;
 
